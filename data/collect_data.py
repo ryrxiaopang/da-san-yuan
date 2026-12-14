@@ -3,6 +3,12 @@ Collect training data: 4 GreedyBots play hands of Singapore mahjong, and every
 discard is saved as one row in the format ml/train_bc.py expects.
 
 Run it with:   python data/collect_data.py --games 5000 --out greedy_games.pt
+Faster:        python data/collect_data.py --games 20000 --workers 14 --out datasets/greedy_20k.pt
+               (14 copies of the game run at once, one per CPU core; same data
+               for the same --games, --seed and --workers)
+More data:     python data/collect_data.py --games 20000 --workers 14 --first-game-id 20000 --out datasets/greedy_20k_part1.pt
+               (each hand's wall is shuffled from its number, so a new range of
+               numbers gives new hands, and the files can be trained on together)
 Then:          python ml/train_bc.py greedy_games.pt
 Needs:         pip install -r requirements.txt
 
@@ -22,6 +28,7 @@ What is saved (one row per discard, from the discarding bot's own point of view)
 """
 
 import argparse
+import multiprocessing
 import os
 import sys
 import time
@@ -40,8 +47,10 @@ from ml.encode import encode                   # noqa: E402
 CHUNK = 20_000   # pack grids into blocks this size as we go, to keep memory use down
 
 
-def collect(num_games, seed=0, progress_every=500):
-    """Play `num_games` hands and return the rows as a dict of tensors."""
+def collect(num_games, seed=0, progress_every=500, first_game_id=0):
+    """Play `num_games` hands and return the rows as a dict of tensors.
+    Hands are numbered first_game_id, first_game_id + 1, ... so that several
+    workers can each play their own block of hands without clashing ids."""
     bots = [GreedyBot() for _ in range(4)]
     rows = {"game_id": [], "seat": [], "turn": [], "states": [], "masks": [], "labels": []}
     packed_states, packed_masks = [], []     # finished blocks of CHUNK rows
@@ -50,7 +59,7 @@ def collect(num_games, seed=0, progress_every=500):
     hands_won = 0
     start = time.time()
 
-    for game_id in range(num_games):
+    for game_id in range(first_game_id, first_game_id + num_games):
         game = Game(dealer=table.dealer, prevailing=table.prevailing, seed=seed * 10_000_000 + game_id)
         first_row = len(rows["labels"])
 
@@ -88,9 +97,10 @@ def collect(num_games, seed=0, progress_every=500):
         hands_won += result.winner is not None
         table.next_hand(result, game.any_kong())
 
-        if (game_id + 1) % progress_every == 0:
-            rate = (game_id + 1) / (time.time() - start)
-            print(f"{game_id + 1:,} hands, {len(rows['labels']):,} discards so far "
+        done = game_id - first_game_id + 1
+        if done % progress_every == 0:
+            rate = done / (time.time() - start)
+            print(f"[hands from {first_game_id:,}] {done:,} hands, {len(rows['labels']):,} discards so far "
                   f"({rate:.1f} hands/s)", flush=True)
 
     if rows["states"]:
@@ -109,18 +119,45 @@ def collect(num_games, seed=0, progress_every=500):
     return data, hands_won
 
 
+def _worker(job):
+    """Run by each worker process: play one block of hands."""
+    num_games, seed, first_game_id = job
+    return collect(num_games, seed, first_game_id=first_game_id)
+
+
+def collect_parallel(num_games, seed, workers, first_game_id=0):
+    """Split the hands into equal blocks, play the blocks at the same time on
+    separate CPU cores, then join the rows back together in order."""
+    if workers <= 1:
+        return collect(num_games, seed, first_game_id=first_game_id)
+    block = -(-num_games // workers)          # hands per worker, rounded up
+    jobs = [(min(block, num_games - start), seed, first_game_id + start)
+            for start in range(0, num_games, block)]
+    with multiprocessing.Pool(len(jobs)) as pool:
+        results = pool.map(_worker, jobs)
+    data = {key: torch.cat([r[0][key] for r in results]) for key in results[0][0]}
+    return data, sum(r[1] for r in results)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--games", type=int, default=5000, help="number of hands to play")
     parser.add_argument("--out", default="greedy_games.pt")
     parser.add_argument("--seed", type=int, default=0, help="same seed = exactly the same data")
+    parser.add_argument("--workers", type=int, default=1,
+                        help="CPU cores to use; each plays its own block of hands")
+    parser.add_argument("--first-game-id", type=int, default=0,
+                        help="number of the first hand; give each new file its own range "
+                             "(e.g. 20000 after a 20,000-hand file) so files can be combined")
     args = parser.parse_args()
 
-    data, hands_won = collect(args.games, args.seed)
+    start = time.time()
+    data, hands_won = collect_parallel(args.games, args.seed, args.workers, args.first_game_id)
     torch.save(data, args.out)
     size_mb = os.path.getsize(args.out) / 1e6
     print(f"Saved {len(data['labels']):,} discards from {args.games:,} hands to {args.out} "
-          f"({size_mb:.0f} MB). {hands_won / args.games:.0%} of hands ended in a win.")
+          f"({size_mb:.0f} MB) in {(time.time() - start) / 60:.1f} min. "
+          f"{hands_won / args.games:.0%} of hands ended in a win.")
 
 
 if __name__ == "__main__":

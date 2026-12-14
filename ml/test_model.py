@@ -107,6 +107,68 @@ def test_resnet_shares_its_window_across_suits():
 
 def test_models_stay_small_enough_for_the_website():
     from ml.model import build_model
-    for name in ("mlp", "resnet"):
+    for name in ("mlp", "resnet", "suitgrid"):
         size = sum(p.numel() for p in build_model(name, NUM_PLANES).parameters())
         assert size < 2_000_000, f"{name} has {size:,} weights"
+
+
+# --------------------------------------------------------------------------
+# SuitGridResNet ("suitgrid") and packed training data
+# --------------------------------------------------------------------------
+def test_suit_grid_round_trip():
+    from ml.model import from_suit_grid, to_suit_grid
+    state = torch.randn(5, NUM_PLANES, 34)
+    grid = to_suit_grid(state)
+    assert grid.shape == (5, NUM_PLANES, 4, 9)
+    assert torch.equal(grid[:, :, 1, 0], state[:, :, 9])      # 1p is row 1 (dots), column 0
+    assert torch.equal(grid[:, :, 3, 6], state[:, :, 33])     # White is the last honour
+    assert (grid[:, :, 3, 7:] == 0).all()                     # 2 padding spots are empty
+    assert torch.equal(from_suit_grid(grid), state)
+
+
+def test_suitgrid_masks_illegal_tiles_and_has_no_batchnorm():
+    from ml.model import build_model
+    model = build_model("suitgrid", NUM_PLANES, dropout=0.3).eval()
+    assert not any(isinstance(m, torch.nn.modules.batchnorm._BatchNorm) for m in model.modules())
+    state = torch.rand(8, NUM_PLANES, 34)
+    mask = torch.zeros(8, 34, dtype=torch.bool)
+    mask[:, [0, 5, 30]] = True
+    logits = model(state, mask)
+    assert set(logits.argmax(dim=1).tolist()) <= {0, 5, 30}
+    assert torch.softmax(logits, dim=1)[~mask].max() < 1e-6
+
+
+def test_suitgrid_checkpoint_loads_with_its_size(tmp_path):
+    from ml.model import build_model, load_model
+    size = {"channels": 32, "blocks": 2, "table_summary": True}
+    model = build_model("suitgrid", NUM_PLANES, dropout=0.1, **size).eval()
+    path = tmp_path / "m.pt"
+    torch.save({"state_dict": model.state_dict(), "num_planes": NUM_PLANES,
+                "model_type": "suitgrid", "dropout": 0.1, "size": size}, path)
+    state, mask = torch.rand(3, NUM_PLANES, 34), torch.ones(3, 34, dtype=torch.bool)
+    assert torch.allclose(model(state, mask), load_model(path)(state, mask))
+    assert NetworkBot(str(path)).model is not None
+
+
+def test_pack_unpack_is_exact(tmp_path):
+    """Packing the grid into bytes and unpacking it must give back exactly the same grid."""
+    sys.path.insert(0, os.path.join(ROOT, "data"))
+    from collect_data import collect
+    from ml.packed import load_packed, pack_states, unpack_states
+
+    data, _ = collect(num_games=5, seed=3, progress_every=10**9)
+    packed = pack_states(data["states"])
+    assert packed.shape == (len(data["labels"]), 205) and packed.dtype == torch.uint8
+    assert torch.equal(unpack_states(packed).half(), data["states"])
+
+    path = tmp_path / "d.pt"
+    torch.save(data, path)
+    states, masks, labels, game_id = load_packed(path, chunk=37)       # odd chunk size on purpose
+    assert torch.equal(states, packed) and torch.equal(labels, data["labels"])
+
+
+def test_parallel_collection_numbers_hands_uniquely():
+    sys.path.insert(0, os.path.join(ROOT, "data"))
+    from collect_data import collect_parallel
+    data, _ = collect_parallel(6, seed=0, workers=2, first_game_id=100)
+    assert data["game_id"].unique().tolist() == list(range(100, 106))

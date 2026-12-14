@@ -16,18 +16,14 @@ import torch
 from bots.greedy_bot import GreedyBot
 from engine.game import Action
 from ml.encode import encode
-from ml.model import build_model
+from ml.model import load_model
 
 
 class NetworkBot:
     name = "net"
 
     def __init__(self, model_path, device="cpu"):
-        checkpoint = torch.load(model_path, map_location=device)
-        # Older checkpoints don't say which network they are; those are all the MLP.
-        self.model = build_model(checkpoint.get("model_type", "mlp"), checkpoint["num_planes"])
-        self.model.load_state_dict(checkpoint["state_dict"])
-        self.model.eval()                      # switch off training-only behaviour
+        self.model = load_model(model_path, device)   # any network train_bc.py saved, in play mode
         self.device = device
         self.greedy = GreedyBot()              # used for wins, kongs and claims
         self.discards = 0

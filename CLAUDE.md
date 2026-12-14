@@ -11,6 +11,18 @@ I'm new to machine learning and still learning Python. When working with me:
 - Make one change at a time and tell me how to check it worked.
 - If a request skips ahead of the current stage, say so before building it.
 
+## Working as a team (Git)
+
+- **Never commit to `main` directly.** Start every piece of work on a new branch
+  from the latest `main` (`git fetch`, then `git checkout -b <name> origin/main`),
+  push it, and open a pull request so teammates can look first.
+- Fetch before you start and before you say what is "in the repo": teammates
+  push to `main` too.
+- After every step, add a dated entry to [PROGRESS.md](PROGRESS.md): what was
+  done, the results, and why decisions were made.
+- Data files and models (`*.pt`) are not in Git (too big). Share them through
+  Google Drive, or regenerate them with the commands below (same seed = same data).
+
 ## Plan (do the stages in order)
 
 1. **Game engine** — Singapore rules: deal, draw, discard, pong/chow/kong, win
@@ -29,7 +41,10 @@ Stage 4 (behavioural cloning): both models trained on the same 5,000 hands and
 the same test split. MLP: 61.3% test accuracy (best epoch 9, then overfits),
 51% agreement at the table. ResNet: 95.5% test accuracy (still improving at epoch
 19), 94.9% agreement at the table, points level with GreedyBot. ResNet kept.
-Next: confirm on the GPU with more hands (15,000+), then stage 5. The old Rust project lives on the `old` branch.
+Winter Week 1 (GPU, 15,000 training hands, 5,000 fresh test hands): ResNet 98.43%
+(98.4% at the table); new `suitgrid` model 99.23% (99.2% at the table). Both
+level with GreedyBot on points. Which one to keep is still open (see PROGRESS.md).
+Next: stage 5. The old Rust project lives on the `old` branch.
 
 ## Decisions already made
 
@@ -50,12 +65,17 @@ Next: confirm on the GPU with more hands (15,000+), then stage 5. The old Rust p
   suits. Honours get a 1×1 kernel in their own branch (East and South are not
   neighbours). Table-wide lines (winds, wall, bonus, dealer) reach every tile
   through a flattened input, and each block adds a whole-hand summary.
-- **No BatchNorm.** Neither network uses it, so behaviour is identical in training
+- **No BatchNorm.** No network uses it, so behaviour is identical in training
   and play mode (RL-safe). If normalisation is ever needed, use LayerNorm.
 - **Size limit:** the model must stay small for the web demo — a few million
   weights at most (tested: under 2 million).
 - **Discard order (GRU/transformer): not now.** Only consider it during RL if
   defence turns out to be the weak spot.
+- **`SuitGridResNet` ("suitgrid", Winter Week 1):** the 34 tiles as a 4×9 grid
+  (3 suits + honours padded to 9), 1×3 convolutions along each row, and a
+  whole-table summary (squeeze-and-excitation) at the end of every block.
+  128 channels × 6 blocks, 1.85M weights, no BatchNorm, dropout 0.1 while
+  training. See PROGRESS.md for how it was found and checked.
 - **Comparing models:** same games, same test split, and two numbers — test
   accuracy and agreement with GreedyBot at the table. A bigger model is only kept
   if it clearly beats the simpler one on both. Always keep "save the best epoch".
@@ -148,19 +168,23 @@ One row per discard, from all 4 bots, each from that bot's own point of view.
 | `ml/encode.py` | `encode(view)`: the 49 × 34 input grid and the legal-discard mask. |
 | `data/collect_data.py` | 4 GreedyBots play hands with the real engine; every discard saved as a row. |
 | `ml/test_encode.py` | Checks every grid line, no hidden information, and that the data file loads in `train_bc.py`. |
-| `ml/model.py` | The networks: `DiscardNet` ("mlp") and `DiscardResNet` ("resnet"). Training, bots and RL all import from here. |
-| `ml/train_bc.py` | Behavioral cloning. Loads the data file, splits by game, trains `DiscardNet`, saves the best model by test accuracy. |
+| `ml/model.py` | The networks: `DiscardNet` ("mlp"), `DiscardResNet` ("resnet") and `SuitGridResNet` ("suitgrid"). `load_model(path)` loads any saved one. Training, bots and RL all import from here. |
+| `ml/train_bc.py` | Behavioral cloning. Loads one or more data files (packed onto the GPU), splits by game or uses a separate `--test-data` file, trains `--model mlp/resnet/suitgrid`, saves the best model by test accuracy. Also `--seed` and `--shuffle-labels` (sanity check). |
+| `ml/packed.py` | Packs the grid into 205 bytes (bits) so 100k+ hands fit on the GPU while training; unpacks it exactly. |
+| `tools/verify_bc.py` | Checks a clone's score is real: no test hands in training, baselines (random legal tile 10.0%, untrained 12.4%), 95% confidence interval. |
+| `tools/analyze_bc.py` | Sorts a clone's disagreements with GreedyBot: same quality (tie-break only), fewer useful tiles, worse shanten. |
+| `PROGRESS.md` | Dated log of what was done, results and decisions. Add to it after every step. |
 | `bots/network_bot.py` | `NetworkBot`: a trained model chooses discards; wins/kongs/claims follow GreedyBot's rules. Reports how often it matches GreedyBot. |
 | `ml/test_model.py` | Network masking, NetworkBot legality, and a tiny end-to-end training run. |
-| `bc_model.pt` | Saved BC weights: `{"state_dict", "num_planes"}`. Loaded by the RL stage. |
+| `bc_model.pt` | Saved BC weights: `{"state_dict", "num_planes", "model_type", "dropout", "size"}`. Load with `ml.model.load_model`. Loaded by the RL stage. |
 
 Layout (planned parts marked *):
 ```
 engine/   tiles.py, game.py, scoring.py, shanten.py, view.py, test_*.py
 bots/     random_bot.py, greedy_bot.py, network_bot.py, test_bots.py
 data/     collect_data.py
-ml/       encode.py, model.py, train_bc.py, train_ppo.py*, test_encode.py, test_model.py
-tools/    crosscheck_old_data.py, play_bots.py, merge_data.py
+ml/       encode.py, model.py, packed.py, train_bc.py, train_ppo.py*, test_encode.py, test_model.py
+tools/    crosscheck_old_data.py, play_bots.py, merge_data.py, verify_bc.py, analyze_bc.py
 evaluate.py*
 ```
 
@@ -175,8 +199,31 @@ python ml/train_bc.py greedy_games.pt --epochs 20 --model mlp      # or --model 
 python tools/play_bots.py --hands 400 --bots greedy,greedy,greedy,net --model bc_model.pt
 ```
 
+Week 1 recipe (the current `bc_model.pt`), on a PC with an NVIDIA GPU:
+```bash
+python data/collect_data.py --games 20000 --workers 14 --out datasets/greedy_20k.pt
+python data/collect_data.py --games 5000 --workers 14 --first-game-id 1000000 --out datasets/greedy_test5k.pt
+python ml/train_bc.py datasets/greedy_20k.pt --model suitgrid --dropout 0.1 --test-fraction 0.25 --out bc_model.pt
+python tools/verify_bc.py --train datasets/greedy_20k.pt --test datasets/greedy_test5k.pt --models bc_model.pt
+python tools/analyze_bc.py datasets/greedy_20k.pt bc_model.pt --test-fraction 0.25
+```
+`--workers` = CPU cores to use. `--first-game-id` gives a file its own range of
+hand numbers (and so different walls); use it for every extra file so files can
+be trained on together (`train_bc.py a.pt b.pt --test-data test.pt`).
+
+GPU setup (Windows, RTX 50-series): the normal `pip install torch` is CPU-only.
+Make a venv and install the CUDA build:
+```bash
+python -m venv .venv
+.venv\Scripts\python -m pip install torch --index-url https://download.pytorch.org/whl/cu130
+.venv\Scripts\python -m pip install numpy pytest
+.venv\Scripts\python -c "import torch; print(torch.cuda.is_available())"   # should print True
+```
+
 Data size: about 3.4 KB per discard and about 42 discards per hand, so 5,000 hands ≈ 725 MB
-(about 10 minutes to collect on one core).
+(about 10 minutes to collect on one core). 20,000 hands with `--workers 14`
+take about 4 minutes and make a 2.9 GB file (850,343 discards). While training,
+`ml/packed.py` shrinks each grid to 205 bytes, so 100,000 hands use about 1 GB of GPU memory.
 
 ## Glossary
 

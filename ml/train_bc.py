@@ -4,7 +4,19 @@ from your 4 greedy bots.
 
 Run it with:   python ml/train_bc.py greedy_games.pt
 Options:       python ml/train_bc.py greedy_games.pt --epochs 20 --test-fraction 0.1
-Needs:         pip install torch
+Best so far:   python ml/train_bc.py datasets/greedy_20k.pt --model suitgrid --dropout 0.1 --test-fraction 0.25
+Several files: python ml/train_bc.py datasets/a.pt datasets/b.pt --test-data datasets/test.pt
+               (every hand in the training files is used for training, and the
+               separate --test-data file is used only for testing)
+Needs:         pip install torch   (a CUDA build of torch to train on the GPU)
+
+The networks themselves live in ml/model.py ("mlp" = DiscardNet, "resnet" =
+DiscardResNet, "suitgrid" = SuitGridResNet). --dropout, --channels, --blocks and
+--no-table-summary only apply to "suitgrid".
+
+Dropout: while training, each feature is set to 0 with probability --dropout, so
+the network can't lean on any single one and has to learn patterns that also
+hold on hands it has never seen. It switches itself off when testing or playing.
 
 ---------------------------------------------------------------------------
 EXPECTED DATA FILE (what your collection script should save with torch.save)
@@ -30,13 +42,15 @@ import argparse
 import os
 import random
 import sys
+import time
 
 import torch
 import torch.nn as nn
-from torch.utils.data import TensorDataset, DataLoader
 
+# Let this script find ml/model.py when run as "python ml/train_bc.py".
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ml.model import MODELS, build_model  # noqa: E402
+from ml.packed import load_packed, unpack_states  # noqa: E402
 
 NUM_TILE_TYPES = 34
 TILE_NAMES = (
@@ -74,39 +88,54 @@ def load_data(path):
     return states, masks, labels, game_id
 
 
-def split_by_game(states, masks, labels, game_id, test_fraction, seed=0):
-    """Put whole games into either training or testing, never both."""
+def split_by_game(states, masks, labels, game_id, test_fraction, seed=0, max_train_games=None):
+    """Put whole games into either training or testing, never both.
+    max_train_games: train on only this many of the training games (to see how
+    accuracy grows with more data). The test games stay exactly the same."""
     games = game_id.unique().tolist()
     random.Random(seed).shuffle(games)
     n_test = max(1, int(len(games) * test_fraction))
     test_games = torch.tensor(games[:n_test])
+    train_games = torch.tensor(games[n_test:n_test + max_train_games] if max_train_games
+                               else games[n_test:])
     is_test = torch.isin(game_id, test_games)
+    is_train = torch.isin(game_id, train_games)
 
-    train = TensorDataset(states[~is_test], masks[~is_test], labels[~is_test])
-    test = TensorDataset(states[is_test], masks[is_test], labels[is_test])
-    print(f"Training on {len(train):,} decisions, testing on {len(test):,} "
-          f"({n_test} games held out)")
+    train = (states[is_train], masks[is_train], labels[is_train])
+    test = (states[is_test], masks[is_test], labels[is_test])
+    print(f"Training on {len(train[2]):,} decisions from {len(train_games):,} games, "
+          f"testing on {len(test[2]):,} ({n_test:,} games held out)")
     return train, test
 
 
 # ---------------------------------------------------------------------------
-# Step 2: the neural network
+# Step 2: the neural network -> see ml/model.py
 # ---------------------------------------------------------------------------
-# The networks live in ml/model.py (DiscardNet = "mlp", DiscardResNet = "resnet"),
-# so the bots and the RL stage use exactly the same network.
+
+
+def batches(data, batch_size, shuffle):
+    """Yield (state, mask, label) batches. The data already sits on the GPU
+    (if there is one), so making a batch is just picking rows: much faster
+    than copying from normal memory for every batch. States are stored packed
+    (ml/packed.py) and unpacked back into the 49 x 34 grid batch by batch."""
+    states, masks, labels = data
+    order = torch.randperm(len(labels), device=labels.device) if shuffle \
+        else torch.arange(len(labels), device=labels.device)
+    for start in range(0, len(labels), batch_size):
+        rows = order[start:start + batch_size]
+        yield unpack_states(states[rows]), masks[rows], labels[rows]
 
 
 # ---------------------------------------------------------------------------
 # Step 3: training
 # ---------------------------------------------------------------------------
-def evaluate(model, loader, device):
+def evaluate(model, data):
     """Top-1: network's favourite tile matches the bot.
        Top-3: the bot's tile is among the network's three favourites."""
     model.eval()
     top1 = top3 = total = 0
     with torch.no_grad():
-        for state, mask, label in loader:
-            state, mask, label = state.to(device).float(), mask.to(device), label.to(device)
+        for state, mask, label in batches(data, 4096, shuffle=False):
             logits = model(state, mask)
             top1 += (logits.argmax(dim=1) == label).sum().item()
             top3 += (logits.topk(3, dim=1).indices == label[:, None]).any(dim=1).sum().item()
@@ -117,62 +146,116 @@ def evaluate(model, loader, device):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("data", help="file saved by your collection script")
+    parser.add_argument("data", nargs="+", help="file(s) saved by data/collect_data.py")
+    parser.add_argument("--test-data", default=None,
+                        help="separate file used only for testing (then --test-fraction is ignored)")
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--test-fraction", type=float, default=0.1)
     parser.add_argument("--out", default="bc_model.pt")
     parser.add_argument("--model", default="mlp", choices=sorted(MODELS),
-                        help="mlp (DiscardNet) or resnet (DiscardResNet)")
+                        help="mlp (DiscardNet), resnet (DiscardResNet) or suitgrid (SuitGridResNet)")
+    parser.add_argument("--max-train-games", type=int, default=None,
+                        help="train on only this many games (learning-curve experiments)")
+    parser.add_argument("--channels", type=int, default=128, help="suitgrid: width")
+    parser.add_argument("--blocks", type=int, default=6, help="suitgrid: depth (residual blocks)")
+    parser.add_argument("--no-table-summary", action="store_true",
+                        help="suitgrid: leave out the whole-table summary in each block")
+    parser.add_argument("--seed", type=int, default=0,
+                        help="random seed for the starting weights and batch order")
+    parser.add_argument("--shuffle-labels", action="store_true",
+                        help="sanity check: scramble which discard goes with which hand. "
+                             "A network that really learns should then do no better than guessing.")
+    parser.add_argument("--dropout", type=float, default=0.0,
+                        help="chance each feature is zeroed while training, e.g. 0.3")
     args = parser.parse_args()
 
-    torch.manual_seed(0)
+    torch.manual_seed(args.seed)
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
-    states, masks, labels, game_id = load_data(args.data)
-    num_planes = states.shape[1]
-    train_data, test_data = split_by_game(states, masks, labels, game_id,
-                                          args.test_fraction)
-    train_loader = DataLoader(train_data, batch_size=args.batch_size, shuffle=True)
-    test_loader = DataLoader(test_data, batch_size=1024)
+    # Load every file with its grids packed into 205 bytes each (ml/packed.py),
+    # so even 100,000+ hands fit on the GPU.
+    files = [load_packed(path) for path in args.data]
+    states, masks, labels, game_id = (torch.cat(parts) for parts in zip(*files))
+    del files
+    num_planes = 49
+    print(f"Loaded {len(labels):,} decisions from {game_id.unique().numel():,} games")
+    if args.test_data:
+        test_data = load_packed(args.test_data)[:3]
+        n_train = args.max_train_games or game_id.unique().numel()
+        keep = torch.isin(game_id, game_id.unique()[torch.randperm(game_id.unique().numel(),
+                          generator=torch.Generator().manual_seed(0))[:n_train]])
+        train_data = (states[keep], masks[keep], labels[keep])
+        print(f"Training on {len(train_data[2]):,} decisions from {n_train:,} games, "
+              f"testing on {len(test_data[2]):,} from {args.test_data}")
+    else:
+        train_data, test_data = split_by_game(states, masks, labels, game_id, args.test_fraction,
+                                              max_train_games=args.max_train_games)
+    del states, masks, labels, game_id
+    if args.shuffle_labels:
+        # Give every training row the discard from a random other row, but only
+        # among tiles that row can legally throw (so the mask stays correct):
+        # pick a random legal tile for each row. The test set is left untouched.
+        states_t, masks_t, labels_t = train_data
+        random_scores = torch.rand(masks_t.shape).masked_fill(~masks_t, -1.0)
+        train_data = (states_t, masks_t, random_scores.argmax(dim=1))
+        print("SANITY CHECK: training labels replaced by random legal tiles")
+    # Move everything to the GPU once (about 0.2 KB per decision when packed).
+    train_data = tuple(t.to(device) for t in train_data)
+    test_data = tuple(t.to(device) for t in test_data)
+    num_batches = -(-len(train_data[2]) // args.batch_size)
 
-    model = build_model(args.model, num_planes).to(device)
-    print(f"Model: {args.model}, {sum(p.numel() for p in model.parameters()):,} weights, on {device}")
+    size = ({"channels": args.channels, "blocks": args.blocks,
+             "table_summary": not args.no_table_summary}
+            if args.model == "suitgrid" else {})
+    model = build_model(args.model, num_planes, args.dropout, **size).to(device)
+    n_weights = sum(p.numel() for p in model.parameters())
+    print(f"Model: {args.model} {size}, dropout {args.dropout}, {n_weights:,} weights, on {device}")
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
+    # Learning-rate schedule: start at --lr and glide down to ~0 by the last
+    # epoch ("cosine annealing"). Big steps early, fine-tuning steps at the end.
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
     loss_fn = nn.CrossEntropyLoss()
 
     best_top1 = 0.0
     for epoch in range(1, args.epochs + 1):
+        epoch_start = time.time()
         total_loss = 0.0
-        for state, mask, label in train_loader:
-            state, mask, label = state.to(device).float(), mask.to(device), label.to(device)
+        correct = 0
+        for state, mask, label in batches(train_data, args.batch_size, shuffle=True):
             logits = model(state, mask)          # 1. predict
             loss = loss_fn(logits, label)        # 2. how wrong vs the greedy bot?
             optimizer.zero_grad()
             loss.backward()                      # 3. work out the nudge
             optimizer.step()                     # 4. apply it
             total_loss += loss.item()
+            correct += (logits.argmax(dim=1) == label).sum().item()
+        scheduler.step()
 
-        top1, top3 = evaluate(model, test_loader, device)
+        train_top1 = correct / len(train_data[2])
+        top1, top3 = evaluate(model, test_data)
         note = ""
         if top1 > best_top1:
             # Keep the best version seen so far, judged on the held-out games.
             best_top1 = top1
             torch.save({"state_dict": model.state_dict(), "num_planes": num_planes,
-                        "model_type": args.model},
-                       args.out)
+                        "model_type": args.model, "dropout": args.dropout, "size": size}, args.out)
             note = "  <- saved"
-        print(f"epoch {epoch:2d}  loss {total_loss / len(train_loader):.3f}  "
-              f"matches bot {top1:.1%}  (top-3 {top3:.1%}){note}")
+        # "train" = agreement on games it learns from (with dropout on);
+        # "test" = agreement on held-out games it never saw. A big gap between
+        # them means the network is memorising instead of learning (overfitting).
+        print(f"epoch {epoch:2d}  loss {total_loss / num_batches:.3f}  "
+              f"train {train_top1:.2%}  test {top1:.2%}  (top-3 {top3:.1%})  "
+              f"{time.time() - epoch_start:.0f}s{note}", flush=True)
 
-    print(f"\nBest test accuracy {best_top1:.1%}, model saved to {args.out}")
+    print(f"\nBest test accuracy {best_top1:.2%}, model saved to {args.out}")
 
     # Show one decision from a held-out game.
     checkpoint = torch.load(args.out)
     model.load_state_dict(checkpoint["state_dict"])
     model.eval()
-    state, mask, label = test_data[0]
+    state, mask, label = unpack_states(test_data[0][:1])[0], test_data[1][0], test_data[2][0]
     hand_counts = state[:4].float().sum(dim=0).long()   # lines 0-3 = hand
     hand = [TILE_NAMES[t] for t in range(NUM_TILE_TYPES) for _ in range(hand_counts[t])]
     with torch.no_grad():
