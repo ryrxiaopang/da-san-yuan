@@ -172,3 +172,72 @@ def test_parallel_collection_numbers_hands_uniquely():
     from collect_data import collect_parallel
     data, _ = collect_parallel(6, seed=0, workers=2, first_game_id=100)
     assert data["game_id"].unique().tolist() == list(range(100, 106))
+
+
+# --------------------------------------------------------------------------
+# Value head (critic) for RL
+# --------------------------------------------------------------------------
+def test_every_model_can_have_a_value_head():
+    from ml.model import build_model
+    state, mask = torch.rand(5, NUM_PLANES, 34), torch.ones(5, 34, dtype=torch.bool)
+    for name in ("mlp", "resnet", "suitgrid"):
+        model = build_model(name, NUM_PLANES, value_head=True).eval()
+        logits, value = model.forward_with_value(state, mask)
+        assert logits.shape == (5, 34) and value.shape == (5,)
+        assert torch.equal(logits, model(state, mask))              # same discard scores either way
+        size = sum(p.numel() for p in model.parameters())
+        assert size < 2_000_000, f"{name} with a value head has {size:,} weights"
+
+
+def test_value_head_is_optional_and_can_be_added_to_an_old_clone(tmp_path):
+    """An old discard-only checkpoint loads as before, and with value_head=True it gets
+    a fresh critic while its discard scores stay exactly the same (for RL)."""
+    import pytest
+    from ml.model import build_model, load_model
+    old = build_model("resnet", NUM_PLANES).eval()
+    path = tmp_path / "old.pt"
+    torch.save({"state_dict": old.state_dict(), "num_planes": NUM_PLANES, "model_type": "resnet"}, path)
+    state, mask = torch.rand(3, NUM_PLANES, 34), torch.ones(3, 34, dtype=torch.bool)
+    plain = load_model(path)
+    with pytest.raises(ValueError):
+        plain.forward_with_value(state, mask)
+    critic = load_model(path, value_head=True)
+    logits, value = critic.forward_with_value(state, mask)
+    assert torch.allclose(logits, old(state, mask)) and value.shape == (3,)
+
+
+def test_training_with_value_head_end_to_end(tmp_path):
+    from ml.model import load_model
+    data = tmp_path / "tiny.pt"
+    model = tmp_path / "tiny_ac.pt"
+    subprocess.run([sys.executable, os.path.join(ROOT, "data", "collect_data.py"),
+                    "--games", "20", "--out", str(data)], check=True, capture_output=True)
+    out = subprocess.run([sys.executable, os.path.join(ROOT, "ml", "train_bc.py"), str(data),
+                          "--epochs", "1", "--model", "suitgrid", "--channels", "16", "--blocks", "1",
+                          "--value-weight", "0.5", "--out", str(model)],
+                         check=True, capture_output=True, text=True, cwd=tmp_path)
+    assert "explains" in out.stdout
+    net = load_model(str(model))
+    assert net.value_head is not None
+    assert NetworkBot(str(model)).model is not None                # still plays as a discard bot
+
+
+def test_value_only_training_leaves_the_discard_head_unchanged(tmp_path):
+    """--init clone --value-only: the new file's discard scores must equal the clone's exactly."""
+    from ml.model import build_model, load_model
+    data = tmp_path / "tiny.pt"
+    clone = tmp_path / "clone.pt"
+    out = tmp_path / "clone_ac.pt"
+    size = {"channels": 16, "blocks": 1, "table_summary": True}
+    torch.manual_seed(0)
+    torch.save({"state_dict": build_model("suitgrid", NUM_PLANES, dropout=0.1, **size).state_dict(),
+                "num_planes": NUM_PLANES, "model_type": "suitgrid", "dropout": 0.1, "size": size}, clone)
+    subprocess.run([sys.executable, os.path.join(ROOT, "data", "collect_data.py"),
+                    "--games", "10", "--out", str(data)], check=True, capture_output=True)
+    subprocess.run([sys.executable, os.path.join(ROOT, "ml", "train_bc.py"), str(data),
+                    "--epochs", "1", "--init", str(clone), "--value-only", "--out", str(out)],
+                   check=True, capture_output=True, cwd=tmp_path)
+    state, mask = torch.rand(4, NUM_PLANES, 34), torch.ones(4, 34, dtype=torch.bool)
+    before, after = load_model(str(clone)), load_model(str(out))
+    logits, value = after.forward_with_value(state, mask)
+    assert torch.equal(before(state, mask), logits) and value.shape == (4,)

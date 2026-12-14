@@ -6,6 +6,14 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 
 ## Tasks by week
 
+### Winter Week 2 (from 2026-12-14): fair evaluation, and a critic for RL
+
+| Task | Status |
+|---|---|
+| Duplicate evaluation script: same deals, seats rotated, chips per hand with a 95% CI | Done: `tools/evaluate.py` |
+| Value head (critic) on both models, trained on chips per hand, so the clone loads into PPO | Done: frozen clone + critic trained on 80,000 hands (see below) |
+| (Week 3 item, done early) Duplicate matches of the clones vs GreedyBot; Milestone 1 = CI includes 0 | Done: both clones level with GreedyBot over 10,000 deals |
+
 ### Winter Week 1 (from 2026-12-14): more data, retrain the discard clone locally
 
 | Task | Status |
@@ -18,6 +26,87 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 | Save the work on a branch + PR, update docs for teammates | Done: branch `week1-clone` |
 
 ## Log
+
+### 2026-12-15: Value head (critic) for RL (branch `week2-eval`)
+
+**What and why.** RL needs two things from the network: which tile to throw
+(the *actor*, already trained by cloning) and a guess of how many chips the hand
+will bring from here (the *critic*). RL judges a move by "did things go better
+than the critic expected?", which is far less noisy than raw chips. All three
+networks now take `value_head=True`: a small extra head on the same body
+(`forward_with_value()`), predicting chips / 16. Plain `model(state, mask)` is
+unchanged, so `NetworkBot` and old files work as before.
+
+**Try 1: train both heads together from scratch** (`--value-weight 0.5`, same
+15,000 hands and settings as Week 1). It did not work well:
+
+| Model | Discard test accuracy (Week 1 → with critic) | Critic: explained variance at the end |
+|---|---|---|
+| suitgrid | 99.23% → 99.07% | +6% at epoch 5, then down to 0% |
+| team ResNet | 98.43% → 97.86% | +5% at epoch 1, then down to −6% |
+
+The critic memorised: its training error kept falling while its test error rose.
+Each hand gives about 42 rows with the *same* chips result, and that result is
+mostly luck, so with 15,000 hands the network can learn "this exact hand won 32
+chips" instead of anything general. Because the body is shared, that also cost
+the discard head accuracy.
+
+**Try 2 (kept): freeze the finished clone and train only a new value head on
+80,000 more hands** (`--init runs/suitgrid_nobn.pt --value-only`, files
+`greedy_20k_part1..4`, 3.4M rows, 4 epochs, about 4 minutes). Tested on the
+fresh 5,000-hand file (`tools/analyze_value.py`):
+
+| Model | Explains (all, 95% CI) | Early (80+ tiles left) | Middle (50–79) | Late (under 50) | Discard accuracy |
+|---|---|---|---|---|---|
+| suitgrid + critic | **4.4%** (3.8–4.9%) | 2.7% | 5.2% | 4.1% | 99.23% (unchanged) |
+| team ResNet + critic | 2.4% (2.0–2.8%) | 1.2% | 3.3% | 1.0% | 98.43% (unchanged) |
+| Baseline: table of average chips by shanten × tiles left × dealer | 2.6% | | | | |
+
+- **Is 4.4% any good?** "Explained variance" = how much of the spread in chips
+  the critic predicts (0% = always guessing the average). Most of a hand's
+  result is luck nobody can see yet (what the wall holds, what the others hold),
+  so the ceiling is low. The critic beats a hand-made baseline that knows how
+  close the hand is to winning (2.6%), and its CI (re-drawing whole hands 1,000
+  times) is well above 0, so it has learned something real. It points the right
+  way: it guesses +1.3 chips on average for seats that go on to win and −0.6
+  for those that don't.
+- The test that checks this: with `--value-only` the saved file's discard scores
+  are exactly the clone's (`ml/test_model.py`).
+- **`bc_model.pt` is now `runs/suitgrid_vonly.pt`** (suitgrid clone + critic).
+  The 10,000-deal duplicate match gives exactly the same result as before
+  (−0.024 chips per hand), as it should with identical discards.
+- During RL the critic keeps learning from the RL games; this is only a warm
+  start so the first updates aren't driven by a random critic.
+
+### 2026-12-14: Duplicate evaluation and Milestone 1 (branch `week2-eval`)
+
+**What duplicate evaluation is.** Every *deal* (one shuffled wall, one dealer,
+one round wind) is played 4 times. Each time the tested bot sits in a different
+seat, with GreedyBot in the other three. Over the 4 plays it has held every hand
+of the deal once, so the luck of the deal cancels out. Score per deal = its
+chips averaged over the 4 seats. 0 = level with GreedyBot. Deals use wall numbers
+from 5,000,000 (never a training or test hand). Script: `tools/evaluate.py`.
+
+**Sanity checks** (also in `tools/test_evaluate.py`):
+- GreedyBot vs 3 GreedyBots: exactly +0.000, CI +0.000 to +0.000 (all 4 plays
+  are the same game, and mahjong is zero-sum).
+- RandomBot vs 3 GreedyBots, 200 deals: −4.63 chips per hand (CI −5.37 to −3.90).
+- Same deals in, same numbers out (repeatable).
+
+**Results, 10,000 deals (40,000 hands) per clone vs 3 GreedyBots:**
+
+| Clone | Chips per hand | 95% CI | Changed the outcome of | Same discard as GreedyBot |
+|---|---|---|---|---|
+| suitgrid | −0.024 | −0.058 to +0.010 | 11.9% of deals | 99.2% of 424,365 |
+| team ResNet | −0.018 | −0.057 to +0.021 | 17.3% of deals | 98.4% of 424,517 |
+
+- **Milestone 1 met:** both CIs include 0, so both clones play level with
+  GreedyBot. They can't be told apart from each other either.
+- **How much luck the method removes:** the same 40,000 hands treated as
+  ordinary hands (as `play_bots.py` does) give ±0.141; duplicate gives ±0.034.
+  That is about 4x narrower, the same as playing about 17x more ordinary hands.
+  (With RandomBot the gain disappears, because it changes every deal.)
+- 10,000 deals take about 4.5 minutes on 14 cores.
 
 ### 2026-12-14: Combined with the team's Stage 4 work (branch `week1-clone`)
 
@@ -185,6 +274,14 @@ on, which is a sign of memorising (overfitting). More data is the usual fix.
   the PC or in the repo." It was on GitHub `main`; the local copy was behind.
 
 ## Decisions and why
+
+- **2026-12-15, critic trained on a frozen clone**: training both heads together
+  from scratch let the critic memorise and cost the discard head 0.2–0.6 points;
+  freezing the clone and training only the critic on 80,000 hands keeps the
+  discards exactly as cloned and gives the better critic. Kept for both models.
+- **2026-12-14, evaluation = duplicate matches**: 10,000 deals per comparison by
+  default; "level with" means the 95% CI includes 0. Fixed dealer/round-wind
+  cycle per deal (not the dealer rule) so all 4 rotations of a deal match.
 
 - **2026-12-14, keep both discard clones** (xiaopang): keep the team ResNet
   (`resnet`, 343k weights, 98.4%) and `suitgrid` (1.85M weights, 99.2%) side by

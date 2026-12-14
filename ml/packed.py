@@ -54,3 +54,10 @@ def load_packed(path, chunk=100_000):
     packed = torch.cat([pack_states(states[i:i + chunk]) for i in range(0, len(states), chunk)])
     return (packed, data["masks"].bool().clone(), data["labels"].long().clone(),
             data["game_id"].long().clone())
+
+
+def load_points(path):
+    """The chips each row's seat won or lost in its hand (the value head's target),
+    as float32. Files from before this column existed give None."""
+    data = torch.load(path, mmap=True)
+    return data["points"].float().clone() if "points" in data else None

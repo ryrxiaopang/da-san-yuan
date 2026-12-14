@@ -1,6 +1,18 @@
 """
 The neural networks. Kept in one place so training, the bots and (later) RL all
 build exactly the same network.
+
+Every network has a discard head (the "actor" or "policy": one score per tile).
+Built with value_head=True it also has a value head (the "critic"): one number
+that guesses how many chips this seat will win or lose in the hand, from what it
+can see right now. Both heads share the same body, so what the body learns for
+one helps the other. RL (PPO, REINFORCE with a baseline) needs both.
+
+    logits = model(state, mask)                          # discard scores only
+    logits, value = model.forward_with_value(state, mask)  # both heads
+
+The value is in chips / VALUE_SCALE (so typical values are between -1 and +1);
+multiply by VALUE_SCALE to get chips.
 """
 
 import torch
@@ -8,6 +20,19 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 NUM_TILE_TYPES = 34
+VALUE_SCALE = 16.0      # value head predicts chips / 16 (chips per hand: std about 14, range -64..+96)
+
+
+def _value_head(width, hidden):
+    """The critic: a small network that turns the body's summary into one number."""
+    return nn.Sequential(nn.Linear(width, hidden), nn.ReLU(), nn.Linear(hidden, 1))
+
+
+def _value(head, summary):
+    """[batch, width] -> [batch] value, or an error if the network was built without a critic."""
+    if head is None:
+        raise ValueError("this network has no value head (build it with value_head=True)")
+    return head(summary).squeeze(1)
 
 
 class DiscardNet(nn.Module):
@@ -18,7 +43,7 @@ class DiscardNet(nn.Module):
     Output: one score ("logit") per tile type [batch, 34]; higher = more likely to discard
     """
 
-    def __init__(self, num_planes):
+    def __init__(self, num_planes, value_head=False):
         super().__init__()
         self.layers = nn.Sequential(
             nn.Flatten(),                                   # 49 x 34 grid -> one row of 1,666 numbers
@@ -28,11 +53,17 @@ class DiscardNet(nn.Module):
             nn.ReLU(),
             nn.Linear(256, NUM_TILE_TYPES),
         )
+        self.value_head = _value_head(256, 64) if value_head else None
 
     def forward(self, state, legal_mask):
-        logits = self.layers(state)
+        return self.forward_with_value(state, legal_mask, want_value=False)[0]
+
+    def forward_with_value(self, state, legal_mask, want_value=True):
+        body = self.layers[:-1](state)                      # everything but the last layer: [batch, 256]
+        logits = self.layers[-1](body)
+        value = _value(self.value_head, body) if want_value else None
         # Action masking: tiles you can't discard get probability ~0.
-        return logits.masked_fill(~legal_mask, -1e9)
+        return logits.masked_fill(~legal_mask, -1e9), value
 
 
 # --------------------------------------------------------------------------
@@ -77,7 +108,7 @@ class DiscardResNet(nn.Module):
     Output: one score per tile type [batch, 34], illegal tiles masked
     """
 
-    def __init__(self, num_planes, channels=64, num_blocks=6):
+    def __init__(self, num_planes, channels=64, num_blocks=6, value_head=False):
         super().__init__()
         self.channels = channels
         self.suit_in = nn.Conv1d(num_planes, channels, kernel_size=3, padding=1)
@@ -89,8 +120,12 @@ class DiscardResNet(nn.Module):
         self.suit_out = nn.Conv1d(channels, 1, kernel_size=1)
         self.honour_out = nn.Conv1d(channels, 1, kernel_size=1)
         self.relu = nn.ReLU()
+        self.value_head = _value_head(channels, 64) if value_head else None
 
     def forward(self, state, legal_mask):
+        return self.forward_with_value(state, legal_mask, want_value=False)[0]
+
+    def forward_with_value(self, state, legal_mask, want_value=True):
         batch, planes = state.shape[0], state.shape[1]
         # [batch, P, 27] -> three suits of 9, stacked as separate rows: [batch * 3, P, 9]
         suits = state[:, :, :27].reshape(batch, planes, 3, 9).permute(0, 2, 1, 3).reshape(batch * 3, planes, 9)
@@ -105,7 +140,13 @@ class DiscardResNet(nn.Module):
         suit_logits = self.suit_out(s).reshape(batch, 27)                   # back to 1m..9s order
         honour_logits = self.honour_out(h).reshape(batch, 7)
         logits = torch.cat([suit_logits, honour_logits], dim=1)
-        return logits.masked_fill(~legal_mask, -1e9)
+        value = None
+        if want_value:
+            # Average every feature over all 34 tiles: a summary of the whole table.
+            suit_sum = s.reshape(batch, 3, self.channels, 9).sum(dim=(1, 3))
+            summary = (suit_sum + h.sum(dim=2)) / NUM_TILE_TYPES             # [batch, channels]
+            value = _value(self.value_head, summary)
+        return logits.masked_fill(~legal_mask, -1e9), value
 
 
 # --------------------------------------------------------------------------
@@ -174,7 +215,8 @@ class SuitGridResNet(nn.Module):
     dropout: chance each feature map is zeroed while training (0.1 worked best).
     """
 
-    def __init__(self, num_planes, dropout=0.0, channels=128, blocks=6, table_summary=True):
+    def __init__(self, num_planes, dropout=0.0, channels=128, blocks=6, table_summary=True,
+                 value_head=False):
         super().__init__()
         self.stem = nn.Conv2d(num_planes, channels, (1, 3), padding=(0, 1))
         self.blocks = nn.Sequential(*[_GridBlock(channels, dropout, table_summary)
@@ -188,31 +230,50 @@ class SuitGridResNet(nn.Module):
             nn.Dropout(dropout),
             nn.Linear(256, NUM_TILE_TYPES),
         )
+        self.value_head = _value_head(channels, 256) if value_head else None
 
     def forward(self, state, legal_mask):
+        return self.forward_with_value(state, legal_mask, want_value=False)[0]
+
+    def forward_with_value(self, state, legal_mask, want_value=True):
         x = self.blocks(F.relu(self.stem(to_suit_grid(state))))
         per_tile = from_suit_grid(self.tile_head(x)).squeeze(1)    # [batch, 34]
         logits = per_tile + self.global_head(x)
-        return logits.masked_fill(~legal_mask, -1e9)
+        # Value: average each feature map over the 34 real tile spots (a summary
+        # of the whole table), then the small critic network.
+        value = _value(self.value_head, from_suit_grid(x).mean(dim=2)) if want_value else None
+        return logits.masked_fill(~legal_mask, -1e9), value
 
 
 MODELS = {"mlp": DiscardNet, "resnet": DiscardResNet, "suitgrid": SuitGridResNet}
 
 
-def build_model(model_type, num_planes, dropout=0.0, **size):
+def build_model(model_type, num_planes, dropout=0.0, value_head=False, **size):
     """Make a network by name: "mlp" (DiscardNet), "resnet" (DiscardResNet) or
     "suitgrid" (SuitGridResNet). dropout and size (channels=, blocks=,
-    table_summary=) only apply to "suitgrid"."""
+    table_summary=) only apply to "suitgrid". value_head=True adds the critic."""
     if model_type == "suitgrid":
-        return SuitGridResNet(num_planes, dropout=dropout, **size)
-    return MODELS[model_type](num_planes)
+        return SuitGridResNet(num_planes, dropout=dropout, value_head=value_head, **size)
+    return MODELS[model_type](num_planes, value_head=value_head)
 
 
-def load_model(path, device="cpu"):
+def load_model(path, device="cpu", value_head=None):
     """Load a checkpoint saved by ml/train_bc.py, ready to play (eval mode).
-    Older checkpoints don't say which network they are; those are all the MLP."""
+    Older checkpoints don't say which network they are; those are all the MLP.
+
+    value_head: None = build it exactly as saved. True = make sure it has a
+    critic: if the checkpoint has none (an older discard-only clone), a fresh,
+    untrained value head is added and the rest is loaded as usual (for RL)."""
     checkpoint = torch.load(path, map_location=device)
+    saved_value = checkpoint.get("value_head", False)
+    want_value = saved_value if value_head is None else value_head
     model = build_model(checkpoint.get("model_type", "mlp"), checkpoint["num_planes"],
-                        checkpoint.get("dropout", 0.0), **checkpoint.get("size", {}))
-    model.load_state_dict(checkpoint["state_dict"])
+                        checkpoint.get("dropout", 0.0), value_head=want_value,
+                        **checkpoint.get("size", {}))
+    state = checkpoint["state_dict"]
+    if not want_value:                                   # drop a saved critic we were asked to leave out
+        state = {k: v for k, v in state.items() if not k.startswith("value_head.")}
+    missing, unexpected = model.load_state_dict(state, strict=False)
+    assert not unexpected, f"checkpoint has weights this network doesn't: {unexpected}"
+    assert all(k.startswith("value_head.") for k in missing), f"weights missing from checkpoint: {missing}"
     return model.to(device).eval()
