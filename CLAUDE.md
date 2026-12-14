@@ -43,7 +43,8 @@ the same test split. MLP: 61.3% test accuracy (best epoch 9, then overfits),
 19), 94.9% agreement at the table, points level with GreedyBot. ResNet kept.
 Winter Week 1 (GPU, 15,000 training hands, 5,000 fresh test hands): ResNet 98.43%
 (98.4% at the table); new `suitgrid` model 99.23% (99.2% at the table). Both
-level with GreedyBot on points. Which one to keep is still open (see PROGRESS.md).
+level with GreedyBot on points. Both are kept; `suitgrid` is used for now, and we
+swap to the smaller ResNet later if size becomes a problem.
 Next: stage 5. The old Rust project lives on the `old` branch.
 
 ## Decisions already made

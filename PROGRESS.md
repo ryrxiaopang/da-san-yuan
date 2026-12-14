@@ -53,8 +53,8 @@ script. Tested on the fresh 5,000-hand file, then 1,000 hands at the table
   did on 5,000 hands (95.5%), so the extra data helped it too.
 - `suitgrid` wins on both numbers by about 0.8 points, but it is 5.4x bigger.
   CLAUDE.md says a bigger model is kept only if it *clearly* beats the simpler
-  one on both. **For the team to decide.** Locally `bc_model.pt` is the
-  suitgrid one for now.
+  one on both. **Decided:** keep both, swap later if size is a problem (see
+  "Decisions and why"). `bc_model.pt` is the suitgrid one for now.
 - The team ResNet's train score (99.9%) is well above its test score (98.4%), so
   it is memorising a little. Dropout or more data may close that gap; not tried yet.
 
@@ -185,6 +185,11 @@ on, which is a sign of memorising (overfitting). More data is the usual fix.
   the PC or in the repo." It was on GitHub `main`; the local copy was behind.
 
 ## Decisions and why
+
+- **2026-12-14, keep both discard clones** (xiaopang): keep the team ResNet
+  (`resnet`, 343k weights, 98.4%) and `suitgrid` (1.85M weights, 99.2%) side by
+  side. Use `suitgrid` for now; swap to the smaller ResNet later if size becomes
+  a problem (for example for the web demo or fast RL self-play).
 
 - **2026-12-14, work on branches** (xiaopang): every piece of work goes on its own
   branch with a pull request to `main`, so nobody's work gets overwritten.
