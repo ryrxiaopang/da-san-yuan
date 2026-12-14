@@ -13,3 +13,5 @@ __pycache__/
 # Old Rust build output, if you still have it locally
 /target
 /data/*.csv
+# Training runs (logs and checkpoints stay local)
+/runs/

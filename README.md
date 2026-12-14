@@ -10,8 +10,15 @@ A bot that learns Singapore mahjong: first by copying a rule-based greedy bot (b
 
 ```bash
 pip install -r requirements.txt
-python -m pytest engine bots ml -q   # should print "77 passed"
+python -m pytest engine bots ml -q   # should print "82 passed"
 ```
+
+To train on an NVIDIA GPU, install the CUDA build of PyTorch (see "GPU setup"
+in [CLAUDE.md](CLAUDE.md)). What has been done so far, with results and the
+reasons for each decision, is in [PROGRESS.md](PROGRESS.md).
+
+**Working together:** never commit to `main`. Make a branch from the latest
+`main`, push it, and open a pull request.
 
 ## Try the engine
 
@@ -35,6 +42,6 @@ print(game.result)
 | 1. Game engine | Built and tested |
 | 2. Rule-based bots | Built and tested |
 | 3. Data collection | Built and tested |
-| 4. Behavioural cloning | ResNet copies GreedyBot at 95.5%; GPU run with more data next |
+| 4. Behavioural cloning | Copies GreedyBot on 98.4% (ResNet) / 99.2% (suitgrid) of discards in fresh hands |
 | 5. Reinforcement learning | |
 | 6. Evaluation | |

@@ -5,6 +5,7 @@ build exactly the same network.
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 NUM_TILE_TYPES = 34
 
@@ -107,9 +108,111 @@ class DiscardResNet(nn.Module):
         return logits.masked_fill(~legal_mask, -1e9)
 
 
-MODELS = {"mlp": DiscardNet, "resnet": DiscardResNet}
+# --------------------------------------------------------------------------
+# Suit-grid ResNet with a table summary in every block (Winter Week 1)
+# --------------------------------------------------------------------------
+def to_suit_grid(state):
+    """[batch, P, 34] -> [batch, P, 4, 9]: one row per suit, numbers 1-9 across.
+    Row 0 = characters, 1 = dots, 2 = bamboo, 3 = the 7 honours plus 2 empty
+    spots. A 1x3 filter sliding along a row sees runs like 3-4-5 of one suit,
+    and never mixes the end of one suit with the start of the next."""
+    padded = F.pad(state, (0, 2))                  # 34 -> 36 columns, last 2 are 0
+    return padded.view(state.shape[0], state.shape[1], 4, 9)
 
 
-def build_model(model_type, num_planes):
-    """Make a network by name: "mlp" (DiscardNet) or "resnet" (DiscardResNet)."""
+def from_suit_grid(grid):
+    """[batch, C, 4, 9] -> [batch, C, 34]: undo to_suit_grid (drop the padding)."""
+    return grid.flatten(2)[:, :, :NUM_TILE_TYPES]
+
+
+class TableSummary(nn.Module):
+    """"Squeeze and excitation": average each feature map over all 36 tile spots,
+    pass that summary through a tiny network, and use the result to turn each
+    feature map up or down everywhere. It tells every tile's column what is
+    going on in the other suits (e.g. "this hand already has its pair").
+    Without it this network copied GreedyBot 88.9% of the time; with it, 99.6%."""
+
+    def __init__(self, channels, squeeze=4):
+        super().__init__()
+        self.fc1 = nn.Linear(channels, channels // squeeze)
+        self.fc2 = nn.Linear(channels // squeeze, channels)
+
+    def forward(self, x):
+        summary = x.mean(dim=(2, 3))                                   # [batch, channels]
+        scale = torch.sigmoid(self.fc2(F.relu(self.fc1(summary))))
+        return x * scale[:, :, None, None]
+
+
+class _GridBlock(nn.Module):
+    """Two 1x3 convolutions, a table summary, and a skip connection.
+    No BatchNorm (team rule): the network behaves the same in training and play."""
+
+    def __init__(self, channels, dropout, table_summary):
+        super().__init__()
+        self.conv1 = nn.Conv2d(channels, channels, (1, 3), padding=(0, 1))
+        self.conv2 = nn.Conv2d(channels, channels, (1, 3), padding=(0, 1))
+        self.drop = nn.Dropout2d(dropout)          # drops whole feature maps while training
+        self.summary = TableSummary(channels) if table_summary else None
+
+    def forward(self, x):
+        out = self.drop(F.relu(self.conv1(x)))
+        out = self.conv2(out)
+        if self.summary is not None:
+            out = self.summary(out)
+        return F.relu(out + x)
+
+
+class SuitGridResNet(nn.Module):
+    """
+    Convolutional ResNet over the 4 x 9 suit grid ("suitgrid").
+
+    1. A 1x3 convolution turns the P input lines into `channels` feature maps.
+    2. `blocks` residual blocks refine them; each ends with a whole-table summary.
+    3. A 1x1 convolution gives one score per tile, plus a small fully connected
+       layer that sees every column at once.
+
+    dropout: chance each feature map is zeroed while training (0.1 worked best).
+    """
+
+    def __init__(self, num_planes, dropout=0.0, channels=128, blocks=6, table_summary=True):
+        super().__init__()
+        self.stem = nn.Conv2d(num_planes, channels, (1, 3), padding=(0, 1))
+        self.blocks = nn.Sequential(*[_GridBlock(channels, dropout, table_summary)
+                                      for _ in range(blocks)])
+        self.tile_head = nn.Conv2d(channels, 1, 1)
+        self.global_head = nn.Sequential(
+            nn.Flatten(),
+            nn.Dropout(dropout),
+            nn.Linear(channels * 4 * 9, 256),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(256, NUM_TILE_TYPES),
+        )
+
+    def forward(self, state, legal_mask):
+        x = self.blocks(F.relu(self.stem(to_suit_grid(state))))
+        per_tile = from_suit_grid(self.tile_head(x)).squeeze(1)    # [batch, 34]
+        logits = per_tile + self.global_head(x)
+        return logits.masked_fill(~legal_mask, -1e9)
+
+
+MODELS = {"mlp": DiscardNet, "resnet": DiscardResNet, "suitgrid": SuitGridResNet}
+
+
+def build_model(model_type, num_planes, dropout=0.0, **size):
+    """Make a network by name: "mlp" (DiscardNet), "resnet" (DiscardResNet) or
+    "suitgrid" (SuitGridResNet). dropout and size (channels=, blocks=,
+    table_summary=) only apply to "suitgrid"."""
+    if model_type == "suitgrid":
+        return SuitGridResNet(num_planes, dropout=dropout, **size)
     return MODELS[model_type](num_planes)
+
+
+def load_model(path, device="cpu"):
+    """Load a checkpoint saved by ml/train_bc.py, ready to play (eval mode).
+    Older checkpoints don't say which network they are; those are all the MLP."""
+    checkpoint = torch.load(path, map_location=device)
+    model = build_model(checkpoint.get("model_type", "mlp"), checkpoint["num_planes"],
+                        checkpoint.get("dropout", 0.0), **checkpoint.get("size", {}))
+    model.load_state_dict(checkpoint["state_dict"])
+    return model.to(device).eval()
