@@ -45,6 +45,12 @@ Winter Week 1 (GPU, 15,000 training hands, 5,000 fresh test hands): ResNet 98.43
 (98.4% at the table); new `suitgrid` model 99.23% (99.2% at the table). Both
 level with GreedyBot on points. Both are kept; `suitgrid` is used for now, and we
 swap to the smaller ResNet later if size becomes a problem.
+Winter Week 2: duplicate evaluation (`tools/evaluate.py`): both clones are level
+with GreedyBot over 10,000 deals (suitgrid −0.024, CI −0.058 to +0.010 chips per
+hand), so Milestone 1 is met. All three networks can carry a value head
+(critic); `bc_model.pt` is now the suitgrid clone plus a critic trained on
+80,000 hands (explains 4.4% of chips per hand; discard play unchanged), ready
+to load into RL. Details in PROGRESS.md.
 Next: stage 5. The old Rust project lives on the `old` branch.
 
 ## Decisions already made
@@ -80,6 +86,21 @@ Next: stage 5. The old Rust project lives on the `old` branch.
 - **Comparing models:** same games, same test split, and two numbers — test
   accuracy and agreement with GreedyBot at the table. A bigger model is only kept
   if it clearly beats the simpler one on both. Always keep "save the best epoch".
+- **Value head (critic), Winter Week 2:** every network can be built with
+  `value_head=True`: a small extra head on the same body that guesses this seat's
+  chips for the hand, in chips / 16 (`VALUE_SCALE`). Train it on a finished,
+  frozen clone (`train_bc.py --init clone.pt --value-only`, on lots of hands);
+  training both heads together from scratch (`--value-weight 0.5`) made the
+  critic memorise and cost discard accuracy (see PROGRESS.md, Week 2).
+  `model(state, mask)` still returns discard scores only, so bots don't change;
+  RL calls `model.forward_with_value(state, mask)`. `load_model(path,
+  value_head=True)` adds a fresh critic to an older discard-only checkpoint.
+- **Evaluation = duplicate matches (Winter Week 2):** each deal (wall, dealer,
+  round wind) is played 4 times with the tested bot in each seat and the
+  baseline in the other three; score = its chips averaged over the 4 seats,
+  with a 95% CI over deals. Deals start at wall number 5,000,000 (never a
+  training or BC test hand). Dealer = deal % 4, round wind = (deal // 4) % 4.
+  "Level with" a baseline means the CI includes 0.
 - **No human game data.** All training data comes from bots.
 - **Rules:** RULES.md is the rulebook (min 1 tai, max 5, payment table, draw at
   15 live tiles, no instant kong/animal payments).
@@ -164,20 +185,22 @@ One row per discard, from all 4 bots, each from that bot's own point of view.
 | `bots/random_bot.py` | `RandomBot`: wins when it can, otherwise random legal moves. Lowest benchmark. |
 | `bots/greedy_bot.py` | `GreedyBot`: the teacher, rules under "GreedyBot details" above. |
 | `tools/play_bots.py` | Bots play each other; prints points per hand, wins, deal-ins, tai. |
+| `tools/analyze_value.py` | How well a value head predicts chips, early/middle/late in the hand, with a 95% CI (whole hands re-drawn). |
+| `tools/evaluate.py` | Duplicate evaluation: tested bot vs 3 baseline bots on the same deals, seats rotated. Chips per hand with a 95% CI. Tests in `tools/test_evaluate.py`. |
 | `tools/merge_data.py` | Combine data files (renumbers game_id so the split by game stays honest). |
 | `tools/crosscheck_old_data.py` | One-off check that the engine (and shanten, with `--shanten`) matches the old Rust engine on its recorded games. |
 | `ml/encode.py` | `encode(view)`: the 49 × 34 input grid and the legal-discard mask. |
 | `data/collect_data.py` | 4 GreedyBots play hands with the real engine; every discard saved as a row. |
 | `ml/test_encode.py` | Checks every grid line, no hidden information, and that the data file loads in `train_bc.py`. |
 | `ml/model.py` | The networks: `DiscardNet` ("mlp"), `DiscardResNet` ("resnet") and `SuitGridResNet` ("suitgrid"). `load_model(path)` loads any saved one. Training, bots and RL all import from here. |
-| `ml/train_bc.py` | Behavioral cloning. Loads one or more data files (packed onto the GPU), splits by game or uses a separate `--test-data` file, trains `--model mlp/resnet/suitgrid`, saves the best model by test accuracy. Also `--seed` and `--shuffle-labels` (sanity check). |
+| `ml/train_bc.py` | Behavioral cloning. Loads one or more data files (packed onto the GPU), splits by game or uses a separate `--test-data` file, trains `--model mlp/resnet/suitgrid`, saves the best model by test accuracy. Also `--seed` and `--shuffle-labels` (sanity check). Value head: `--value-weight` (both heads together) or `--init clone.pt --value-only` (frozen clone, critic only). |
 | `ml/packed.py` | Packs the grid into 205 bytes (bits) so 100k+ hands fit on the GPU while training; unpacks it exactly. |
 | `tools/verify_bc.py` | Checks a clone's score is real: no test hands in training, baselines (random legal tile 10.0%, untrained 12.4%), 95% confidence interval. |
 | `tools/analyze_bc.py` | Sorts a clone's disagreements with GreedyBot: same quality (tie-break only), fewer useful tiles, worse shanten. |
 | `PROGRESS.md` | Dated log of what was done, results and decisions. Add to it after every step. |
 | `bots/network_bot.py` | `NetworkBot`: a trained model chooses discards; wins/kongs/claims follow GreedyBot's rules. Reports how often it matches GreedyBot. |
 | `ml/test_model.py` | Network masking, NetworkBot legality, and a tiny end-to-end training run. |
-| `bc_model.pt` | Saved BC weights: `{"state_dict", "num_planes", "model_type", "dropout", "size"}`. Load with `ml.model.load_model`. Loaded by the RL stage. |
+| `bc_model.pt` | Saved BC weights: `{"state_dict", "num_planes", "model_type", "dropout", "size", "value_head", "value_scale"}` (the last two only in Week 2+ files). Load with `ml.model.load_model`. Loaded by the RL stage. |
 
 Layout (planned parts marked *):
 ```
@@ -185,15 +208,15 @@ engine/   tiles.py, game.py, scoring.py, shanten.py, view.py, test_*.py
 bots/     random_bot.py, greedy_bot.py, network_bot.py, test_bots.py
 data/     collect_data.py
 ml/       encode.py, model.py, packed.py, train_bc.py, train_ppo.py*, test_encode.py, test_model.py
-tools/    crosscheck_old_data.py, play_bots.py, merge_data.py, verify_bc.py, analyze_bc.py
-evaluate.py*
+tools/    crosscheck_old_data.py, play_bots.py, merge_data.py, verify_bc.py, analyze_bc.py,
+          evaluate.py, test_evaluate.py, analyze_value.py
 ```
 
 ## Commands
 
 ```bash
 pip install -r requirements.txt
-python -m pytest engine bots ml -q              # all tests (about 1 minute)
+python -m pytest engine bots ml tools -q        # all tests (about 1 minute)
 python tools/play_bots.py --hands 1000 --bots greedy,greedy,random,random
 python data/collect_data.py --games 5000 --out greedy_games.pt
 python ml/train_bc.py greedy_games.pt --epochs 20 --model mlp      # or --model resnet
@@ -207,6 +230,14 @@ python data/collect_data.py --games 5000 --workers 14 --first-game-id 1000000 --
 python ml/train_bc.py datasets/greedy_20k.pt --model suitgrid --dropout 0.1 --test-fraction 0.25 --out bc_model.pt
 python tools/verify_bc.py --train datasets/greedy_20k.pt --test datasets/greedy_test5k.pt --models bc_model.pt
 python tools/analyze_bc.py datasets/greedy_20k.pt bc_model.pt --test-fraction 0.25
+```
+Week 2 (value head + duplicate evaluation):
+```bash
+python ml/train_bc.py datasets/greedy_20k.pt --model suitgrid --dropout 0.1 --test-fraction 0.25 --out runs/suitgrid_nobn.pt
+python ml/train_bc.py datasets/greedy_20k_part1.pt datasets/greedy_20k_part2.pt datasets/greedy_20k_part3.pt datasets/greedy_20k_part4.pt --test-data datasets/greedy_test5k.pt --init runs/suitgrid_nobn.pt --value-only --epochs 4 --out bc_model.pt
+python tools/analyze_value.py datasets/greedy_test5k.pt bc_model.pt          # how good is the critic?
+python tools/evaluate.py --bot net --model bc_model.pt --vs greedy --deals 10000 --workers 14
+python tools/evaluate.py --bot greedy --vs greedy --deals 200     # sanity check: must print exactly +0.000
 ```
 `--workers` = CPU cores to use. `--first-game-id` gives a file its own range of
 hand numbers (and so different walls); use it for every extra file so files can
@@ -237,3 +268,6 @@ take about 4 minutes and make a 2.9 GB file (850,343 discards). While training,
 - **Adam:** the optimizer that adjusts weights; `lr` is its step size.
 - **Shanten:** number of tiles away from a ready hand.
 - **Duplicate evaluation:** replay the same walls with rotated seats to cancel out luck.
+- **95% confidence interval (CI):** the range the true average very likely lies in. If it includes 0, the two bots can't be told apart yet.
+- **Actor / critic:** the discard head (picks moves) / the value head (guesses how many chips the hand will bring). RL uses the critic's guess as a baseline: a move is good if things went better than the critic expected.
+- **Explained variance:** how much of the spread in results the critic predicts. 0% = no better than always guessing the average; 100% = perfect.
