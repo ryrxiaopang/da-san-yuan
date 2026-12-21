@@ -1,0 +1,300 @@
+"""
+REINFORCE: the first reinforcement learning (RL) step. The clone plays against
+itself and learns from the chips it wins and loses, not from GreedyBot's answers.
+
+    python ml/train_reinforce.py --init bc_model.pt --iterations 300 --workers 14 --out runs/reinforce.pt
+
+How it works, one iteration at a time:
+    1. PLAY.  The network plays a few thousand hands in all 4 seats. It doesn't always
+              throw its favourite tile: it picks at random, following its own
+              probabilities, so it sometimes tries something else (exploration).
+    2. SCORE. For every discard: advantage = chips this seat ended with - baseline.
+              The baseline is "what we'd expect here", so a positive advantage
+              means the hand went better than expected.
+    3. LEARN. Raise the probability of discards with a positive advantage, lower the
+              ones with a negative advantage:
+                  loss = - average( log(probability of the discard) x advantage )
+              That line is the whole REINFORCE algorithm. Each batch of hands is used
+              for exactly one step, then thrown away, because it describes how the
+              OLD network plays. (PPO's main trick is reusing a batch safely.)
+
+Baselines (--baseline):
+    deal    Every deal (same wall, dealer, wind) is played --repeats times. The baseline
+            is the average chips the same seat got in the OTHER plays of that deal.
+            The luck of the deal cancels out, as in tools/evaluate.py.
+    critic  The value head's guess from what the seat can see. Only the value head
+            is trained here; the rest of the critic stays the frozen clone.
+    none    No baseline: raw chips.
+    A baseline never changes what is learned on average, it only removes noise.
+
+Safety rope: --kl-weight adds a penalty for drifting away from the clone (KL
+    divergence: 0 = identical probabilities, bigger = more different).
+
+--temperature: the clone is almost 100% sure of every tile, so it would never try
+    anything new. Dividing its scores by a temperature above 1 makes the
+    probabilities less extreme. Its favourite tile stays the same, and the bot
+    always throws its favourite when it plays for real (NetworkBot).
+
+Wins, kongs and pongs follow GreedyBot's fixed rules; the network only decides discards.
+"""
+
+import argparse
+import multiprocessing
+import os
+import sys
+import time
+
+import torch
+import torch.nn.functional as F
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from bots.greedy_bot import GreedyBot                      # noqa: E402
+from engine.game import WIN, Action, Game                  # noqa: E402
+from engine.view import view_for                           # noqa: E402
+from ml.encode import encode                               # noqa: E402
+from ml.model import VALUE_SCALE, load_model               # noqa: E402
+from ml.packed import pack_states, unpack_states           # noqa: E402
+from tools.evaluate import deal_setup, evaluate            # noqa: E402
+
+FIRST_TRAIN_DEAL = 10_000_000      # training walls: never used for cloning, checks or the final test
+FIRST_CHECK_DEAL = 6_000_000       # walls for the checks during training (final test: 5,000,000)
+
+
+# ---------------------------------------------------------------------------
+# Step 1: play. Worker processes run the games; the main process runs the network.
+# ---------------------------------------------------------------------------
+def fixed_rule_action(view, rules):
+    """The move if GreedyBot's fixed rules decide it, or None if it's a discard (network's job)."""
+    if WIN in view.legal:
+        return WIN
+    if view.phase == "turn":
+        kongs = [a for a in view.legal if a.kind == "kong"]
+        return kongs[0] if kongs else None
+    return rules.choose_action(view)
+
+
+def advance(game, rules):
+    """Play the fixed-rule moves until the network must discard. Returns that seat's
+    view, or None if the hand is over."""
+    while not game.is_over():
+        seat = game.to_act()
+        view = view_for(game, seat)
+        action = fixed_rule_action(view, rules)
+        if action is None:
+            return view
+        game.apply(seat, action)
+    return None
+
+
+def play_worker(conn):
+    """One CPU core. Gets a list of (game number, deal), plays those games side by side,
+    asks the main process for all the discards at once, and finally sends the chips."""
+    torch.set_num_threads(1)
+    rules = GreedyBot()
+    while (jobs := conn.recv()) is not None:
+        games = {number: Game(**deal_setup(deal)) for number, deal in jobs}
+        waiting = {number: advance(game, rules) for number, game in games.items()}
+        while True:
+            waiting = {number: view for number, view in waiting.items() if view is not None}
+            if not waiting:
+                break
+            grids = [encode(view) for view in waiting.values()]
+            conn.send((pack_states(torch.stack([state for state, _ in grids])).numpy(),
+                       torch.stack([mask for _, mask in grids]).numpy(),
+                       list(waiting), [view.seat for view in waiting.values()]))
+            for (number, view), tile in zip(waiting.items(), conn.recv()):
+                games[number].apply(view.seat, Action("discard", tile))
+                waiting[number] = advance(games[number], rules)
+        conn.send({number: game.result.deltas for number, game in games.items()})
+
+
+class SelfPlay:
+    """Plays many hands at once with the current network in all 4 seats."""
+
+    def __init__(self, workers):
+        self.conns, self.processes = [], []
+        for _ in range(workers):
+            ours, theirs = multiprocessing.Pipe()
+            process = multiprocessing.Process(target=play_worker, args=(theirs,), daemon=True)
+            process.start()
+            self.conns.append(ours)
+            self.processes.append(process)
+
+    def play(self, model, deals, repeats, temperature, device):
+        """Returns one row per discard: states (packed), masks, actions, game, seat;
+        and chips [deals * repeats, 4]. Game number = deal index * repeats + repeat."""
+        jobs = [(d * repeats + r, deal) for d, deal in enumerate(deals) for r in range(repeats)]
+        active = []
+        for i, conn in enumerate(self.conns):
+            conn.send(jobs[i::len(self.conns)])
+            active.append(conn)
+        rows = {"states": [], "masks": [], "actions": [], "game": [], "seat": []}
+        chips = torch.zeros(len(jobs), 4)
+        while active:
+            messages = [(conn, conn.recv()) for conn in active]
+            for conn, message in messages:
+                if isinstance(message, dict):                  # this worker's games are finished
+                    active.remove(conn)
+                    for number, deltas in message.items():
+                        chips[number] = torch.tensor(deltas, dtype=torch.float32)
+            asks = [(conn, m) for conn, m in messages if not isinstance(m, dict)]
+            if not asks:
+                continue
+            states = torch.cat([torch.from_numpy(m[0]) for _, m in asks]).to(device)
+            masks = torch.cat([torch.from_numpy(m[1]) for _, m in asks]).to(device)
+            with torch.no_grad():
+                probs = torch.softmax(model(unpack_states(states), masks) / temperature, dim=1)
+            actions = torch.multinomial(probs, 1)[:, 0]        # pick a tile at random, by probability
+            tiles, start = actions.tolist(), 0
+            for conn, m in asks:
+                conn.send(tiles[start:start + len(m[2])])
+                start += len(m[2])
+            rows["states"].append(states)
+            rows["masks"].append(masks)
+            rows["actions"].append(actions)
+            rows["game"].append(torch.tensor([g for _, m in asks for g in m[2]]))
+            rows["seat"].append(torch.tensor([s for _, m in asks for s in m[3]]))
+        return {k: torch.cat(v).to(device) for k, v in rows.items()}, chips.to(device)
+
+    def close(self):
+        for conn in self.conns:
+            conn.send(None)
+        for process in self.processes:
+            process.join()
+
+
+# ---------------------------------------------------------------------------
+# Step 2: score. How much better than expected did each hand go?
+# ---------------------------------------------------------------------------
+def same_deal_baseline(chips, repeats):
+    """chips [deals * repeats, 4] -> for every game and seat, the average chips of that
+    seat in the OTHER plays of the same deal. Its own play is left out: otherwise
+    a lucky play would raise its own baseline."""
+    grouped = chips.view(-1, repeats, 4)
+    others = (grouped.sum(dim=1, keepdim=True) - grouped) / (repeats - 1)
+    return others.reshape(-1, 4)
+
+
+# ---------------------------------------------------------------------------
+# Step 3: learn. One REINFORCE step on one batch of hands.
+# ---------------------------------------------------------------------------
+def reinforce_step(model, clone, optimizer, rows, returns, advantage, temperature,
+                   kl_weight, train_critic, chunk=8192):
+    """returns and advantage are per discard, in chips / VALUE_SCALE. The batch is too big
+    for the GPU in one go, so gradients are added up chunk by chunk, then one step is taken."""
+    n = len(rows["actions"])
+    optimizer.zero_grad()
+    stats = {"kl": 0.0, "entropy": 0.0, "changed": 0.0}
+    for start in range(0, n, chunk):
+        part = slice(start, start + chunk)
+        states, masks = unpack_states(rows["states"][part]), rows["masks"][part]
+        log_probs = F.log_softmax(model(states, masks) / temperature, dim=1)
+        with torch.set_grad_enabled(train_critic):
+            clone_logits, value = clone.forward_with_value(states, masks, want_value=train_critic)
+        clone_log_probs = F.log_softmax(clone_logits.detach() / temperature, dim=1)
+
+        chosen = log_probs.gather(1, rows["actions"][part][:, None])[:, 0]
+        policy_loss = -(chosen * advantage[part]).sum() / n                 # <- REINFORCE
+        kl = (log_probs.exp() * (log_probs - clone_log_probs)).sum() / n     # distance from the clone
+        loss = policy_loss + kl_weight * kl
+        if train_critic:
+            loss = loss + F.mse_loss(value, returns[part], reduction="sum") / n
+        loss.backward()
+
+        stats["kl"] += kl.item()
+        stats["entropy"] -= (log_probs.exp() * log_probs).sum().item() / n
+        stats["changed"] += (log_probs.argmax(1) != clone_logits.argmax(1)).sum().item() / n
+    stats["grad"] = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0).item()
+    optimizer.step()
+    return stats
+
+
+def critic_values(clone, rows, chunk=32768):
+    with torch.no_grad():
+        return torch.cat([clone.forward_with_value(unpack_states(s), m)[1]
+                          for s, m in zip(rows["states"].split(chunk), rows["masks"].split(chunk))])
+
+
+def main():
+    ap = argparse.ArgumentParser(description="REINFORCE self-play training (see the top of this file)")
+    ap.add_argument("--init", default="bc_model.pt", help="clone to start from")
+    ap.add_argument("--out", default="runs/reinforce.pt")
+    ap.add_argument("--iterations", type=int, default=300)
+    ap.add_argument("--deals", type=int, default=256, help="different deals per iteration")
+    ap.add_argument("--repeats", type=int, default=8, help="times each deal is played")
+    ap.add_argument("--baseline", choices=["deal", "critic", "none"], default="deal")
+    ap.add_argument("--temperature", type=float, default=3.0)
+    ap.add_argument("--lr", type=float, default=1e-5)
+    ap.add_argument("--kl-weight", type=float, default=0.02)
+    ap.add_argument("--workers", type=int, default=1)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--check-every", type=int, default=0,
+                    help="every N iterations, save and play duplicate deals vs GreedyBot (0 = never)")
+    ap.add_argument("--check-deals", type=int, default=2000)
+    args = ap.parse_args()
+    if args.baseline == "deal" and args.repeats < 2:
+        ap.error("--baseline deal needs --repeats of at least 2")
+
+    torch.manual_seed(args.seed)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    # eval() mode also while learning: dropout off, so the network that is graded is
+    # exactly the network that played.
+    model = load_model(args.init, device)
+    clone = load_model(args.init, device, value_head=True)
+    for name, weight in clone.named_parameters():              # only the critic's value head may learn
+        weight.requires_grad_(name.startswith("value_head."))
+    model.value_head = None                                    # the player is just the discard part
+    train_critic = args.baseline == "critic"
+    groups = [{"params": list(model.parameters()), "lr": args.lr}]
+    if train_critic:
+        groups.append({"params": list(clone.value_head.parameters()), "lr": 1e-4})
+    optimizer = torch.optim.Adam(groups)
+    checkpoint = torch.load(args.init, map_location="cpu")
+
+    def save(path, iteration):
+        new = dict(checkpoint, state_dict=model.state_dict(), value_head=False,
+                   reinforce={"iteration": iteration, **vars(args)})
+        torch.save(new, path)
+
+    print(f"REINFORCE from {args.init} on {device}: {args.deals} deals x {args.repeats} plays per "
+          f"iteration, baseline {args.baseline}, temperature {args.temperature}, lr {args.lr}", flush=True)
+    selfplay = SelfPlay(args.workers)
+    next_deal = FIRST_TRAIN_DEAL + args.seed * 10_000_000
+    for iteration in range(1, args.iterations + 1):
+        start = time.time()
+        deals = range(next_deal, next_deal + args.deals)
+        next_deal += args.deals
+        rows, chips = selfplay.play(model, deals, args.repeats, args.temperature, device)
+        play_time = time.time() - start
+
+        returns = chips[rows["game"], rows["seat"]] / VALUE_SCALE
+        if args.baseline == "deal":
+            expected = same_deal_baseline(chips, args.repeats)[rows["game"], rows["seat"]] / VALUE_SCALE
+        elif args.baseline == "critic":
+            expected = critic_values(clone, rows)
+        else:
+            expected = torch.zeros_like(returns)
+        advantage = returns - expected
+        stats = reinforce_step(model, clone, optimizer, rows, returns, advantage,
+                               args.temperature, args.kl_weight, train_critic)
+        if iteration % 10 == 0 or iteration <= 3:
+            # "noise left": spread of the advantages compared to raw chips (lower = better baseline)
+            print(f"iter {iteration:4d}  {chips.shape[0] / play_time:4.0f} hands/s  "
+                  f"{time.time() - start:4.1f}s  noise left {(advantage.var() / returns.var()).item():4.0%}  "
+                  f"draws {(chips == 0).all(dim=1).float().mean().item():4.1%}  "
+                  f"entropy {stats['entropy']:.3f}  KL {stats['kl']:.4f}  "
+                  f"favourite changed {stats['changed']:.2%}  grad {stats['grad']:.3f}", flush=True)
+        if args.check_every and iteration % args.check_every == 0:
+            path = args.out.replace(".pt", f"_{iteration}.pt")
+            save(path, iteration)
+            mean, low, high = evaluate("net", "greedy", args.check_deals, FIRST_CHECK_DEAL,
+                                       args.workers, path)["chips"]
+            print(f"  check after {iteration} iterations: {mean:+.3f} chips per hand vs GreedyBot "
+                  f"(95% CI {low:+.3f} to {high:+.3f})", flush=True)
+    save(args.out, args.iterations)
+    selfplay.close()
+    print(f"Saved {args.out}")
+
+
+if __name__ == "__main__":
+    main()
