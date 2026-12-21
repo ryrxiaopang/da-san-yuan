@@ -1,0 +1,112 @@
+"""Tests for ml/train_ppo.py.   Run:  python -m pytest ml/test_ppo.py -q"""
+
+import copy
+
+import pytest
+import torch
+
+from ml.encode import NUM_PLANES
+from ml.model import build_model
+from ml.packed import unpack_states
+from ml.train_ppo import clipped_objective, gae, ppo_update, train_critic
+from ml.train_reinforce import SelfPlay, reinforce_step
+
+
+def small_network():
+    torch.manual_seed(0)
+    return build_model("suitgrid", NUM_PLANES, value_head=True, channels=16, blocks=1).eval()
+
+
+@pytest.fixture(scope="module")
+def played():
+    """A few real self-play hands: (rows, chips)."""
+    play = SelfPlay(workers=2)
+    result = play.play(small_network(), range(10_000_000, 10_000_006), 2, 1.0, "cpu")
+    play.close()
+    return result
+
+
+def test_gae_by_hand():
+    # Game 0: seat 1 discards 3 times (rows 0, 2, 3), seat 2 once (row 1). Rows are mixed on purpose.
+    rows = {"game": torch.tensor([0, 0, 0, 0]), "seat": torch.tensor([1, 2, 1, 1])}
+    values = torch.tensor([0.0, 0.5, 1.0, 3.0])
+    returns = torch.tensor([4.0, -1.0, 4.0, 4.0])
+    # Seat 1's changes: 0->1 = 1, 1->3 = 2, 3->4 (real chips) = 1. With lambda 0.5:
+    # last: 1.   middle: 2 + 0.5*1 = 2.5.   first: 1 + 0.5*2.5 = 2.25.   Seat 2: -1 - 0.5 = -1.5
+    assert gae(rows, values, returns, 0.5).tolist() == [2.25, -1.5, 2.5, 1.0]
+
+
+def test_gae_lambda_1_is_chips_minus_guess(played):
+    rows, chips = played
+    returns = chips[rows["game"], rows["seat"]] / 16
+    values = torch.randn(len(returns))
+    assert torch.allclose(gae(rows, values, returns, 1.0), returns - values, atol=1e-4)
+
+
+def test_clip_stops_rewarding_big_changes_but_not_corrections():
+    old = torch.zeros(4)
+    #                    too likely already | too unlikely already | same two, but the wrong way round
+    new = torch.log(torch.tensor([1.5, 0.5, 1.5, 0.5])).requires_grad_()
+    advantage = torch.tensor([1.0, -1.0, -1.0, 1.0])
+    clipped_objective(new, old, advantage, 0.2).sum().backward()
+    assert new.grad[:2].tolist() == [0.0, 0.0]                # already far enough: no push
+    assert (new.grad[2:] != 0).all()                          # went the wrong way: still corrected
+
+
+def test_one_full_batch_step_equals_reinforce(played):
+    """With one epoch and one mini-batch nothing has moved yet (ratio = 1), so PPO must take exactly
+    the same step as REINFORCE. This ties the new code to the code that is already checked."""
+    rows, _ = played
+    advantage = torch.randn(len(rows["actions"]))
+    a, b, clone = small_network(), small_network(), small_network()
+    ppo_update(a, clone, torch.optim.SGD(a.parameters(), lr=0.1), rows, advantage, 2.0, epochs=1,
+               minibatch=10**9, kl_weight=0.02)
+    reinforce_step(b, clone, torch.optim.SGD(b.parameters(), lr=0.1), rows, advantage, advantage, 2.0,
+                   0.02, False)
+    start = small_network().state_dict()
+    for name, weight in a.state_dict().items():
+        assert torch.allclose(weight, b.state_dict()[name], atol=1e-6), name
+    assert any(not torch.equal(w, start[k]) for k, w in a.state_dict().items())   # and it did move
+
+
+def test_stops_early_when_it_moved_too_far(played):
+    rows, _ = played
+    advantage = torch.randn(len(rows["actions"]))
+    model = small_network()
+    stats = ppo_update(model, small_network(), torch.optim.Adam(model.parameters(), lr=1e-2), rows,
+                       advantage, 1.0, epochs=5, minibatch=64, target_kl=1e-6)
+    assert stats["epochs"] == 1 and stats["kl_old"] > 1e-6
+
+
+def test_learns_to_prefer_rewarded_discards(played):
+    """Pay +1 for throwing an honour tile and -1 otherwise: it must start throwing honours."""
+    rows, _ = played
+    both = rows["masks"][:, 27:].any(1) & rows["masks"][:, :27].any(1)    # rows with a real choice
+    rows = {k: v[both] for k, v in rows.items()}
+    model = small_network()
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+
+    def probabilities():
+        with torch.no_grad():
+            return torch.softmax(model(unpack_states(rows["states"]), rows["masks"]), dim=1)
+
+    before = probabilities()[:, 27:].sum(1).mean().item()
+    for _ in range(15):
+        rows["actions"] = torch.multinomial(probabilities(), 1)[:, 0]
+        reward = torch.where(rows["actions"] >= 27, 1.0, -1.0)
+        ppo_update(model, small_network(), optimizer, rows, reward - reward.mean(), 1.0,
+                   minibatch=64, target_kl=1.0, kl_weight=0.0)
+    after = probabilities()[:, 27:].sum(1).mean().item()
+    assert after > before + 0.3, (before, after)
+
+
+def test_critic_training_only_moves_the_value_head(played):
+    rows, chips = played
+    clone = small_network()
+    for name, weight in clone.named_parameters():
+        weight.requires_grad_(name.startswith("value_head."))
+    before = copy.deepcopy(clone.state_dict())
+    train_critic(clone, torch.optim.Adam(clone.value_head.parameters(), lr=1e-2), rows,
+                 chips[rows["game"], rows["seat"]] / 16 + 1)
+    moved = {k for k, v in clone.state_dict().items() if not torch.equal(v, before[k])}
+    assert moved and all(k.startswith("value_head.") for k in moved)
