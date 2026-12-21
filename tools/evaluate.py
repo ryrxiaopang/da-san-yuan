@@ -2,6 +2,8 @@
 Duplicate evaluation: is bot A really better than bot B, or just luckier?
 
     python tools/evaluate.py --bot net --model bc_model.pt --vs greedy --deals 2000 --workers 14
+    python tools/evaluate.py --bot net --model runs/reinforce.pt --vs net:bc_model.pt --deals 2000 --workers 14
+                                                        (one network against 3 copies of another)
 
 Why "duplicate"?
     In mahjong most of the result is luck: who gets the good tiles. Playing more
@@ -52,6 +54,8 @@ def make_bot(name, model_path):
         return GreedyBot()
     if name == "random":
         return RandomBot()
+    if name.startswith("net:"):        # "net:FILE" = the network saved in FILE
+        name, model_path = "net", name[4:]
     if name == "net":
         import torch
         from bots.network_bot import NetworkBot
@@ -150,7 +154,7 @@ def evaluate(bot, vs, deals, first_deal=FIRST_DEAL, workers=1, model_path="bc_mo
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--bot", default="net", help="bot to test: net, greedy or random")
-    ap.add_argument("--vs", default="greedy", help="baseline bot in the other 3 seats")
+    ap.add_argument("--vs", default="greedy", help="baseline bot in the other 3 seats: greedy, random or net:FILE")
     ap.add_argument("--model", default="bc_model.pt", help="network file for 'net'")
     ap.add_argument("--deals", type=int, default=1000, help="deals to play (each is played 4 times)")
     ap.add_argument("--first-deal", type=int, default=FIRST_DEAL, help="wall number of the first deal")

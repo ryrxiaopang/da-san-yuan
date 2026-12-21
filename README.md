@@ -10,7 +10,7 @@ A bot that learns Singapore mahjong: first by copying a rule-based greedy bot (b
 
 ```bash
 pip install -r requirements.txt
-python -m pytest engine bots ml tools -q   # should print "89 passed"
+python -m pytest engine bots ml tools -q   # should print "95 passed"
 ```
 
 To train on an NVIDIA GPU, install the CUDA build of PyTorch (see "GPU setup"
@@ -43,5 +43,5 @@ print(game.result)
 | 2. Rule-based bots | Built and tested |
 | 3. Data collection | Built and tested |
 | 4. Behavioural cloning | Copies GreedyBot on 98.4% (ResNet) / 99.2% (suitgrid) of discards in fresh hands |
-| 5. Reinforcement learning | Ready to start: the clone now has a value head (critic) |
+| 5. Reinforcement learning | Started: REINFORCE from the clone beats GreedyBot by +0.137 chips per hand (`ml/train_reinforce.py`); PPO is next |
 | 6. Evaluation | Duplicate matches built (`tools/evaluate.py`); both clones level with GreedyBot over 10,000 deals |
