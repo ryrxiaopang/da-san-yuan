@@ -51,7 +51,11 @@ hand), so Milestone 1 is met. All three networks can carry a value head
 (critic); `bc_model.pt` is now the suitgrid clone plus a critic trained on
 80,000 hands (explains 4.4% of chips per hand; discard play unchanged), ready
 to load into RL. Details in PROGRESS.md.
-Next: stage 5. The old Rust project lives on the `old` branch.
+Winter Week 3 (stage 5 started with REINFORCE, before PPO): `ml/train_reinforce.py`.
+Starting from the clone it beats GreedyBot by +0.137 chips per hand (CI +0.080 to
++0.194, 10,000 deals). Starting from random weights it learns (−4.41 to −2.00) but gets
+stuck on all-pongs hands. Details in PROGRESS.md.
+Next: PPO from the clone. The old Rust project lives on the `old` branch.
 
 ## Decisions already made
 
@@ -194,6 +198,7 @@ One row per discard, from all 4 bots, each from that bot's own point of view.
 | `ml/test_encode.py` | Checks every grid line, no hidden information, and that the data file loads in `train_bc.py`. |
 | `ml/model.py` | The networks: `DiscardNet` ("mlp"), `DiscardResNet` ("resnet") and `SuitGridResNet` ("suitgrid"). `load_model(path)` loads any saved one. Training, bots and RL all import from here. |
 | `ml/train_bc.py` | Behavioral cloning. Loads one or more data files (packed onto the GPU), splits by game or uses a separate `--test-data` file, trains `--model mlp/resnet/suitgrid`, saves the best model by test accuracy. Also `--seed` and `--shuffle-labels` (sanity check). Value head: `--value-weight` (both heads together) or `--init clone.pt --value-only` (frozen clone, critic only). |
+| `ml/train_reinforce.py` | REINFORCE self-play. `--init bc_model.pt` starts from the clone, `--init scratch` from random weights. Writes a learning-curve file (`runs/NAME.jsonl`) and, with `--check-every`, plays duplicate deals during training. Tests in `ml/test_reinforce.py`. |
 | `ml/packed.py` | Packs the grid into 205 bytes (bits) so 100k+ hands fit on the GPU while training; unpacks it exactly. |
 | `tools/verify_bc.py` | Checks a clone's score is real: no test hands in training, baselines (random legal tile 10.0%, untrained 12.4%), 95% confidence interval. |
 | `tools/analyze_bc.py` | Sorts a clone's disagreements with GreedyBot: same quality (tie-break only), fewer useful tiles, worse shanten. |
@@ -207,7 +212,8 @@ Layout (planned parts marked *):
 engine/   tiles.py, game.py, scoring.py, shanten.py, view.py, test_*.py
 bots/     random_bot.py, greedy_bot.py, network_bot.py, test_bots.py
 data/     collect_data.py
-ml/       encode.py, model.py, packed.py, train_bc.py, train_ppo.py*, test_encode.py, test_model.py
+ml/       encode.py, model.py, packed.py, train_bc.py, train_reinforce.py, train_ppo.py*,
+          test_encode.py, test_model.py, test_reinforce.py
 tools/    crosscheck_old_data.py, play_bots.py, merge_data.py, verify_bc.py, analyze_bc.py,
           evaluate.py, test_evaluate.py, analyze_value.py
 ```
@@ -239,6 +245,15 @@ python tools/analyze_value.py datasets/greedy_test5k.pt bc_model.pt          # h
 python tools/evaluate.py --bot net --model bc_model.pt --vs greedy --deals 10000 --workers 14
 python tools/evaluate.py --bot greedy --vs greedy --deals 200     # sanity check: must print exactly +0.000
 ```
+Week 3 (REINFORCE):
+```bash
+python ml/train_reinforce.py --init bc_model.pt --iterations 600 --temperature 5 --lr 2e-4 --workers 14 --check-every 150 --out runs/reinforce.pt      # about 1 hour
+python ml/train_reinforce.py --init scratch --deals 64 --iterations 500 --workers 14 --check-every 100 --check-deals 1000 --out runs/scratch.pt       # about 25 minutes
+python tools/evaluate.py --bot net --model runs/reinforce.pt --vs net:bc_model.pt --deals 10000 --workers 14      # one network against another
+```
+Don't edit the training or evaluation scripts while a run is going: the checks start new
+processes, which would load the edited code.
+
 `--workers` = CPU cores to use. `--first-game-id` gives a file its own range of
 hand numbers (and so different walls); use it for every extra file so files can
 be trained on together (`train_bc.py a.pt b.pt --test-data test.pt`).
@@ -269,5 +284,8 @@ take about 4 minutes and make a 2.9 GB file (850,343 discards). While training,
 - **Shanten:** number of tiles away from a ready hand.
 - **Duplicate evaluation:** replay the same walls with rotated seats to cancel out luck.
 - **95% confidence interval (CI):** the range the true average very likely lies in. If it includes 0, the two bots can't be told apart yet.
+- **REINFORCE:** the simplest RL algorithm: make discards from better-than-expected hands more likely, the others less likely.
+- **Entropy:** how unsure the network is. 0 = always the same tile. An entropy bonus rewards staying unsure, so it keeps trying things.
+- **Temperature:** divides the scores before picking a tile; above 1 = more random choices during training.
 - **Actor / critic:** the discard head (picks moves) / the value head (guesses how many chips the hand will bring). RL uses the critic's guess as a baseline: a move is good if things went better than the critic expected.
 - **Explained variance:** how much of the spread in results the critic predicts. 0% = no better than always guessing the average; 100% = perfect.

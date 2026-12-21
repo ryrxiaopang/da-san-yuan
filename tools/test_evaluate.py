@@ -22,3 +22,13 @@ def test_random_bot_loses_to_greedy():
 
 def test_same_deals_give_same_result():
     assert evaluate("random", "greedy", deals=4) == evaluate("random", "greedy", deals=4)
+
+
+def test_net_file_as_baseline_loads_that_file(tmp_path):
+    """"net:FILE" must load FILE, not --model. The same network everywhere must score exactly 0."""
+    import torch
+    from ml.model import build_model
+    path = str(tmp_path / "tiny.pt")
+    torch.save({"num_planes": 49, "model_type": "mlp", "state_dict": build_model("mlp", 49).state_dict()}, path)
+    s = evaluate("net:" + path, "net:" + path, deals=2, model_path="no_such_file.pt")
+    assert s["chips"] == (0.0, 0.0, 0.0)

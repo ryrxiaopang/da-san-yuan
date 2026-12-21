@@ -6,6 +6,15 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 
 ## Tasks by week
 
+### Winter Week 3 (from 2026-12-17): first reinforcement learning (REINFORCE)
+
+| Task | Status |
+|---|---|
+| REINFORCE self-play script with a baseline, and tests | Done: `ml/train_reinforce.py` |
+| RL starting from the clone | Done: beats GreedyBot by +0.137 chips per hand (CI +0.080 to +0.194) |
+| RL from scratch (random weights): does it learn at all? | Done: yes, −4.41 to −2.00 chips per hand, then it gets stuck |
+| PPO | Not started |
+
 ### Winter Week 2 (from 2026-12-14): fair evaluation, and a critic for RL
 
 | Task | Status |
@@ -21,11 +30,67 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 | Train on the local GPU (RTX 5070) instead of Colab | Done: CUDA PyTorch in the repo's `.venv` |
 | Collect 15,000+ GreedyBot hands | Done: 20,000 hands, 850,343 discards |
 | Retrain the ResNet clone with dropout, report held-out agreement | Done: suitgrid 99.23%, team ResNet 98.43% on 5,000 fresh hands (see below) |
-| Explore one RL algorithm besides PPO (mentor feedback) | Suggested REINFORCE first, DQN as a contrast; not started |
+| Explore one RL algorithm besides PPO (mentor feedback) | REINFORCE done in Week 3; DQN not started |
 | Reach 95% held-out agreement | Done: both models pass it when trained on 15,000 hands on the GPU |
 | Save the work on a branch + PR, update docs for teammates | Done: branch `week1-clone` |
 
 ## Log
+
+### 2026-12-21: First RL results: REINFORCE from scratch and from the clone (branch `week3-reinforce`)
+
+**What REINFORCE does.** The network plays itself in all 4 seats and picks tiles
+at random, following its own probabilities. If a hand ends with more chips than
+expected, the discards of that seat become a bit more likely; if fewer, less
+likely. No GreedyBot answers are used for discards. Wins, kongs and pongs still
+follow GreedyBot's fixed rules, also for the from-scratch network.
+
+**Final scores** (duplicate matches; walls from 5,000,000, never used in training or in the
+checks during training; the last checkpoint of each run, not the best-looking one):
+
+| Network | Against | Deals | Chips per hand | 95% CI | Won |
+|---|---|---|---|---|---|
+| Untrained (random weights) | 3 GreedyBots | 3,000 | −4.41 | −4.59 to −4.22 | 0.4% |
+| From scratch, run A (round 500) | 3 GreedyBots | 10,000 | −2.00 | −2.14 to −1.86 | 5.4% |
+| From scratch, run B (round 500) | 3 GreedyBots | 10,000 | −2.13 | −2.26 to −1.99 | 5.6% |
+| From scratch, run A (round 500) | 3 clones | 3,000 | −2.19 | −2.44 to −1.94 | 5.1% |
+| Clone, before RL (Week 2) | 3 GreedyBots | 10,000 | −0.024 | −0.058 to +0.010 | 24.4% |
+| Clone + RL, temperature 3 | 3 GreedyBots | 10,000 | +0.002 | −0.039 to +0.042 | 24.5% |
+| **Clone + RL, temperature 5** | 3 GreedyBots | 10,000 | **+0.137** | +0.080 to +0.194 | 24.7% |
+| **Clone + RL, temperature 5** | 3 clones | 10,000 | **+0.174** | +0.120 to +0.229 | 24.8% |
+
+**From scratch: it learns, then gets stuck.** Checks during training (1,000 deals from
+wall 6,000,000, margin about ±0.4):
+
+| Run | Setting | 0 | 100 | 200 | 300 | 400 | 500 |
+|---|---|---|---|---|---|---|---|
+| A | 64 deals × 8 plays, entropy bonus 0.01 | −4.07 | −1.80 | −2.18 | −2.08 | −1.97 | −2.31 |
+| B | as A, entropy bonus 0.002 | −4.07 | −2.15 | −2.21 | −2.15 | −2.01 | −1.74 |
+| C | as B, 512 different deals × 1 play, no baseline | −4.07 | −2.84 | −2.32 | −1.98 | −2.24 | −2.26 |
+
+- One round = 512 hands. In self-play, drawn hands fell from 97% to about 50%
+  between rounds 40 and 80: the network found out how to win.
+- **What it found:** collect pairs and win with all pongs (pong pong hu, 2 tai). In
+  a sample of 200 deals, 50 of run A's 57 wins were all-pongs hands (run B: 54 of 64).
+  It hardly ever wins with runs, and matches GreedyBot on only 18% of discards.
+- **Likely reason (not proven):** our fixed rules claim pongs but never chow, so pairs get
+  help from other players' discards and runs don't. All pongs also always has
+  enough tai to win. Runs only pay off once several choices are right together.
+- I guessed the entropy bonus was drowning out the small early gains from runs.
+  Runs B and C tested that and it was wrong: all three settle at about −2.
+- Run A was planned for 1,500 rounds and stopped by hand at about 560, because it
+  had been flat since round 100. Longer training is therefore untested.
+- "Same deal" baseline: useless from scratch (noise 105–115% of raw chips, because
+  the 8 plays of a deal go completely different ways), but it removes 65% (temperature 3)
+  or 37% (temperature 5) of the noise when starting from the clone.
+
+**From the clone: a small, real improvement.** Two runs of 600 rounds (2,048 hands
+each, learning rate 2e-4, KL weight 0.02), one with temperature 3 and one with 5. Higher
+temperature = tries more unusual tiles. Only temperature 5 beat GreedyBot; it
+changed its favourite tile in only about 1.4% of positions. It has been run with
+one seed only.
+
+**Next:** PPO from the clone. From-scratch training answers "does RL work here?" (yes),
+but the clone is a much better starting point.
 
 ### 2026-12-15: Value head (critic) for RL (branch `week2-eval`)
 

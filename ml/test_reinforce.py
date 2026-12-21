@@ -71,3 +71,17 @@ def test_critic_training_only_moves_the_value_head():
     reinforce_step(model, clone, optimizer, rows, returns + 1, returns, 1.0, 0.0, True)
     moved = {k for k, v in clone.state_dict().items() if not torch.equal(v, before[k])}
     assert moved and all(k.startswith("value_head.") for k in moved)
+
+
+def test_entropy_bonus_without_a_clone_keeps_choices_open():
+    """From scratch there is no clone. With no rewards at all, the entropy bonus alone must
+    make the probabilities more spread out."""
+    play = SelfPlay(workers=1)
+    model = small_network()
+    rows, _ = play.play(model, range(10_000_000, 10_000_002), 1, 1.0, "cpu")
+    play.close()
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+    nothing = torch.zeros(len(rows["actions"]))
+    entropy = [reinforce_step(model, None, optimizer, rows, nothing, nothing, 0.2, 0.0, False,
+                              entropy_weight=1.0)["entropy"] for _ in range(20)]
+    assert entropy[-1] > entropy[0]
