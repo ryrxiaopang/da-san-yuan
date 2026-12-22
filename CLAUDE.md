@@ -55,7 +55,12 @@ Winter Week 3 (stage 5 started with REINFORCE, before PPO): `ml/train_reinforce.
 Starting from the clone it beats GreedyBot by +0.137 chips per hand (CI +0.080 to
 +0.194, 10,000 deals). Starting from random weights it learns (−4.41 to −2.00) but gets
 stuck on all-pongs hands. Details in PROGRESS.md.
-Next: PPO from the clone. The old Rust project lives on the `old` branch.
+PPO from the clone (`ml/train_ppo.py`, critic + GAE lambda 0.5, 3 seeds): +0.155,
++0.159 and +0.152 chips per hand vs GreedyBot over 10,000 deals each; REINFORCE with 3 seeds:
++0.137, +0.120, +0.148. Head to head, PPO and REINFORCE are level (+0.019, +0.015, −0.027,
+every CI includes 0). PPO gets there on half the hands and learns faster early on, in the
+same training time (about 1 hour per run).
+Next: not decided yet (see PROGRESS.md for options). The old Rust project lives on the `old` branch.
 
 ## Decisions already made
 
@@ -199,6 +204,8 @@ One row per discard, from all 4 bots, each from that bot's own point of view.
 | `ml/model.py` | The networks: `DiscardNet` ("mlp"), `DiscardResNet` ("resnet") and `SuitGridResNet` ("suitgrid"). `load_model(path)` loads any saved one. Training, bots and RL all import from here. |
 | `ml/train_bc.py` | Behavioral cloning. Loads one or more data files (packed onto the GPU), splits by game or uses a separate `--test-data` file, trains `--model mlp/resnet/suitgrid`, saves the best model by test accuracy. Also `--seed` and `--shuffle-labels` (sanity check). Value head: `--value-weight` (both heads together) or `--init clone.pt --value-only` (frozen clone, critic only). |
 | `ml/train_reinforce.py` | REINFORCE self-play. `--init bc_model.pt` starts from the clone, `--init scratch` from random weights. Writes a learning-curve file (`runs/NAME.jsonl`) and, with `--check-every`, plays duplicate deals during training. Tests in `ml/test_reinforce.py`. |
+| `ml/train_ppo.py` | PPO self-play from the clone: same self-play as REINFORCE, but each batch is learned from in several passes, with the clip and a `--target-kl` brake. `--baseline critic` (GAE, `--gae-lambda`, default 0.95; 0.5 was used) or `deal`. Tests in `ml/test_ppo.py`. |
+| `tools/compare_baselines.py` | Measures which way of scoring discards (same deal, critic with different GAE lambdas) gives a learning direction closest to the true one. Trains nothing. |
 | `ml/packed.py` | Packs the grid into 205 bytes (bits) so 100k+ hands fit on the GPU while training; unpacks it exactly. |
 | `tools/verify_bc.py` | Checks a clone's score is real: no test hands in training, baselines (random legal tile 10.0%, untrained 12.4%), 95% confidence interval. |
 | `tools/analyze_bc.py` | Sorts a clone's disagreements with GreedyBot: same quality (tie-break only), fewer useful tiles, worse shanten. |
@@ -251,6 +258,12 @@ python ml/train_reinforce.py --init bc_model.pt --iterations 600 --temperature 5
 python ml/train_reinforce.py --init scratch --deals 64 --iterations 500 --workers 14 --check-every 100 --check-deals 1000 --out runs/scratch.pt       # about 25 minutes
 python tools/evaluate.py --bot net --model runs/reinforce.pt --vs net:bc_model.pt --deals 10000 --workers 14      # one network against another
 ```
+Week 3 (PPO):
+```bash
+python tools/compare_baselines.py --model bc_model.pt --workers 14      # which advantage is clearest? about 13 minutes
+python ml/train_ppo.py --init bc_model.pt --baseline critic --gae-lambda 0.5 --iterations 300 --seed 0 --workers 14 --check-every 100 --out runs/ppo_s0.pt      # about 1 hour
+python tools/evaluate.py --bot net --model runs/ppo_s0.pt --vs net:runs/rf_s0.pt --deals 10000 --workers 14      # PPO against REINFORCE
+```
 Don't edit the training or evaluation scripts while a run is going: the checks start new
 processes, which would load the edited code.
 
@@ -285,6 +298,8 @@ take about 4 minutes and make a 2.9 GB file (850,343 discards). While training,
 - **Duplicate evaluation:** replay the same walls with rotated seats to cancel out luck.
 - **95% confidence interval (CI):** the range the true average very likely lies in. If it includes 0, the two bots can't be told apart yet.
 - **REINFORCE:** the simplest RL algorithm: make discards from better-than-expected hands more likely, the others less likely.
+- **PPO (proximal policy optimization):** REINFORCE that learns from each batch several times. It stops rewarding a change once a discard's probability has moved more than 20% (the *clip*), because the old hands no longer describe the new network well.
+- **GAE (generalized advantage estimation):** scores a discard by how the critic's guess changed right after it, plus a shrinking share (lambda) of later changes. Lambda 1 = final chips minus the guess; lower lambda = calmer, but leans on the critic.
 - **Entropy:** how unsure the network is. 0 = always the same tile. An entropy bonus rewards staying unsure, so it keeps trying things.
 - **Temperature:** divides the scores before picking a tile; above 1 = more random choices during training.
 - **Actor / critic:** the discard head (picks moves) / the value head (guesses how many chips the hand will bring). RL uses the critic's guess as a baseline: a move is good if things went better than the critic expected.
