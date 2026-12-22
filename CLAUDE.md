@@ -60,7 +60,9 @@ PPO from the clone (`ml/train_ppo.py`, critic + GAE lambda 0.5, 3 seeds): +0.155
 +0.137, +0.120, +0.148. Head to head, PPO and REINFORCE are level (+0.019, +0.015, −0.027,
 every CI includes 0). PPO gets there on half the hands and learns faster early on, in the
 same training time (about 1 hour per run).
-Next: not decided yet (see PROGRESS.md for options). The old Rust project lives on the `old` branch.
+With a weaker pull to the clone (`--kl-weight 0.005`, 600 rounds, 3 seeds) PPO beats GreedyBot
+by +0.39 to +0.47 chips per hand and the first PPO bots by +0.16 to +0.28 (10,000 deals each).
+Next: the roadmap in PROGRESS.md ("Decisions and why"). The old Rust project lives on the `old` branch.
 
 ## Decisions already made
 
@@ -263,7 +265,10 @@ Week 3 (PPO):
 python tools/compare_baselines.py --model bc_model.pt --workers 14      # which advantage is clearest? about 13 minutes
 python ml/train_ppo.py --init bc_model.pt --baseline critic --gae-lambda 0.5 --iterations 300 --seed 0 --workers 14 --check-every 100 --out runs/ppo_s0.pt      # about 1 hour
 python tools/evaluate.py --bot net --model runs/ppo_s0.pt --vs net:runs/rf_s0.pt --deals 10000 --workers 14      # PPO against REINFORCE
+python ml/train_ppo.py --resume --init bc_model.pt --baseline critic --gae-lambda 0.5 --kl-weight 0.005 --iterations 600 --seed 0 --workers 14 --check-every 150 --out runs/ppo_kl005_s0.pt      # about 2 hours; the best setting so far
 ```
+PPO training can be stopped at any time (power cut, closing the window): run the same command
+again with `--resume` and it carries on from its last save (every 10 rounds).
 Don't edit the training or evaluation scripts while a run is going: the checks start new
 processes, which would load the edited code.
 

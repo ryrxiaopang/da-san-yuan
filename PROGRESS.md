@@ -14,6 +14,8 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 | RL starting from the clone | Done: beats GreedyBot by +0.137 chips per hand (CI +0.080 to +0.194) |
 | RL from scratch (random weights): does it learn at all? | Done: yes, −4.41 to −2.00 chips per hand, then it gets stuck |
 | PPO from the clone, compared with REINFORCE over 3 seeds each | Done: `ml/train_ppo.py`; both beat GreedyBot, level with each other (see below) |
+| PPO with a weaker pull toward the clone (KL weight 0.005) | Done: +0.39 to +0.47 vs GreedyBot, beats the first PPO bots (see below) |
+| PPO training resumes after a power cut | Done: `--resume` |
 
 ### Winter Week 2 (from 2026-12-14): fair evaluation, and a critic for RL
 
@@ -35,6 +37,73 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 | Save the work on a branch + PR, update docs for teammates | Done: branch `week1-clone` |
 
 ## Log
+
+### 2026-12-23: PPO with a weaker pull toward the clone (branch `ppo-looser-kl`)
+
+**Why.** The first PPO bots still picked GreedyBot's tile 98% of the time, and their distance
+from the clone (KL) was still rising when training ended. That suggested the rope to the clone
+(`--kl-weight 0.02`) was holding them back. This run loosens it; everything else is unchanged
+(critic + GAE lambda 0.5, temperature 5, lr 5e-5, 3 passes per batch).
+
+**Resuming after a power cut.** The PC turned off during two earlier long runs.
+`ml/train_ppo.py` now saves everything needed to carry on (network, critic, both optimizers,
+which deals come next, random numbers) every 10 rounds to `runs/NAME_resume.pt`, writing a
+temporary file first so a power cut can't leave a broken one. Run the same command again with
+`--resume`. The test runs 3 rounds straight through and 2 rounds plus a resumed 3rd, and gets
+the same network to within 1e-5 (the GPU adds numbers in a slightly different order each time).
+It was also tried for real: a run killed at round 16 carried on from round 11. `runs/resume_looser.sh`
+reruns only the steps that have no result yet.
+
+**Short runs** (100 rounds each, checks on 2,000 deals from wall 6,000,000):
+
+| KL weight | After 50 | After 100 | KL to clone at 100 | Favourite tile changed |
+|---|---|---|---|---|
+| 0.02 (Week 3) | +0.123 | +0.118 | 0.034 | 1.4% |
+| 0.005 | +0.307 | +0.395 | 0.22, levelling off | 6.5% |
+| 0 (no rope) | +0.601 | +0.461 | 2.2, still rising fast | 39% |
+
+Checked again on 4,000 other deals (from wall 7,000,000, kept apart from the final test):
+0.005 scored +0.350 vs GreedyBot and +0.096 vs Week 3's PPO seed 0. No rope scored +0.386 and
++0.167, but its CIs were wider and it was still drifting away from the clone at full speed.
+**0.005 was chosen** as the safer setting with about the same gain.
+
+**Long runs:** KL weight 0.005, 600 rounds, 3 seeds, about 2 hours each. Checks during training
+(2,000 deals, margin about ±0.25):
+
+| Seed | 150 | 300 | 450 | 600 | Same tile as GreedyBot at 600 |
+|---|---|---|---|---|---|
+| 0 | +0.508 | +0.568 | +0.867 | +0.800 | 87.5% |
+| 1 | +0.562 | +0.562 | +0.625 | +0.679 | 87.6% |
+| 2 | +0.454 | +0.558 | +0.693 | +0.760 | 87.3% |
+
+**Final scores** (10,000 duplicate deals from wall 5,000,000, last checkpoint of every run):
+
+| Network | Against | Chips per hand | 95% CI | Won | Dealt in |
+|---|---|---|---|---|---|
+| Weak rope, seed 0 | 3 GreedyBots | +0.386 | +0.275 to +0.497 | 25.2% | 18.4% |
+| Weak rope, seed 1 | 3 GreedyBots | +0.413 | +0.301 to +0.524 | 25.3% | 18.2% |
+| Weak rope, seed 2 | 3 GreedyBots | +0.474 | +0.364 to +0.584 | 25.4% | 18.2% |
+| Weak rope, seed 0, after 300 rounds | 3 GreedyBots | +0.377 | +0.272 to +0.482 | 25.5% | 18.2% |
+| Weak rope, seed 0 | 3 Week 3 PPO seed 0 | +0.266 | +0.159 to +0.374 | 25.0% | 18.6% |
+| Weak rope, seed 1 | 3 Week 3 PPO seed 1 | +0.158 | +0.052 to +0.264 | 24.9% | 18.5% |
+| Weak rope, seed 2 | 3 Week 3 PPO seed 2 | +0.279 | +0.173 to +0.385 | 25.0% | 18.4% |
+
+(Week 3 PPO for comparison: +0.152 to +0.159 vs GreedyBot, won 24.8%, dealt in 18.5–18.6%.)
+
+**What this shows**
+- **The rope was the limit.** With a weaker rope every seed beats GreedyBot by about 2.7 times
+  as much as before, and beats the Week 3 PPO bot of the same seed head to head.
+- **Longer training hardly helped.** Seed 0 after 300 rounds (+0.377) and after 600 (+0.386) are
+  the same. So "looser" mattered, "longer" didn't (at this rope).
+- **The checks during training overstated the gain** (+0.68 to +0.87 against +0.39 to +0.47
+  over 10,000 deals), for all 3 seeds in the same direction. The checks use the same 2,000
+  deals every time, which seem to suit these bots. Only the big test counts.
+- The bots now pick a different tile from GreedyBot in about 12% of positions. They win a bit
+  more often and deal in a bit less often, and win with slightly more tai (2.20 against 2.15).
+- **Not tested yet:** the new playstyle bots. `balanced` beat the Week 3 PPO bot by 1.1 chips
+  per hand, so that's the real test. These networks were trained with the old scoring (before
+  the new special hands).
+- The extra 600-round run with no rope was taken out of the queue so the PC could rest; it can run another day.
 
 ### 2026-12-22: PPO from the clone, compared with REINFORCE (branch `week3-ppo`)
 
@@ -433,6 +502,15 @@ on, which is a sign of memorising (overfitting). More data is the usual fix.
 
 ## Decisions and why
 
+- **2026-12-22, roadmap** (xiaopang, agreed in the project chat): 1) finish the discard network;
+  2) special-hand scoring and tougher opponents (older bots, other styles), plus a defence check
+  (how often the bot throws the winning tile); 3) hand the network pong and kong decisions;
+  4) chow; 5) explanations (chips per discard) and the web demo. One addition at a time, so if
+  play gets worse we know which change caused it. Each stage needs a "finished" rule, for
+  example: the new bot beats the previous one over 10,000 deals on 3 seeds, or longer training
+  stops helping. Special-hand scoring comes early because the bot learns from chips: changing
+  the payouts later would mean everything learned before used the wrong rewards. Claims are due
+  by Term 2 Week 8 and the project in April, so time on discards is limited.
 - **2026-12-22, PPO uses the critic with GAE lambda 0.5**: in `tools/compare_baselines.py` its
   learning direction matched the reference about 2.5 times better than the same-deal baseline.
   Lambda 0 was about as good, but it would trust a critic that explains only 4.4% of chips.
