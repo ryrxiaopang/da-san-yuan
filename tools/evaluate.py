@@ -4,6 +4,8 @@ Duplicate evaluation: is bot A really better than bot B, or just luckier?
     python tools/evaluate.py --bot net --model bc_model.pt --vs greedy --deals 2000 --workers 14
     python tools/evaluate.py --bot net --model runs/reinforce.pt --vs net:bc_model.pt --deals 2000 --workers 14
                                                         (one network against 3 copies of another)
+    python tools/evaluate.py --bot net --vs greedy,balanced,defensive --deals 2000 --workers 14
+                                                        (a mixed table: three different bots)
 
 Why "duplicate"?
     In mahjong most of the result is luck: who gets the good tiles. Playing more
@@ -18,6 +20,9 @@ Why "duplicate"?
     If the tested bot plays exactly like the baseline, all 4 plays are the same
     game, the 4 seats' chips add up to 0 (mahjong is zero-sum), and the score is
     exactly 0. So 0 means "level with the baseline", and positive means better.
+
+    At a mixed table (3 different baseline bots) the 4 rotations are never the same
+    game. A positive score then means: wins chips at this table on average.
 
 Report:
     chips per hand with a 95% confidence interval (CI): the range the true
@@ -41,12 +46,15 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from bots.defensive_bot import DefensiveBot                # noqa: E402
 from bots.greedy_bot import GreedyBot                      # noqa: E402
+from bots.plan_bot import BalancedBot, HighTaiBot          # noqa: E402
 from bots.random_bot import RandomBot                      # noqa: E402
 from engine.game import Game                               # noqa: E402
 from engine.view import view_for                           # noqa: E402
 
 FIRST_DEAL = 5_000_000
+STYLE_BOTS = {b.name: b for b in (BalancedBot, HighTaiBot, DefensiveBot)}
 
 
 def make_bot(name, model_path):
@@ -61,7 +69,19 @@ def make_bot(name, model_path):
         from bots.network_bot import NetworkBot
         torch.set_num_threads(1)       # one core per worker; the workers already use all cores
         return NetworkBot(model_path)
-    raise ValueError(f"unknown bot {name!r} (use greedy, random or net)")
+    if name in STYLE_BOTS:
+        return STYLE_BOTS[name]()
+    raise ValueError(f"unknown bot {name!r} (use greedy, random, net or {', '.join(STYLE_BOTS)})")
+
+
+def baseline_names(vs):
+    """The 3 baseline seats: "greedy" -> three GreedyBots, "greedy,balanced,defensive" -> one of each."""
+    names = vs.split(",")
+    if len(names) == 1:
+        names = names * 3
+    if len(names) != 3:
+        raise ValueError(f"--vs needs 1 or 3 bots, got {vs!r}")
+    return names
 
 
 def deal_setup(deal):
@@ -87,7 +107,7 @@ def play_deals(job):
     plus counts for wins, deal-ins and tai."""
     first, count, bot_name, vs_name, model_path = job
     tested = make_bot(bot_name, model_path)
-    baseline = [make_bot(vs_name, model_path) for _ in range(3)]
+    baseline = [make_bot(name, model_path) for name in baseline_names(vs_name)]
     records = []
     for deal in range(first, first + count):
         setup = deal_setup(deal)
@@ -153,8 +173,9 @@ def evaluate(bot, vs, deals, first_deal=FIRST_DEAL, workers=1, model_path="bc_mo
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--bot", default="net", help="bot to test: net, greedy or random")
-    ap.add_argument("--vs", default="greedy", help="baseline bot in the other 3 seats: greedy, random or net:FILE")
+    ap.add_argument("--bot", default="net", help="bot to test: net, greedy, balanced, hightai, defensive or random")
+    ap.add_argument("--vs", default="greedy", help="baseline bot in the other 3 seats (any --bot name, or net:FILE), "
+                                                 "or three names with commas for a mixed table")
     ap.add_argument("--model", default="bc_model.pt", help="network file for 'net'")
     ap.add_argument("--deals", type=int, default=1000, help="deals to play (each is played 4 times)")
     ap.add_argument("--first-deal", type=int, default=FIRST_DEAL, help="wall number of the first deal")
@@ -165,7 +186,7 @@ def main():
     s = evaluate(args.bot, args.vs, args.deals, args.first_deal, args.workers, args.model)
     mean, lo, hi = s["chips"]
     label = f"{args.bot} ({args.model})" if args.bot == "net" else args.bot
-    print(f"{label} vs 3x {args.vs}: {s['deals']:,} deals x 4 seats = {4 * s['deals']:,} hands "
+    print(f"{label} vs {'' if ',' in args.vs else '3x '}{args.vs}: {s['deals']:,} deals x 4 seats = {4 * s['deals']:,} hands "
           f"in {time.time() - start:.0f}s\n")
     print(f"  chips per hand vs {args.vs}: {mean:+.3f}   95% CI {lo:+.3f} to {hi:+.3f}")
     verdict = ("level with" if lo <= 0 <= hi else "better than" if lo > 0 else "worse than")

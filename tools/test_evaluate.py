@@ -3,8 +3,10 @@
 import os
 import sys
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from tools.evaluate import evaluate  # noqa: E402
+from tools.evaluate import baseline_names, evaluate  # noqa: E402
 
 
 def test_greedy_against_itself_scores_exactly_zero():
@@ -22,6 +24,15 @@ def test_random_bot_loses_to_greedy():
 
 def test_same_deals_give_same_result():
     assert evaluate("random", "greedy", deals=4) == evaluate("random", "greedy", deals=4)
+
+
+def test_mixed_table_plays_three_different_bots():
+    assert baseline_names("greedy") == ["greedy"] * 3
+    assert baseline_names("greedy,hightai,defensive") == ["greedy", "hightai", "defensive"]
+    with pytest.raises(ValueError):
+        baseline_names("greedy,hightai")
+    s = evaluate("balanced", "greedy,hightai,defensive", deals=2)
+    assert s == evaluate("balanced", "greedy,hightai,defensive", deals=2)
 
 
 def test_net_file_as_baseline_loads_that_file(tmp_path):
