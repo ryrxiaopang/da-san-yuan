@@ -13,7 +13,7 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 | REINFORCE self-play script with a baseline, and tests | Done: `ml/train_reinforce.py` |
 | RL starting from the clone | Done: beats GreedyBot by +0.137 chips per hand (CI +0.080 to +0.194) |
 | RL from scratch (random weights): does it learn at all? | Done: yes, −4.41 to −2.00 chips per hand, then it gets stuck |
-| PPO | Not started |
+| PPO from the clone, compared with REINFORCE over 3 seeds each | Done: `ml/train_ppo.py`; both beat GreedyBot, level with each other (see below) |
 
 ### Winter Week 2 (from 2026-12-14): fair evaluation, and a critic for RL
 
@@ -35,6 +35,99 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 | Save the work on a branch + PR, update docs for teammates | Done: branch `week1-clone` |
 
 ## Log
+
+### 2026-12-22: PPO from the clone, compared with REINFORCE (branch `week3-ppo`)
+
+**What PPO changes.** Self-play, the fixed rules for wins/kongs/pongs, temperature 5 and the
+KL rope to the clone are the same as REINFORCE. REINFORCE takes one small step per batch of
+2,048 hands and throws the batch away. PPO goes through the batch 3 times in mini-batches of
+8,192 discards (33 steps per batch). It stops rewarding a change once a discard's
+probability has moved more than 20% (the clip), and skips the rest of a batch if the network
+has moved too far from the one that played (`--target-kl 0.01`). Code: `ml/train_ppo.py`,
+7 tests in `ml/test_ppo.py`. One test checks that PPO with one pass and one mini-batch takes
+exactly the same step as the REINFORCE code.
+
+**Step 1: which advantage?** (`tools/compare_baselines.py`, nothing trained.) A reference
+learning direction from 204,800 hands, then 20 normal batches of 2,048 hands, each scored
+every way. Cosine = how well a batch's direction matches the reference (1 = same).
+
+| Way of scoring a discard | Match | Without "be more sure" |
+|---|---|---|
+| Raw chips | +0.273 | +0.148 |
+| Same deal (REINFORCE's baseline) | +0.315 | +0.168 |
+| Critic, GAE lambda 1 | +0.278 | +0.155 |
+| Critic, GAE lambda 0.95 | +0.350 | +0.208 |
+| Critic, GAE lambda 0.8 | +0.513 | +0.341 |
+| **Critic, GAE lambda 0.5** | **+0.630** | **+0.446** |
+| Critic, GAE lambda 0 | +0.647 | +0.461 |
+
+(Margins about ±0.04.) Most of the reference direction (cosine +0.76) is just "be more sure
+of your favourite tile". That is true, because the odd tiles thrown at temperature 5 are
+usually bad, but it can't improve real play, where the bot always throws its favourite.
+So the second column removes that direction. Either way, the critic with a low lambda is
+about 2.5 times clearer than the same-deal baseline. Lambda 0.5 was chosen over 0, because
+0 trusts the critic completely and the critic only explains 4.4% of chips.
+
+**Step 2: sanity runs** (100 rounds each, checks on 2,000 deals from wall 6,000,000, margin about ±0.11):
+critic baseline +0.123 after 50 and +0.118 after 100; same-deal baseline +0.104 and +0.091.
+Stable: about 0.3% of discards hit the clip, the network moved about 0.0003 (KL) per batch,
+and the target-KL brake never triggered. Both baselines work. The critic was kept, based on step 1.
+
+**Step 3: full runs**, 3 seeds each, about 1 hour per run on the same PC:
+PPO 300 rounds (614,400 hands); REINFORCE 600 rounds (1,228,800 hands, the Week 3 settings;
+seed 0 is the Week 3 run). Checks during training (2,000 deals, margin about ±0.13):
+
+| Run | 100 | 150 | 200 | 300 | 450 | 600 |
+|---|---|---|---|---|---|---|
+| PPO seed 0 | +0.251 | | +0.258 | +0.155 | | |
+| PPO seed 1 | +0.156 | | +0.220 | +0.212 | | |
+| PPO seed 2 | +0.246 | | +0.297 | +0.321 | | |
+| REINFORCE seed 0 | | +0.117 | | +0.167 | +0.176 | +0.183 |
+| REINFORCE seed 1 | | +0.006 | | +0.145 | +0.135 | +0.163 |
+| REINFORCE seed 2 | | +0.018 | | +0.167 | +0.172 | +0.183 |
+
+**Final scores** (last checkpoint of every run, 10,000 duplicate deals from wall 5,000,000):
+
+| Network | Against | Chips per hand | 95% CI | Won | Same discard as GreedyBot |
+|---|---|---|---|---|---|
+| PPO seed 0 | 3 GreedyBots | +0.155 | +0.093 to +0.217 | 24.8% | 97.8% |
+| PPO seed 1 | 3 GreedyBots | +0.159 | +0.095 to +0.223 | 24.9% | 97.7% |
+| PPO seed 2 | 3 GreedyBots | +0.152 | +0.090 to +0.214 | 24.8% | 97.9% |
+| REINFORCE seed 0 | 3 GreedyBots | +0.137 | +0.080 to +0.194 | 24.7% | 98.1% |
+| REINFORCE seed 1 | 3 GreedyBots | +0.120 | +0.062 to +0.177 | 24.8% | 97.9% |
+| REINFORCE seed 2 | 3 GreedyBots | +0.148 | +0.088 to +0.208 | 24.9% | 97.7% |
+| PPO seed 0 | 3 clones | +0.188 | +0.128 to +0.248 | 24.9% | |
+| PPO seed 1 | 3 clones | +0.212 | +0.151 to +0.274 | 25.0% | |
+| PPO seed 2 | 3 clones | +0.210 | +0.150 to +0.269 | 24.9% | |
+| PPO seed 0 | 3 REINFORCE seed 0 | +0.019 | −0.039 to +0.077 | 24.5% | |
+| PPO seed 1 | 3 REINFORCE seed 1 | +0.015 | −0.040 to +0.070 | 24.5% | |
+| PPO seed 2 | 3 REINFORCE seed 2 | −0.027 | −0.083 to +0.029 | 24.3% | |
+
+**What this shows**
+- Every RL run beats both GreedyBot and the clone, with every seed. That settles the
+  Week 3 worry that the REINFORCE result was one lucky seed.
+- **PPO and REINFORCE end up level.** Against GreedyBot PPO averages +0.155 and
+  REINFORCE +0.135, but each CI is about ±0.06, and head to head all 3 CIs include 0.
+- **PPO learns faster.** After 100 rounds (204,800 hands) PPO already scored +0.16 to +0.25,
+  while REINFORCE was still near 0 at 150 rounds (except seed 0). PPO needs half the hands
+  for the same final result. In time it is about even, because PPO spends longer learning
+  from each batch (12 s per round against 6 s).
+- PPO's 3 seeds are very close (+0.152 to +0.159). The 2,000-deal checks made seed 2 look
+  much better (+0.321), but over 10,000 deals it was the same as the others. That is a
+  reminder to judge only on the big evaluation.
+- The clip hardly ever acted (about 0.3% of discards), so here PPO behaves like REINFORCE with
+  more, smaller steps and a better advantage. The safety limits matter more when the network moves faster.
+- All bots still match GreedyBot on about 98% of discards. The gain comes from about 2% of
+  positions. KL to the clone was still rising at the end (0.04 to 0.05), so the rope
+  (`--kl-weight 0.02`) may be what holds them close to the clone.
+
+**The PC turned off during the night.** All 3 PPO runs had finished. REINFORCE seed 1 was
+cut off halfway (it can't resume), so it was run again from the start. The partial files are in
+`runs/cut_off/`. `runs/resume.sh` reruns only the steps that have no result yet.
+
+**Next (not decided):** (a) a weaker KL rope or longer PPO runs, to see whether the gain
+keeps growing; (b) let the network decide pong/kong claims, the next item in the plan; (c) DQN
+as a second family of algorithms (Weibin's suggestion).
 
 ### 2026-12-21: First RL results: REINFORCE from scratch and from the clone (branch `week3-reinforce`)
 
@@ -340,6 +433,11 @@ on, which is a sign of memorising (overfitting). More data is the usual fix.
 
 ## Decisions and why
 
+- **2026-12-22, PPO uses the critic with GAE lambda 0.5**: in `tools/compare_baselines.py` its
+  learning direction matched the reference about 2.5 times better than the same-deal baseline.
+  Lambda 0 was about as good, but it would trust a critic that explains only 4.4% of chips.
+- **2026-12-22, compare RL algorithms at equal training time, with 3 seeds each**: PPO 300 rounds
+  and REINFORCE 600 rounds both take about 1 hour. One seed was not enough to trust a result.
 - **2026-12-15, critic trained on a frozen clone**: training both heads together
   from scratch let the critic memorise and cost the discard head 0.2–0.6 points;
   freezing the clone and training only the critic on 80,000 hands keeps the

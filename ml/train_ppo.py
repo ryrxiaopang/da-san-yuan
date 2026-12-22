@@ -1,0 +1,225 @@
+"""
+PPO (proximal policy optimization): REINFORCE plus safety limits, so every batch of
+hands can be learned from several times instead of once.
+
+    python ml/train_ppo.py --init bc_model.pt --iterations 300 --workers 14 --check-every 100 --out runs/ppo.pt
+
+Read ml/train_reinforce.py first: the self-play, the fixed rules for wins/kongs/pongs, the
+temperature, the same-deal baseline and the KL rope to the clone are the same and are imported
+from there. What PPO changes is only the LEARN step:
+
+    REINFORCE  one small step per batch, then the batch is thrown away.
+    PPO        cuts the batch into mini-batches and goes through it --epochs times, so
+               it takes many steps per batch.
+
+Why that needs a limit: the batch shows how the OLD network plays. After a few steps the
+network has changed, and the old hands say less and less about it. PPO therefore looks at
+    ratio = new probability of the discard / old probability of the discard
+and stops rewarding a change once the ratio leaves 1 - clip .. 1 + clip (0.8 to 1.2). If a
+discard was good, making it 20% more likely is worth something; making it 5 times more
+likely on the evidence of the same few hands is not. A second brake: if the network has moved too
+far from the old one on average (--target-kl), the rest of the epochs are skipped.
+
+Advantages (--baseline), "how much better than expected did it go?":
+    deal    chips - average chips of the same seat in the other plays of the same deal
+            (unbiased, removes the luck of the deal; see train_reinforce.py)
+    critic  GAE (generalized advantage estimation). The value head guesses the chips at every
+            discard. A discard gets credit for how the guess changed right after it, plus
+            a shrinking share (--gae-lambda per step) of the later changes.
+            lambda 1 = final chips - guess (noisy, but not fooled by a bad critic),
+            lambda 0 = only the next change (calm, but only as good as the critic).
+"""
+
+import argparse
+import json
+import os
+import sys
+import time
+
+import torch
+import torch.nn.functional as F
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ml.model import VALUE_SCALE, load_model               # noqa: E402
+from ml.packed import unpack_states                        # noqa: E402
+from ml.train_reinforce import (FIRST_CHECK_DEAL, FIRST_TRAIN_DEAL, SelfPlay,  # noqa: E402
+                                critic_values, same_deal_baseline)
+from tools.evaluate import evaluate                        # noqa: E402
+
+
+def gae(rows, values, returns, lam):
+    """Advantage of every discard from the critic's guesses (see the top of this file).
+    values and returns are per discard, in chips / VALUE_SCALE."""
+    # Put the discards of one seat in one game next to each other, in playing order
+    # (the rows of a game were recorded in playing order, and a stable sort keeps that).
+    seat_of_game = rows["game"] * 4 + rows["seat"]
+    order = torch.argsort(seat_of_game, stable=True)
+    who, guess = seat_of_game[order].tolist(), values[order].tolist()
+    result = returns[order].tolist()
+    advantage = [0.0] * len(who)
+    for i in reversed(range(len(who))):
+        if i + 1 < len(who) and who[i + 1] == who[i]:       # this seat discards again later
+            change = guess[i + 1] - guess[i]
+            advantage[i] = change + lam * advantage[i + 1]
+        else:                                               # its last discard: compare with the real chips
+            advantage[i] = result[i] - guess[i]
+    out = torch.empty_like(values)
+    out[order] = torch.tensor(advantage, dtype=values.dtype, device=values.device)
+    return out
+
+
+def clipped_objective(new_log_prob, old_log_prob, advantage, clip):
+    """PPO's score per discard (higher = better). Taking the smaller of the two means a change
+    beyond the clip range earns nothing extra, but undoing a bad change always counts."""
+    ratio = (new_log_prob - old_log_prob).exp()
+    return torch.min(ratio * advantage, ratio.clamp(1 - clip, 1 + clip) * advantage)
+
+
+def all_log_probs(network, rows, temperature, chunk=32768):
+    """Log probability of every tile for every row, without learning."""
+    with torch.no_grad():
+        return torch.cat([F.log_softmax(network(unpack_states(s), m) / temperature, dim=1)
+                          for s, m in zip(rows["states"].split(chunk), rows["masks"].split(chunk))])
+
+
+def ppo_update(model, clone, optimizer, rows, advantage, temperature, epochs=3, minibatch=8192,
+               clip=0.2, target_kl=0.01, kl_weight=0.02, entropy_weight=0.0):
+    """Learn from one batch of hands. Returns numbers for the log."""
+    n = len(rows["actions"])
+    chosen = rows["actions"][:, None]
+    old_all = all_log_probs(model, rows, temperature)         # the network that played these hands
+    old = old_all.gather(1, chosen)[:, 0]
+    clone_all = all_log_probs(clone, rows, temperature)
+    steps = 0
+    for epoch in range(1, epochs + 1):
+        for pick in torch.randperm(n, device=old.device).split(minibatch):
+            states, masks = unpack_states(rows["states"][pick]), rows["masks"][pick]
+            log_probs = F.log_softmax(model(states, masks) / temperature, dim=1)
+            new = log_probs.gather(1, chosen[pick])[:, 0]
+            objective = clipped_objective(new, old[pick], advantage[pick], clip).mean()
+            entropy = -(log_probs.exp() * log_probs).sum(1).mean()
+            kl_clone = (log_probs.exp() * (log_probs - clone_all[pick])).sum(1).mean()
+            loss = -objective + kl_weight * kl_clone - entropy_weight * entropy
+            optimizer.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            optimizer.step()
+            steps += 1
+        # How far has it moved from the network that played? Too far = stop using this batch.
+        now = all_log_probs(model, rows, temperature)
+        kl_old = (old_all.exp() * (old_all - now)).sum(1).mean().item()
+        if kl_old > target_kl:
+            break
+    ratio = (now.gather(1, chosen)[:, 0] - old).exp()
+    return {"epochs": epoch, "steps": steps, "kl_old": kl_old,
+            "clipped": ((ratio - 1).abs() > clip).float().mean().item(),
+            "kl": (now.exp() * (now - clone_all)).sum(1).mean().item(),
+            "entropy": -(now.exp() * now).sum(1).mean().item(),
+            "changed": (now.argmax(1) != clone_all.argmax(1)).float().mean().item()}
+
+
+def train_critic(clone, optimizer, rows, returns, minibatch=8192):
+    """One pass over the batch for the value head only (the clone's body stays frozen)."""
+    for pick in torch.randperm(len(returns), device=returns.device).split(minibatch):
+        _, value = clone.forward_with_value(unpack_states(rows["states"][pick]), rows["masks"][pick])
+        optimizer.zero_grad()
+        F.mse_loss(value, returns[pick]).backward()
+        optimizer.step()
+
+
+def main():
+    ap = argparse.ArgumentParser(description="PPO self-play training (see the top of this file)")
+    ap.add_argument("--init", default="bc_model.pt", help="clone to start from (with a value head)")
+    ap.add_argument("--out", default="runs/ppo.pt")
+    ap.add_argument("--iterations", type=int, default=300)
+    ap.add_argument("--deals", type=int, default=256, help="different deals per iteration")
+    ap.add_argument("--repeats", type=int, default=8, help="times each deal is played")
+    ap.add_argument("--baseline", choices=["deal", "critic"], default="deal")
+    ap.add_argument("--gae-lambda", type=float, default=0.95)
+    ap.add_argument("--temperature", type=float, default=5.0)
+    ap.add_argument("--lr", type=float, default=5e-5)
+    ap.add_argument("--epochs", type=int, default=3, help="passes over each batch")
+    ap.add_argument("--minibatch", type=int, default=8192)
+    ap.add_argument("--clip", type=float, default=0.2)
+    ap.add_argument("--target-kl", type=float, default=0.01)
+    ap.add_argument("--entropy-weight", type=float, default=0.0)
+    ap.add_argument("--kl-weight", type=float, default=0.02, help="safety rope to the clone")
+    ap.add_argument("--workers", type=int, default=1)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--check-every", type=int, default=0,
+                    help="every N iterations, save and play duplicate deals vs GreedyBot (0 = never)")
+    ap.add_argument("--check-deals", type=int, default=2000)
+    args = ap.parse_args()
+    if args.baseline == "deal" and args.repeats < 2:
+        ap.error("--baseline deal needs --repeats of at least 2")
+
+    torch.manual_seed(args.seed)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    # eval() mode also while learning: dropout off, so the network that is graded is
+    # exactly the network that played.
+    model = load_model(args.init, device)
+    model.value_head = None                                    # the player is just the discard part
+    clone = load_model(args.init, device, value_head=True)     # frozen, except its value head
+    for name, weight in clone.named_parameters():
+        weight.requires_grad_(name.startswith("value_head."))
+    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
+    critic_optimizer = torch.optim.Adam(clone.value_head.parameters(), lr=1e-4)
+    checkpoint = torch.load(args.init, map_location="cpu")
+    history = args.out.replace(".pt", ".jsonl")
+
+    def save(path, iteration):
+        torch.save(dict(checkpoint, state_dict=model.state_dict(), value_head=False,
+                        ppo={"iteration": iteration, **vars(args)}), path)
+
+    def note(**record):
+        with open(history, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record) + "\n")
+
+    def check(iteration):
+        """Save the network, then play duplicate deals with it against 3 GreedyBots."""
+        path = args.out.replace(".pt", f"_{iteration}.pt")
+        save(path, iteration)
+        result = evaluate("net", "greedy", args.check_deals, FIRST_CHECK_DEAL, args.workers, path)
+        mean, low, high = result["chips"]
+        note(iteration=iteration, chips=mean, low=low, high=high, win_rate=result["win_rate"],
+             deal_in_rate=result["deal_in_rate"], agreement=result["agreement"][0])
+        print(f"  check after {iteration} iterations: {mean:+.3f} chips per hand vs GreedyBot "
+              f"(95% CI {low:+.3f} to {high:+.3f}), won {result['win_rate']:.1%}, "
+              f"same discard as GreedyBot {result['agreement'][0]:.1%}", flush=True)
+
+    print(f"PPO from {args.init} on {device}: {args.deals} deals x {args.repeats} plays per iteration, "
+          f"baseline {args.baseline}, temperature {args.temperature}, lr {args.lr}, up to {args.epochs} "
+          f"epochs, seed {args.seed}", flush=True)
+    open(history, "w").close()                                 # start a fresh history file
+    selfplay = SelfPlay(args.workers)
+    next_deal = FIRST_TRAIN_DEAL + args.seed * 10_000_000
+    for iteration in range(1, args.iterations + 1):
+        start = time.time()
+        deals = range(next_deal, next_deal + args.deals)
+        next_deal += args.deals
+        rows, chips = selfplay.play(model, deals, args.repeats, args.temperature, device)
+        play_time = time.time() - start
+
+        returns = chips[rows["game"], rows["seat"]] / VALUE_SCALE
+        if args.baseline == "deal":
+            advantage = returns - same_deal_baseline(chips, args.repeats)[rows["game"], rows["seat"]] / VALUE_SCALE
+        else:
+            advantage = gae(rows, critic_values(clone, rows), returns, args.gae_lambda)
+            train_critic(clone, critic_optimizer, rows, returns)    # after its guesses were used
+        stats = ppo_update(model, clone, optimizer, rows, advantage, args.temperature, args.epochs,
+                           args.minibatch, args.clip, args.target_kl, args.kl_weight, args.entropy_weight)
+        note(iteration=iteration, seconds=time.time() - start, **stats)
+        if iteration % 10 == 0 or iteration <= 3:
+            print(f"iter {iteration:4d}  play {play_time:4.1f}s  all {time.time() - start:4.1f}s  "
+                  f"steps {stats['steps']:3d}  moved {stats['kl_old']:.5f}  clipped {stats['clipped']:.2%}  "
+                  f"entropy {stats['entropy']:.3f}  KL to clone {stats['kl']:.4f}  "
+                  f"favourite changed {stats['changed']:.2%}", flush=True)
+        if args.check_every and iteration % args.check_every == 0:
+            check(iteration)
+    save(args.out, args.iterations)
+    selfplay.close()
+    print(f"Saved {args.out}")
+
+
+if __name__ == "__main__":
+    main()
