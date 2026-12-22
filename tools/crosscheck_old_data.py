@@ -10,6 +10,9 @@ Green=32, White=33, so tiles are translated on the way in.
 
 Run:  python tools/crosscheck_old_data.py data/games1000 --shards 0
 Needs: numpy, and an old dataset folder (made by `dsy selfplay` on the old branch).
+
+Since Dec 2026 the new engine has extra hands from the Seedly guide (see RULES.md), so a few
+hands with those patterns now differ from the old engine on purpose.
 """
 
 import argparse
