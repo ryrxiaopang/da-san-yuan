@@ -28,6 +28,10 @@ Advantages (--baseline), "how much better than expected did it go?":
             a shrinking share (--gae-lambda per step) of the later changes.
             lambda 1 = final chips - guess (noisy, but not fooled by a bad critic),
             lambda 0 = only the next change (calm, but only as good as the critic).
+
+Power cuts: every --resume-every iterations the whole training state (network, critic, both
+optimizers, which deals come next, random numbers) is saved to runs/NAME_resume.pt. Run the same
+command again with --resume and it carries on from there.
 """
 
 import argparse
@@ -127,7 +131,14 @@ def train_critic(clone, optimizer, rows, returns, minibatch=8192):
         optimizer.step()
 
 
-def main():
+def save_resume(path, state):
+    """Write to a temporary file first, then swap it in: a power cut while writing can't
+    leave a half-written resume file behind."""
+    torch.save(state, path + ".tmp")
+    os.replace(path + ".tmp", path)
+
+
+def main(argv=None):
     ap = argparse.ArgumentParser(description="PPO self-play training (see the top of this file)")
     ap.add_argument("--init", default="bc_model.pt", help="clone to start from (with a value head)")
     ap.add_argument("--out", default="runs/ppo.pt")
@@ -149,7 +160,9 @@ def main():
     ap.add_argument("--check-every", type=int, default=0,
                     help="every N iterations, save and play duplicate deals vs GreedyBot (0 = never)")
     ap.add_argument("--check-deals", type=int, default=2000)
-    args = ap.parse_args()
+    ap.add_argument("--resume-every", type=int, default=10, help="save everything needed to resume every N iterations")
+    ap.add_argument("--resume", action="store_true", help="carry on from runs/NAME_resume.pt if it exists")
+    args = ap.parse_args(argv)
     if args.baseline == "deal" and args.repeats < 2:
         ap.error("--baseline deal needs --repeats of at least 2")
 
@@ -190,10 +203,28 @@ def main():
     print(f"PPO from {args.init} on {device}: {args.deals} deals x {args.repeats} plays per iteration, "
           f"baseline {args.baseline}, temperature {args.temperature}, lr {args.lr}, up to {args.epochs} "
           f"epochs, seed {args.seed}", flush=True)
-    open(history, "w").close()                                 # start a fresh history file
+    resume_path = args.out.replace(".pt", "_resume.pt")
+    first, next_deal = 1, FIRST_TRAIN_DEAL + args.seed * 10_000_000
+    if args.resume and os.path.exists(resume_path):
+        state = torch.load(resume_path, map_location=device, weights_only=False)
+        model.load_state_dict(state["model"])
+        clone.value_head.load_state_dict(state["value_head"])
+        optimizer.load_state_dict(state["optimizer"])
+        critic_optimizer.load_state_dict(state["critic_optimizer"])
+        torch.set_rng_state(state["rng"].cpu())
+        if state["cuda_rng"] is not None:
+            torch.cuda.set_rng_state(state["cuda_rng"].cpu())
+        first, next_deal = state["iteration"] + 1, state["next_deal"]
+        # Forget history lines written after that save: those iterations are played again.
+        with open(history, encoding="utf-8") as f:
+            kept = [line for line in f if json.loads(line)["iteration"] < first]
+        with open(history, "w", encoding="utf-8") as f:
+            f.writelines(kept)
+        print(f"Resuming from {resume_path}: carrying on at iteration {first}", flush=True)
+    else:
+        open(history, "w").close()                             # start a fresh history file
     selfplay = SelfPlay(args.workers)
-    next_deal = FIRST_TRAIN_DEAL + args.seed * 10_000_000
-    for iteration in range(1, args.iterations + 1):
+    for iteration in range(first, args.iterations + 1):
         start = time.time()
         deals = range(next_deal, next_deal + args.deals)
         next_deal += args.deals
@@ -216,6 +247,12 @@ def main():
                   f"favourite changed {stats['changed']:.2%}", flush=True)
         if args.check_every and iteration % args.check_every == 0:
             check(iteration)
+        if args.resume_every and (iteration % args.resume_every == 0 or iteration == args.iterations):
+            save_resume(resume_path, {
+                "iteration": iteration, "next_deal": next_deal, "model": model.state_dict(),
+                "value_head": clone.value_head.state_dict(), "optimizer": optimizer.state_dict(),
+                "critic_optimizer": critic_optimizer.state_dict(), "rng": torch.get_rng_state(),
+                "cuda_rng": torch.cuda.get_rng_state() if device == "cuda" else None})
     save(args.out, args.iterations)
     selfplay.close()
     print(f"Saved {args.out}")

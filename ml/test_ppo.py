@@ -110,3 +110,28 @@ def test_critic_training_only_moves_the_value_head(played):
                  chips[rows["game"], rows["seat"]] / 16 + 1)
     moved = {k for k, v in clone.state_dict().items() if not torch.equal(v, before[k])}
     assert moved and all(k.startswith("value_head.") for k in moved)
+
+
+def test_resume_carries_on_exactly(tmp_path):
+    """3 iterations in one go must give the same network as 2 iterations, a 'power cut', and a
+    resumed run that does the 3rd. Also: the history file must list each iteration once."""
+    import json
+    from ml.train_ppo import main
+    init = str(tmp_path / "tiny.pt")
+    torch.save({"num_planes": NUM_PLANES, "model_type": "suitgrid", "size": {"channels": 16, "blocks": 1},
+                "value_head": True, "state_dict": small_network().state_dict()}, init)
+    common = ["--init", init, "--deals", "2", "--repeats", "2", "--workers", "1", "--resume-every", "1",
+              "--baseline", "critic", "--minibatch", "64"]
+    main(common + ["--iterations", "3", "--out", str(tmp_path / "straight.pt")])
+    main(common + ["--iterations", "2", "--out", str(tmp_path / "cut.pt")])
+    main(common + ["--iterations", "3", "--out", str(tmp_path / "cut.pt"), "--resume"])
+    straight = torch.load(tmp_path / "straight.pt", map_location="cpu")["state_dict"]
+    resumed = torch.load(tmp_path / "cut.pt", map_location="cpu")["state_dict"]
+    start = small_network().state_dict()
+    # The GPU adds numbers up in a slightly different order from run to run, so allow a tiny
+    # difference (1e-5). Training itself moved the weights about 100 times further than that.
+    for name in straight:
+        assert torch.allclose(straight[name], resumed[name], atol=1e-5), name
+    assert max((straight[k] - start[k]).abs().max().item() for k in straight) > 1e-3
+    lines = [json.loads(line)["iteration"] for line in open(tmp_path / "cut.jsonl")]
+    assert lines == [1, 2, 3]
