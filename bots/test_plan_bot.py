@@ -7,12 +7,15 @@ Run:  python -m pytest bots -q
 import random
 
 from bots.greedy_bot import GreedyBot
-from bots.plan_bot import BalancedBot, HighTaiBot, flush_distance, pongs_distance, runs_distance, win_tai
+from bots.plan_bot import (
+    BalancedBot, BalancedDiscardBot, HighTaiBot, flush_distance, pongs_distance, runs_distance, win_tai,
+)
 from bots.test_bots import discards_for, make_view, play, tile
-from engine.game import PASS, WIN, Action
+from engine.game import PASS, WIN, Action, Game
 from engine.scoring import Meld
 from engine.shanten import shanten
 from engine.tiles import counts_of, parse_tiles, suit
+from engine.view import view_for
 
 
 def counts(text):
@@ -82,6 +85,25 @@ def test_high_tai_takes_big_wins_at_once():
     view = make_view("123m 456m 789m 23m 99m", [WIN, PASS], phase="claim", offer=tile("1m"))
     assert win_tai(view) == 5                                # full flush
     assert HighTaiBot().choose_action(view) == WIN
+
+
+def test_balanced_discard_bot_mixes_the_two_rule_sets():
+    """Its discards are BalancedBot's; every other move is GreedyBot's."""
+    bot, balanced, greedy = BalancedDiscardBot(), BalancedBot(), GreedyBot()
+    checked = {"discard": 0, "other": 0}
+    for seed in range(5):
+        game = Game(seed=seed)
+        while not game.is_over():
+            view = view_for(game, game.to_act())
+            action, rule = bot.choose_action(view), greedy.choose_action(view)
+            if rule.kind == "discard":
+                assert action == Action("discard", balanced.choose_discard(view))
+                checked["discard"] += 1
+            else:
+                assert action == rule
+                checked["other"] += 1
+            game.apply(view.seat, action)
+    assert min(checked.values()) > 0
 
 
 # ------------------------------------------------------------ whole hands

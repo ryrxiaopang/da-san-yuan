@@ -6,6 +6,14 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 
 ## Tasks by week
 
+### Clone of the balanced bot (from 2026-12-23): a stronger start for RL
+
+| Task | Status |
+|---|---|
+| Collect the balanced bot's discards (`--teacher balanced_discards`) | Code done and tested; the 105,000 hands are not collected yet |
+| Train the clone and its critic, check them (`tools/make_balanced_clone.py`) | Script done and tried on tiny data; the real run is not started |
+| RL from the new clone | After the clone is checked |
+
 ### Opponent bots (from 2026-12-22, next to the RL training)
 
 | Task | Status |
@@ -44,6 +52,34 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 | Save the work on a branch + PR, update docs for teammates | Done: branch `week1-clone` |
 
 ## Log
+
+### 2026-12-23: Getting ready to clone the balanced bot (branch `balanced-clone`)
+
+**Why.** xiaopang chose to start the next RL run from a copy of the balanced bot, which is much
+stronger than GreedyBot. This branch has the opponent bots and the special hands together, so
+the clone and the RL run after it use the same scoring.
+
+**The teacher is `balanced_discards`**: BalancedBot's discards, with GreedyBot's rules for wins,
+kongs and pongs. Our networks only decide discards and follow GreedyBot's rules for the rest, so
+the teacher plays the same way. Otherwise the clone would learn from hands it never meets itself.
+Under the new scoring the teacher scores **+0.733** chips per hand against 3 GreedyBots (CI +0.495 to
++0.971, 3,000 deals). That is about the best a perfect clone could do.
+
+**Can the network see everything the teacher uses?** Yes, as far as tested: the teacher's discard was
+rebuilt from the 49 × 34 grid alone for 547 out of 547 positions. One known gap: the grid doesn't
+show whether my own kong was concealed, which can matter for 1 tai. That didn't come up in the sample.
+
+**One command for the real run:** `tools/make_balanced_clone.py` collects 100,000 training hands and
+5,000 test hands, trains the clone (20 epochs) and its critic, checks for leaks, and plays the
+10,000-deal matches. Finished steps are skipped if the PC turns off halfway. A `--tiny` run
+(120 hands) went through every step; its 46% accuracy says nothing about the real run.
+
+**Time:** the teacher needs about 2.3 times GreedyBot's computing time per hand, so about 45 minutes to
+collect, about 50 to train and 25 to check: 2 to 2.5 hours in all (an estimate).
+
+**What to expect:** the balanced bot's choice is harder to copy than GreedyBot's (it compares up to 10
+plans), so the accuracy may be below the 99% of the old clone. The match against the teacher
+matters more: level with it means a good copy.
 
 ### 2026-12-23: Opponent bots with their own playstyle (branch `playstyle-bots`)
 
@@ -546,6 +582,10 @@ on, which is a sign of memorising (overfitting). More data is the usual fix.
 
 ## Decisions and why
 
+- **2026-12-23, next RL run starts from a clone of the balanced bot** (xiaopang), not from the GreedyBot
+  clone. The old `bc_model.pt` is kept.
+- **2026-12-23, start with 100,000 hands for the new clone**: 15,000 were enough to copy GreedyBot, but this teacher's
+  rules are more complicated, and more data also gives a better critic.
 - **2026-12-23, opponent bots may have their own pong/kong rules**: a high-tai player who pongs like
   GreedyBot isn't a high-tai player. The network's bots keep GreedyBot's fixed rules until the
   network learns to claim. None of the bots chow.
