@@ -10,7 +10,7 @@ A bot that learns Singapore mahjong: first by copying a rule-based greedy bot (b
 
 ```bash
 pip install -r requirements.txt
-python -m pytest engine bots ml tools -q   # should print "119 passed"
+python -m pytest engine bots ml tools -q   # should print "133 passed"
 ```
 
 To train on an NVIDIA GPU, install the CUDA build of PyTorch (see "GPU setup"
@@ -39,7 +39,7 @@ print(game.result)
 
 | Stage | Status |
 |---|---|
-| 1. Game engine | Built and tested |
+| 1. Game engine | Built and tested; special hands follow the [Seedly guide](https://blog.seedly.sg/mahjong-probability-guide-singapore/) (see RULES.md) |
 | 2. Rule-based bots | Built and tested. GreedyBot (fast), plus three other playstyles: balanced (strongest so far, +0.986 chips per hand vs GreedyBot), high tai and defensive |
 | 3. Data collection | Built and tested |
 | 4. Behavioural cloning | Copies GreedyBot on 98.4% (ResNet) / 99.2% (suitgrid) of discards in fresh hands |

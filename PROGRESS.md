@@ -121,6 +121,34 @@ names for a mixed table: `--vs balanced,hightai,defensive`.
 (b) start RL from a clone of `balanced` instead of GreedyBot, since it is a much stronger teacher;
 (c) from now on report scores against `balanced` as well as GreedyBot.
 
+### 2026-12-23: Special hands from the Seedly guide (branch `seedly-hands`)
+
+xiaopang asked for the hands in <https://blog.seedly.sg/mahjong-probability-guide-singapore/>.
+Most were already there. Added:
+
+| Hand | Tai |
+|---|---|
+| Mixed terminals and honours | 2 (plus 2 for all pongs) |
+| All terminals | 5 |
+| Pure green | 5 |
+| Kong on kong | 5 |
+| Eight flowers (wins at once) | 5 |
+| Seven flowers robbing the eighth (wins at once) | 5 |
+| Winning on the tile that replaces a flower or animal | 1 |
+| Complete animal set | 1 extra, so 5 for all four animals |
+
+Code: `engine/scoring.py` and `engine/game.py`, with 12 new tests (114 in all pass).
+
+**Check against the old scoring:** the same 4,000 deals, 4 GreedyBots, old engine and new engine.
+98 hands (2.5%) differ, and every one of them contains a new pattern: 89 wins on a
+flower/animal replacement tile and 9 complete animal sets. In 5 of the 98 the hand itself
+ended differently, because the bot could now win a hand that used to have no tai. The six rare hands
+didn't come up in 4,000 deals, so only the tests cover them.
+
+**Effect on training:** probably small (chips changed in 89 of the 4,000 deals), but not measured. The PPO runs
+that were going at the time used the old scoring. RL from here on should start from this version.
+
+
 ### 2026-12-22: PPO from the clone, compared with REINFORCE (branch `week3-ppo`)
 
 **What PPO changes.** Self-play, the fixed rules for wins/kongs/pongs, temperature 5 and the
@@ -523,6 +551,10 @@ on, which is a sign of memorising (overfitting). More data is the usual fix.
   network learns to claim. None of the bots chow.
 - **2026-12-23, `hightai` is tuned for style, not for chips**: a slightly faster version lost less, but
   we want an opponent that really goes for big hands.
+- **2026-12-23, keep the team's tai values where the Seedly guide differs** (xiaopang): only
+  missing hands were added; full flush stays at 5 and seven pairs stays out. RULES.md has
+  the full list of differences.
+
 - **2026-12-22, PPO uses the critic with GAE lambda 0.5**: in `tools/compare_baselines.py` its
   learning direction matched the reference about 2.5 times better than the same-deal baseline.
   Lambda 0 was about as good, but it would trust a critic that explains only 4.4% of chips.

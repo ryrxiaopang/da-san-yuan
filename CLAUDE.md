@@ -117,6 +117,12 @@ Next: not decided yet (see PROGRESS.md for options). The old Rust project lives 
 - **No human game data.** All training data comes from bots.
 - **Rules:** RULES.md is the rulebook (min 1 tai, max 5, payment table, draw at
   15 live tiles, no instant kong/animal payments).
+- **Special hands follow the Seedly guide (Dec 2026):** RULES.md lists the hands and the few
+  values where the team's own were kept (full flush stays 5, seven pairs stays out). Networks
+  and data made before branch `seedly-hands` used the older scoring, so compare bots only when
+  both are played with the same engine version.
+- **A hand can end without a decision:** eight flowers, or seven robbing the eighth, ends it at
+  once, even during the deal. Any loop over a `Game` must check `is_over()` before `to_act()`.
 - **Hands:** played one after another with the dealer rule (dealer stays after a
   dealer win or a drawn hand with no kong; otherwise the deal passes; the round
   wind moves on after 4 dealers). Data therefore covers every seat and round wind.
