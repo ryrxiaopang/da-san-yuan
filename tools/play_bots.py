@@ -24,6 +24,7 @@ from bots.random_bot import RandomBot                      # noqa: E402
 from engine.game import WIN, Game, TableState               # noqa: E402
 from engine.scoring import is_winning_shape                # noqa: E402
 from engine.view import view_for                           # noqa: E402
+from tools.evaluate import STYLE_BOTS                      # noqa: E402
 
 
 def make_bot(name, seed, model_path):
@@ -33,7 +34,9 @@ def make_bot(name, seed, model_path):
         return RandomBot(seed)
     if name == "net":
         return NetworkBot(model_path)
-    raise ValueError(f"unknown bot {name!r} (use greedy, random or net)")
+    if name in STYLE_BOTS:
+        return STYLE_BOTS[name]()
+    raise ValueError(f"unknown bot {name!r} (use greedy, random, net or {', '.join(STYLE_BOTS)})")
 
 
 def complete_but_no_tai(view):
@@ -54,7 +57,7 @@ def complete_but_no_tai(view):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--hands", type=int, default=1000)
-    ap.add_argument("--bots", default="greedy,greedy,greedy,greedy", help="4 names: greedy, random or net")
+    ap.add_argument("--bots", default="greedy,greedy,greedy,greedy", help="4 names: greedy, balanced, hightai, defensive, random or net")
     ap.add_argument("--model", default="bc_model.pt", help="trained network for 'net' seats")
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
@@ -93,13 +96,13 @@ def main():
 
     n = args.hands
     print(f"{n} hands in {time.time() - start:.0f}s; {draws / n:.1%} ended with no winner\n")
-    print(f"{'seat':<5}{'bot':<8}{'points/hand':>16}{'won':>8}{'dealt in':>10}{'avg tai':>9}"
+    print(f"{'seat':<5}{'bot':<11}{'points/hand':>16}{'won':>8}{'dealt in':>10}{'avg tai':>9}"
           f"{'had a full hand worth 0 tai':>30}")
     for s in range(4):
         mean = sum(points[s]) / n
         sd = math.sqrt(sum((x - mean) ** 2 for x in points[s]) / (n - 1))
         avg_tai = tai_sum[s] / wins[s] if wins[s] else 0
-        print(f"{s:<5}{names[s]:<8}{mean:>+9.2f} ± {sd / math.sqrt(n):<4.2f}{wins[s] / n:>8.1%}"
+        print(f"{s:<5}{names[s]:<11}{mean:>+9.2f} ± {sd / math.sqrt(n):<4.2f}{wins[s] / n:>8.1%}"
               f"{deal_ins[s] / n:>10.1%}{avg_tai:>9.2f}{blocked[s] / n:>29.1%} of hands")
     for s in range(4):
         if isinstance(bots[s], NetworkBot):
