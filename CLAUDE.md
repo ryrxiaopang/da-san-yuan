@@ -60,6 +60,10 @@ PPO from the clone (`ml/train_ppo.py`, critic + GAE lambda 0.5, 3 seeds): +0.155
 +0.137, +0.120, +0.148. Head to head, PPO and REINFORCE are level (+0.019, +0.015, −0.027,
 every CI includes 0). PPO gets there on half the hands and learns faster early on, in the
 same training time (about 1 hour per run).
+Opponent bots (2026-12-23): `balanced`, `hightai` and `defensive`, each with its own playstyle.
+Against 3 GreedyBots over 10,000 deals: balanced +0.986, defensive +0.035 (level), hightai −0.293.
+**`balanced` is the strongest bot we have.** PPO seed 0 is level with defensive and hightai but loses
+to balanced (−1.108, CI −1.380 to −0.836), so beating GreedyBot alone is no longer enough.
 Next: not decided yet (see PROGRESS.md for options). The old Rust project lives on the `old` branch.
 
 ## Decisions already made
@@ -123,6 +127,14 @@ Next: not decided yet (see PROGRESS.md for options). The old Rust project lives 
   - Pong/kong a discard only if the tile scores tai (dragon, own seat wind,
     prevailing wind) or it lowers shanten. Never chow.
   - Always declare own kongs (concealed, or adding to own pong).
+
+- **Opponent bots (playstyles):** rule-based, never trained, only use `PlayerView`, never chow.
+  - `balanced` / `hightai` (`PlanBot`): value of a plan = tai (max 5) − `step_cost` × steps away;
+    `step_cost` 2.0 / 0.7. Discard, pong and kong all follow the best value. `hightai` passes on
+    wins under 3 tai while more than 50 tiles are left.
+  - `defensive`: GreedyBot until an opponent looks close to winning, then the safest tile
+    (measured `RISK` table).
+  - Tune them on walls from 7,000,000, never on the evaluation walls (5,000,000 up).
 
 ## Conventions
 
@@ -193,9 +205,11 @@ One row per discard, from all 4 bots, each from that bot's own point of view.
 | `engine/test_*.py`, `bots/test_bots.py` | Tests. Run before every commit. |
 | `bots/random_bot.py` | `RandomBot`: wins when it can, otherwise random legal moves. Lowest benchmark. |
 | `bots/greedy_bot.py` | `GreedyBot`: the teacher, rules under "GreedyBot details" above. |
+| `bots/plan_bot.py` | `BalancedBot` and `HighTaiBot`: weigh tai against speed. Tests in `bots/test_plan_bot.py`. |
+| `bots/defensive_bot.py` | `DefensiveBot`: stops throwing risky tiles when someone looks close to winning. Tests in `bots/test_defensive_bot.py`. |
 | `tools/play_bots.py` | Bots play each other; prints points per hand, wins, deal-ins, tai. |
 | `tools/analyze_value.py` | How well a value head predicts chips, early/middle/late in the hand, with a 95% CI (whole hands re-drawn). |
-| `tools/evaluate.py` | Duplicate evaluation: tested bot vs 3 baseline bots on the same deals, seats rotated. Chips per hand with a 95% CI. Tests in `tools/test_evaluate.py`. |
+| `tools/evaluate.py` | Duplicate evaluation: tested bot vs 3 baseline bots on the same deals, seats rotated. Chips per hand with a 95% CI. `--vs a,b,c` plays a mixed table. Tests in `tools/test_evaluate.py`. |
 | `tools/merge_data.py` | Combine data files (renumbers game_id so the split by game stays honest). |
 | `tools/crosscheck_old_data.py` | One-off check that the engine (and shanten, with `--shanten`) matches the old Rust engine on its recorded games. |
 | `ml/encode.py` | `encode(view)`: the 49 × 34 input grid and the legal-discard mask. |
@@ -217,7 +231,8 @@ One row per discard, from all 4 bots, each from that bot's own point of view.
 Layout (planned parts marked *):
 ```
 engine/   tiles.py, game.py, scoring.py, shanten.py, view.py, test_*.py
-bots/     random_bot.py, greedy_bot.py, network_bot.py, test_bots.py
+bots/     random_bot.py, greedy_bot.py, plan_bot.py, defensive_bot.py, network_bot.py,
+          test_bots.py, test_plan_bot.py, test_defensive_bot.py
 data/     collect_data.py
 ml/       encode.py, model.py, packed.py, train_bc.py, train_reinforce.py, train_ppo.py*,
           test_encode.py, test_model.py, test_reinforce.py
@@ -229,7 +244,7 @@ tools/    crosscheck_old_data.py, play_bots.py, merge_data.py, verify_bc.py, ana
 
 ```bash
 pip install -r requirements.txt
-python -m pytest engine bots ml tools -q        # all tests (about 1 minute)
+python -m pytest engine bots ml tools -q        # all tests (about 2 minutes, longer while training runs)
 python tools/play_bots.py --hands 1000 --bots greedy,greedy,random,random
 python data/collect_data.py --games 5000 --out greedy_games.pt
 python ml/train_bc.py greedy_games.pt --epochs 20 --model mlp      # or --model resnet
@@ -263,6 +278,12 @@ Week 3 (PPO):
 python tools/compare_baselines.py --model bc_model.pt --workers 14      # which advantage is clearest? about 13 minutes
 python ml/train_ppo.py --init bc_model.pt --baseline critic --gae-lambda 0.5 --iterations 300 --seed 0 --workers 14 --check-every 100 --out runs/ppo_s0.pt      # about 1 hour
 python tools/evaluate.py --bot net --model runs/ppo_s0.pt --vs net:runs/rf_s0.pt --deals 10000 --workers 14      # PPO against REINFORCE
+```
+Opponent bots:
+```bash
+python tools/evaluate.py --bot balanced --vs greedy --deals 10000 --workers 14      # also: hightai, defensive
+python tools/evaluate.py --bot net --model runs/ppo_s0.pt --vs balanced --deals 3000 --workers 14
+python tools/evaluate.py --bot net --model runs/ppo_s0.pt --vs balanced,hightai,defensive --deals 3000 --workers 14      # mixed table
 ```
 Don't edit the training or evaluation scripts while a run is going: the checks start new
 processes, which would load the edited code.

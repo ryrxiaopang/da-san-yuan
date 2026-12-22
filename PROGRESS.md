@@ -6,6 +6,15 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 
 ## Tasks by week
 
+### Opponent bots (from 2026-12-22, next to the RL training)
+
+| Task | Status |
+|---|---|
+| High-tai, balanced and defensive bots, with tests | Done: `bots/plan_bot.py`, `bots/defensive_bot.py` |
+| Check that each one plays its style, and score them against GreedyBot | Done: balanced +0.986, defensive +0.035, hightai −0.293 chips per hand |
+| First look: RL bot against each style | Done: ahead of greedy, level with defensive and hightai, behind balanced (−1.108) |
+| Train the RL bot against the styles, keep one for testing only | Not started |
+
 ### Winter Week 3 (from 2026-12-17): first reinforcement learning (REINFORCE)
 
 | Task | Status |
@@ -35,6 +44,82 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 | Save the work on a branch + PR, update docs for teammates | Done: branch `week1-clone` |
 
 ## Log
+
+### 2026-12-23: Opponent bots with their own playstyle (branch `playstyle-bots`)
+
+**Why.** GreedyBot is one style. xiaopang wants the RL bot to beat fast, high-tai and balanced
+players consistently before we call it the best, so we need those players. GreedyBot already is
+the fast one. Three new bots, all rule-based, none of them trained:
+
+| Bot | Rules in short | Code |
+|---|---|---|
+| `balanced` | For every plan the hand could go for (any hand, half/full flush, all pongs, ping hu, thirteen orphans): value = tai − 2 × steps away. Goes for the best value | `bots/plan_bot.py` |
+| `hightai` | Same, but a step only costs 0.7 tai, so it accepts slower hands. Passes on wins under 3 tai while more than 50 tiles are left | `bots/plan_bot.py` |
+| `defensive` | Plays like GreedyBot until someone looks close to winning (sets on the table, tiles left), then throws the safest tile it can, or gives up on a bad hand | `bots/defensive_bot.py` |
+
+They only see what their seat can see, and never chow. `balanced` and `hightai` also have their own
+pong/kong rule: only if the hand is worth more afterwards.
+
+**Do they play their style?** Each against 3 GreedyBots, 10,000 duplicate deals from wall 5,000,000:
+
+| Bot | Chips per hand | 95% CI | Won | Threw the winning tile | Average tai of wins |
+|---|---|---|---|---|---|
+| greedy (the baseline) | 0 | | 24.4% | 18.7% | 2.13 |
+| **balanced** | **+0.986** | +0.844 to +1.128 | 21.7% | 18.8% | 2.56 |
+| hightai | −0.293 | −0.460 to −0.126 | 9.0% | 21.9% | **3.77** |
+| defensive | +0.035 | −0.021 to +0.091 | 23.3% | **16.5%** | 2.12 |
+
+- Yes. `hightai` wins far less often but much bigger. `defensive` throws the winning tile less often
+  than GreedyBot (16.5% against 18.7%), but that is worth very little here: it scores level.
+- **`balanced` is clearly the strongest bot we have**: it wins slightly fewer hands than GreedyBot, but
+  each win is worth more (one more tai doubles the chips).
+
+**First look at our RL bot against them** (PPO seed 0, `runs/ppo_s0.pt`, trained only against itself;
+3,000 deals each, so the margins are wide):
+
+| PPO seed 0 against | Chips per hand | 95% CI | |
+|---|---|---|---|
+| 3 GreedyBots (10,000 deals, from 2026-12-22) | +0.155 | +0.093 to +0.217 | ahead |
+| 3 defensive | +0.143 | −0.013 to +0.299 | level |
+| 3 hightai | −0.005 | −0.371 to +0.361 | level |
+| 3 balanced | **−1.108** | −1.380 to −0.836 | **behind** |
+| one each of balanced, hightai, defensive | −0.440 | −0.722 to −0.157 | behind |
+
+- So the RL bot does **not** beat every style yet. Beating GreedyBot was too easy a test.
+- **Can better discards alone fix that?** The network only decides discards, while `balanced` also has
+  its own pong/kong rule. With `balanced` discards and GreedyBot's fixed win/pong/kong rules (a one-off
+  test, 3,000 deals) it still scores +0.756 (±0.234), against +0.967 (±0.252) for the full bot
+  on the same deals. So most of the lead comes from discards, which the network does control. RL
+  has found only a small part of it.
+- Likely reason (not tested): the RL bot starts as a copy of GreedyBot, still throws the
+  same tile 98% of the time, and is held close to the clone by the KL rope.
+
+**How the settings were chosen.** On practice deals only (from wall 7,000,000, 1,500 deals each),
+never on the deals used for the scores above:
+
+| Setting | Tried (chips per hand vs GreedyBot, margin ±0.33 to ±0.43 unless given) | Kept |
+|---|---|---|
+| `balanced`: cost of one step, in tai | 1: −0.01, 1.5: +0.69, 2: +0.71, 3: +0.69 | 2 (1.5 to 3 can't be told apart) |
+| `hightai`: cost of one step | 0.5: −1.54 (wins 5%), 0.7: −0.36, 1: −0.14 | 0.7, for the style: 3.75 tai per win |
+| `hightai`: pass on small wins | no: 3.48 tai, yes: 3.75 tai, chips level | yes |
+| `defensive`: when it gets careful | late: +0.20 ± 0.10, middle: +0.21 ± 0.16, early: −0.04 ± 0.20 | middle: threw the winning tile 16.4%, against 17.6% for late |
+
+The defensive bot's +0.21 on practice deals shrank to +0.035 on the 10,000 fresh deals: another
+reminder to trust only the big evaluation.
+
+**Which tiles are risky?** Measured, not guessed: 900 hands from wall 8,000,000 between greedy,
+balanced and hightai bots. For every tile a player could throw, how often would it have given
+a ready opponent the win? Thrown earlier by that opponent: 0.5%. Honours: 0 to 2.4%. Middle tiles
+with no copies visible elsewhere: 8 to 9%. An opponent with 3 sets on the table is ready about 80% of the time.
+These numbers are the `RISK` table in `bots/defensive_bot.py`. Measuring looked at hidden hands;
+the bot itself never does.
+
+**Tools.** `tools/evaluate.py` and `tools/play_bots.py` know the new names. `--vs` also takes three
+names for a mixed table: `--vs balanced,hightai,defensive`.
+
+**Next (not decided):** (a) train the RL bot against these styles, keeping one for testing only;
+(b) start RL from a clone of `balanced` instead of GreedyBot, since it is a much stronger teacher;
+(c) from now on report scores against `balanced` as well as GreedyBot.
 
 ### 2026-12-22: PPO from the clone, compared with REINFORCE (branch `week3-ppo`)
 
@@ -433,6 +518,11 @@ on, which is a sign of memorising (overfitting). More data is the usual fix.
 
 ## Decisions and why
 
+- **2026-12-23, opponent bots may have their own pong/kong rules**: a high-tai player who pongs like
+  GreedyBot isn't a high-tai player. The network's bots keep GreedyBot's fixed rules until the
+  network learns to claim. None of the bots chow.
+- **2026-12-23, `hightai` is tuned for style, not for chips**: a slightly faster version lost less, but
+  we want an opponent that really goes for big hands.
 - **2026-12-22, PPO uses the critic with GAE lambda 0.5**: in `tools/compare_baselines.py` its
   learning direction matched the reference about 2.5 times better than the same-deal baseline.
   Lambda 0 was about as good, but it would trust a critic that explains only 4.4% of chips.
