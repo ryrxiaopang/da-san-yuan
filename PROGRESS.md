@@ -32,6 +32,7 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 | RL from scratch (random weights): does it learn at all? | Done: yes, −4.41 to −2.00 chips per hand, then it gets stuck |
 | PPO from the clone, compared with REINFORCE over 3 seeds each | Done: `ml/train_ppo.py`; both beat GreedyBot, level with each other (see below) |
 | PPO with a weaker pull toward the clone (KL weight 0.005) | Done: +0.39 to +0.47 vs GreedyBot, beats the first PPO bots (see below) |
+| PPO from the balanced-bot clone, new scoring | Done: beats the balanced bot by +0.43 to +0.47 over 3 seeds (see below) |
 | PPO training resumes after a power cut | Done: `--resume` |
 
 ### Winter Week 2 (from 2026-12-14): fair evaluation, and a critic for RL
@@ -54,6 +55,69 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 | Save the work on a branch + PR, update docs for teammates | Done: branch `week1-clone` |
 
 ## Log
+
+### 2026-12-26: PPO from the balanced-bot clone beats the balanced bot (branch `ppo-from-balanced`)
+
+**Branch.** `ppo-from-balanced` = `ppo-looser-kl` (PR 8) + `balanced-clone` (PR 7, which has the
+opponent bots of PR 5 and the special hands of PR 6). The code merged without conflicts, only the docs
+clashed; 134 tests pass. `train_ppo.py` got `--check-vs` (opponents for the checks during training).
+Everything below uses the new scoring.
+
+**First: the weaker-pull PPO bots against the balanced bot** (3,000 deals each, new scoring, margin about ±0.29):
+seeds 0/1/2 scored −0.642 / −0.601 / −0.597; the first PPO bot (seed 0) −1.084 (−1.108 under the
+old scoring). So loosening the rope halved the gap, but every bot started from the GreedyBot clone still
+loses to the balanced bot. They win more hands (27.3%) but cheaper ones (2.25 tai on average).
+
+**The starting point:** the balanced-bot clone from the opponent bots thread
+(`runs/balanced_clone/clone_with_critic.pt`, copied from that worktree). Same discard as its teacher in
+98.3% of fresh positions; level with its teacher over 10,000 deals (−0.023); +0.628 vs GreedyBot
+(teacher: +0.676); its critic explains 8.9% of chips (the old one: 4.4%). Its teacher is
+`balanced_discards`: the balanced bot's discards with GreedyBot's rules for wins, kongs and pongs,
+the same fixed rules our self-play uses.
+
+**Settings:** the same as the best run so far (critic + GAE lambda 0.5, KL weight 0.005, temperature 5,
+lr 5e-5, 3 passes per batch), 300 rounds, since 300 rounds did as well as 600 last time.
+
+**Short check run** (60 rounds; checks against 3 balanced bots on 2,000 deals, margin about ±0.35):
++0.137 after 30 rounds and +0.415 after 60. This clone is less sure of itself than the GreedyBot
+clone (entropy 0.65 at temperature 5 against 0.20), so the first rounds moved further (about 3% of
+discards hit the clip in round 1, then under 1%). It settled within 20 rounds. Passed, so the long
+runs started with the same settings.
+
+**Long runs** (300 rounds × 3 seeds, about 70 minutes each; checks vs 3 balanced bots, 2,000 deals):
+
+| Seed | 100 | 200 | 300 | KL to clone at 300 | Favourite tile changed |
+|---|---|---|---|---|---|
+| 0 | +0.469 | +0.425 | +0.674 | 0.46 | 18.0% |
+| 1 | +0.312 | +0.421 | +0.471 | 0.45 | 18.2% |
+| 2 | +0.231 | +0.490 | +0.302 | 0.45 | 17.8% |
+
+**Final scores** (10,000 duplicate deals from wall 5,000,000, last checkpoint of every run):
+
+| Network | Against | Chips per hand | 95% CI | Won | Dealt in | Avg tai of wins |
+|---|---|---|---|---|---|---|
+| Seed 0 | 3 balanced bots | **+0.469** | +0.300 to +0.637 | 25.5% | 17.4% | 2.57 |
+| Seed 1 | 3 balanced bots | **+0.429** | +0.261 to +0.598 | 25.3% | 17.4% | 2.58 |
+| Seed 2 | 3 balanced bots | **+0.434** | +0.265 to +0.603 | 25.3% | 17.7% | 2.60 |
+| Seed 0 | 3 balanced-bot clones | +0.820 | +0.663 to +0.977 | 25.3% | 17.3% | 2.57 |
+| Seed 1 | 3 balanced-bot clones | +0.728 | +0.570 to +0.885 | 25.0% | 17.5% | 2.58 |
+| Seed 2 | 3 balanced-bot clones | +0.785 | +0.628 to +0.941 | 25.2% | 17.4% | 2.58 |
+| Seed 0 | 3 GreedyBots | +1.339 | +1.188 to +1.490 | 23.7% | 18.0% | 2.53 |
+| Seed 1 | 3 GreedyBots | +1.347 | +1.197 to +1.498 | 23.3% | 18.0% | 2.55 |
+| Seed 2 | 3 GreedyBots | +1.273 | +1.121 to +1.424 | 23.4% | 18.1% | 2.53 |
+
+**What this shows**
+- **The RL bot now beats our strongest hand-written bot**, with every seed, by about 0.43 to 0.47
+  chips per hand. All three CIs are well above 0. The 3 seeds agree closely.
+- Starting point mattered most: the same PPO from the GreedyBot clone lost to the balanced bot by 0.6.
+- Against GreedyBot it more than doubles what the clone did (+1.27 to +1.35 against +0.63).
+- It beats its own starting clone by more (+0.73 to +0.82) than it beats the balanced bot. The
+  balanced bot uses its own pong rule, while the clone uses GreedyBot's fixed rules like our bot does.
+- It deals in less often than the clone and the balanced bot (17.4% against about 18%) and wins
+  bigger hands than the old PPO bots (2.57 tai against 2.20).
+- The checks during training were close to the final numbers this time (+0.30 to +0.67 against
+  +0.43 to +0.47), unlike the last run, where they were about double.
+- Still untested: the hightai and defensive bots, and mixed tables.
 
 ### 2026-12-23: PPO with a weaker pull toward the clone (branch `ppo-looser-kl`)
 

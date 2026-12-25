@@ -66,8 +66,10 @@ Opponent bots (2026-12-23): `balanced`, `hightai` and `defensive`, each with its
 Against 3 GreedyBots over 10,000 deals: balanced +0.986, defensive +0.035 (level), hightai −0.293.
 **`balanced` is the strongest bot we have.** PPO seed 0 is level with defensive and hightai but loses
 to balanced (−1.108, CI −1.380 to −0.836), so beating GreedyBot alone is no longer enough.
-Next (chosen by xiaopang): clone the balanced bot with `tools/make_balanced_clone.py` (code ready, real run
-not started), then RL from that clone. The old Rust project lives on the `old` branch.
+The balanced bot was cloned (`tools/make_balanced_clone.py`: 98.3% same discard, level with its teacher).
+**PPO from that clone (new scoring, KL weight 0.005, 300 rounds, 3 seeds) beats the balanced bot by +0.43
+to +0.47 chips per hand and GreedyBot by +1.27 to +1.35** (10,000 deals each). It is our best bot.
+The old Rust project lives on the `old` branch.
 
 ## Decisions already made
 
@@ -297,6 +299,11 @@ again with `--resume` and it carries on from its last save (every 10 rounds).
 Clone of the balanced bot (about 2 to 2.5 hours; run it again if it gets cut off):
 ```bash
 python tools/make_balanced_clone.py --workers 14      # result: runs/balanced_clone/full/clone_with_critic.pt
+```
+PPO from the balanced-bot clone (about 70 minutes per seed):
+```bash
+python ml/train_ppo.py --resume --init runs/balanced_clone/clone_with_critic.pt --baseline critic --gae-lambda 0.5 --kl-weight 0.005 --iterations 300 --seed 0 --workers 14 --check-every 100 --check-vs balanced --out runs/bppo_s0.pt
+python tools/evaluate.py --bot net --model runs/bppo_s0.pt --vs balanced --deals 10000 --workers 14
 ```
 Opponent bots:
 ```bash
