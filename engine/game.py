@@ -19,15 +19,19 @@ There are three kinds of decision ("phases"):
   "rob"    Someone added a 4th tile to their pong: anyone who can win on that tile
            may "rob the kong"; otherwise pass.
 
+One kind of win needs no decision: when the 8th flower is drawn and one player holds
+all 8 (or holds the other 7), the hand ends at once. In very rare cases that is already
+during the deal, so always check is_over() before asking to_act().
+
 Rules follow RULES.md. Tiles are numbered as in engine/tiles.py.
 """
 
 import random
 from dataclasses import dataclass, field
 
-from engine.scoring import MIN_TAI, Meld, Score, WinContext, payments, score_hand
+from engine.scoring import MIN_TAI, Meld, Score, WinContext, flower_win_score, payments, score_hand
 from engine.tiles import (
-    NUM_TILE_TYPES, WALL_SIZE, full_set, is_bonus, is_suited, number, tile_name,
+    NUM_TILE_TYPES, WALL_SIZE, full_set, is_bonus, is_flower, is_suited, number, tile_name,
 )
 
 RESERVE = 15          # the hand is a draw when this many live tiles are left
@@ -124,6 +128,8 @@ class Game:
         self.current = dealer           # "turn": whose turn it is
         self.drawn = None               # "turn": tile just drawn (None after a claim, or the dealer's first turn)
         self.after_kong = False         # "turn": the drawn tile is a kong replacement
+        self.kongs_in_a_row = 0         # "turn": kongs this player made one after another, no discard between
+        self.after_bonus = False        # "turn": the drawn tile replaced a flower or animal
         self.after_claim = False        # "turn": just ponged/chowed, so must discard
         self.offer_tile = None          # "claim"/"rob": the tile on offer
         self.offer_from = None          # "claim"/"rob": who threw / added it
@@ -135,29 +141,47 @@ class Game:
     # ------------------------------------------------------------------ dealing and drawing
     def _deal(self):
         # Dealer takes 14 tiles, the others 13, from the front of the wall.
-        pending_bonus = [0, 0, 0, 0]
+        to_show = [[], [], [], []]                    # bonus tiles each seat still has to set aside
         for i in range(4):
             seat = (self.dealer + i) % 4
             for _ in range(14 if i == 0 else 13):
                 tile = self.wall[self.front]
                 self.front += 1
-                pending_bonus[seat] += self._give(seat, tile)
+                self._deal_tile(seat, tile, to_show)
         # Bonus tiles are set aside and replaced from the back, dealer first.
         for i in range(4):
             seat = (self.dealer + i) % 4
-            while pending_bonus[seat] > 0:
-                pending_bonus[seat] -= 1
+            while to_show[seat]:
+                self._show_bonus(seat, to_show[seat].pop(0))
+                if self.is_over():                    # a flower win during the deal
+                    for s in range(4):                # the rest just show what they were dealt
+                        self.players[s].bonus += to_show[s]
+                    return
                 self.back -= 1
-                pending_bonus[seat] += self._give(seat, self.wall[self.back])
+                self._deal_tile(seat, self.wall[self.back], to_show)
         self.players[self.dealer].draws = 1
 
-    def _give(self, seat, tile):
-        """Put a dealt tile in a hand. Returns 1 if it was a bonus tile (needs replacing)."""
+    def _deal_tile(self, seat, tile, to_show):
+        """Put a dealt tile in a hand, or on the seat's list of bonus tiles to set aside."""
         if is_bonus(tile):
-            self.players[seat].bonus.append(tile)
-            return 1
-        self.players[seat].hand[tile] += 1
-        return 0
+            to_show[seat].append(tile)
+        else:
+            self.players[seat].hand[tile] += 1
+
+    def _show_bonus(self, seat, tile):
+        """
+        Set a bonus tile aside. If it is the 8th flower, the hand may end right here:
+          - this player now holds all 8 flowers: they win, and everyone pays (like a self-draw);
+          - another player holds the other 7: they rob it, and this player pays (like a robbed kong).
+        """
+        self.players[seat].bonus.append(tile)
+        if not is_flower(tile):
+            return
+        flowers = [sum(is_flower(b) for b in p.bonus) for p in self.players]
+        if flowers[seat] == 8:
+            self._finish(seat, None, flower_win_score(robbed=False))
+        elif 7 in flowers and flowers[seat] == 1:
+            self._finish(flowers.index(7), seat, flower_win_score(robbed=True))
 
     def live_tiles(self):
         """Tiles left in the wall (front and back together)."""
@@ -170,8 +194,10 @@ class Game:
     def _draw(self, seat, from_back):
         """
         Draw a tile for `seat`. Bonus tiles are set aside and replaced from the back.
-        Returns the playing tile drawn, or None if the wall ran out (the hand is a draw).
+        Returns the playing tile drawn, or None if there is none: the wall ran out (the hand
+        is a draw) or the 8th flower ended the hand (then is_over() is already True).
         """
+        self.after_bonus = False
         if self.live_tiles() <= RESERVE:
             return None
         if from_back:
@@ -185,9 +211,10 @@ class Game:
                 self.last_draw = True
             if not is_bonus(tile):
                 break
-            self.players[seat].bonus.append(tile)
-            if self.live_tiles() <= RESERVE:
+            self._show_bonus(seat, tile)
+            if self.is_over() or self.live_tiles() <= RESERVE:
                 return None
+            self.after_bonus = True
             self.back -= 1
             tile = self.wall[self.back]
         self.players[seat].hand[tile] += 1
@@ -221,6 +248,8 @@ class Game:
             self_draw=self_draw,
             win_tile=win_tile,
             kong_replacement=self_draw and self.phase == "turn" and self.after_kong,
+            kong_on_kong=self_draw and self.phase == "turn" and self.kongs_in_a_row >= 2,
+            bonus_replacement=self_draw and self.phase == "turn" and self.after_bonus,
             robbing_kong=self.phase == "rob",
             last_tile=self.last_draw,
             heavenly=self_draw and first_turn and seat == self.dealer,
@@ -395,6 +424,8 @@ class Game:
             return
         # 4. Nobody claimed: the next player draws.
         drawn = self._draw(nxt, from_back=False)
+        if self.is_over():                                   # ended by the 8th flower
+            return
         if drawn is None:
             self._finish(None, None, None)
         else:
@@ -418,6 +449,8 @@ class Game:
 
     def _replacement_draw(self, seat):
         drawn = self._draw(seat, from_back=True)
+        if self.is_over():                                   # ended by the 8th flower
+            return
         if drawn is None:
             self._finish(None, None, None)
         else:
@@ -428,6 +461,9 @@ class Game:
         self.current = seat
         self.drawn = drawn
         self.after_kong = after_kong
+        self.kongs_in_a_row = self.kongs_in_a_row + 1 if after_kong else 0
+        if drawn is None:                                    # after a pong or chow nothing was drawn
+            self.after_bonus = False
         self.after_claim = after_claim
         self.offer_tile = self.offer_from = None
         self.waiting, self.answers = [], {}

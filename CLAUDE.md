@@ -62,7 +62,14 @@ every CI includes 0). PPO gets there on half the hands and learns faster early o
 same training time (about 1 hour per run).
 With a weaker pull to the clone (`--kl-weight 0.005`, 600 rounds, 3 seeds) PPO beats GreedyBot
 by +0.39 to +0.47 chips per hand and the first PPO bots by +0.16 to +0.28 (10,000 deals each).
-Next: the roadmap in PROGRESS.md ("Decisions and why"). The old Rust project lives on the `old` branch.
+Opponent bots (2026-12-23): `balanced`, `hightai` and `defensive`, each with its own playstyle.
+Against 3 GreedyBots over 10,000 deals: balanced +0.986, defensive +0.035 (level), hightai −0.293.
+**`balanced` is the strongest bot we have.** PPO seed 0 is level with defensive and hightai but loses
+to balanced (−1.108, CI −1.380 to −0.836), so beating GreedyBot alone is no longer enough.
+The balanced bot was cloned (`tools/make_balanced_clone.py`: 98.3% same discard, level with its teacher).
+**PPO from that clone (new scoring, KL weight 0.005, 300 rounds, 3 seeds) beats the balanced bot by +0.43
+to +0.47 chips per hand and GreedyBot by +1.27 to +1.35** (10,000 deals each). It is our best bot.
+The old Rust project lives on the `old` branch.
 
 ## Decisions already made
 
@@ -115,6 +122,12 @@ Next: the roadmap in PROGRESS.md ("Decisions and why"). The old Rust project liv
 - **No human game data.** All training data comes from bots.
 - **Rules:** RULES.md is the rulebook (min 1 tai, max 5, payment table, draw at
   15 live tiles, no instant kong/animal payments).
+- **Special hands follow the Seedly guide (Dec 2026):** RULES.md lists the hands and the few
+  values where the team's own were kept (full flush stays 5, seven pairs stays out). Networks
+  and data made before branch `seedly-hands` used the older scoring, so compare bots only when
+  both are played with the same engine version.
+- **A hand can end without a decision:** eight flowers, or seven robbing the eighth, ends it at
+  once, even during the deal. Any loop over a `Game` must check `is_over()` before `to_act()`.
 - **Hands:** played one after another with the dealer rule (dealer stays after a
   dealer win or a drawn hand with no kong; otherwise the deal passes; the round
   wind moves on after 4 dealers). Data therefore covers every seat and round wind.
@@ -125,6 +138,16 @@ Next: the roadmap in PROGRESS.md ("Decisions and why"). The old Rust project liv
   - Pong/kong a discard only if the tile scores tai (dragon, own seat wind,
     prevailing wind) or it lowers shanten. Never chow.
   - Always declare own kongs (concealed, or adding to own pong).
+
+- **Opponent bots (playstyles):** rule-based, never trained, only use `PlayerView`, never chow.
+  - `balanced` / `hightai` (`PlanBot`): value of a plan = tai (max 5) − `step_cost` × steps away;
+    `step_cost` 2.0 / 0.7. Discard, pong and kong all follow the best value. `hightai` passes on
+    wins under 3 tai while more than 50 tiles are left.
+  - `defensive`: GreedyBot until an opponent looks close to winning, then the safest tile
+    (measured `RISK` table).
+  - `balanced_discards`: balanced discards with GreedyBot's rules for everything else. The teacher for
+    the balanced clone, because our networks also only decide discards.
+  - Tune them on walls from 7,000,000, never on the evaluation walls (5,000,000 up).
 
 ## Conventions
 
@@ -195,13 +218,16 @@ One row per discard, from all 4 bots, each from that bot's own point of view.
 | `engine/test_*.py`, `bots/test_bots.py` | Tests. Run before every commit. |
 | `bots/random_bot.py` | `RandomBot`: wins when it can, otherwise random legal moves. Lowest benchmark. |
 | `bots/greedy_bot.py` | `GreedyBot`: the teacher, rules under "GreedyBot details" above. |
+| `bots/plan_bot.py` | `BalancedBot` and `HighTaiBot`: weigh tai against speed. Tests in `bots/test_plan_bot.py`. |
+| `bots/defensive_bot.py` | `DefensiveBot`: stops throwing risky tiles when someone looks close to winning. Tests in `bots/test_defensive_bot.py`. |
 | `tools/play_bots.py` | Bots play each other; prints points per hand, wins, deal-ins, tai. |
 | `tools/analyze_value.py` | How well a value head predicts chips, early/middle/late in the hand, with a 95% CI (whole hands re-drawn). |
-| `tools/evaluate.py` | Duplicate evaluation: tested bot vs 3 baseline bots on the same deals, seats rotated. Chips per hand with a 95% CI. Tests in `tools/test_evaluate.py`. |
+| `tools/evaluate.py` | Duplicate evaluation: tested bot vs 3 baseline bots on the same deals, seats rotated. Chips per hand with a 95% CI. `--vs a,b,c` plays a mixed table. Tests in `tools/test_evaluate.py`. |
 | `tools/merge_data.py` | Combine data files (renumbers game_id so the split by game stays honest). |
 | `tools/crosscheck_old_data.py` | One-off check that the engine (and shanten, with `--shanten`) matches the old Rust engine on its recorded games. |
 | `ml/encode.py` | `encode(view)`: the 49 × 34 input grid and the legal-discard mask. |
-| `data/collect_data.py` | 4 GreedyBots play hands with the real engine; every discard saved as a row. |
+| `data/collect_data.py` | 4 copies of the teacher (`--teacher greedy` or `balanced_discards`) play hands with the real engine; every discard saved as a row. |
+| `tools/make_balanced_clone.py` | Makes the clone of the balanced bot in one command: collect, train, critic, checks, matches. Skips finished steps when run again. |
 | `ml/test_encode.py` | Checks every grid line, no hidden information, and that the data file loads in `train_bc.py`. |
 | `ml/model.py` | The networks: `DiscardNet` ("mlp"), `DiscardResNet` ("resnet") and `SuitGridResNet` ("suitgrid"). `load_model(path)` loads any saved one. Training, bots and RL all import from here. |
 | `ml/train_bc.py` | Behavioral cloning. Loads one or more data files (packed onto the GPU), splits by game or uses a separate `--test-data` file, trains `--model mlp/resnet/suitgrid`, saves the best model by test accuracy. Also `--seed` and `--shuffle-labels` (sanity check). Value head: `--value-weight` (both heads together) or `--init clone.pt --value-only` (frozen clone, critic only). |
@@ -219,7 +245,8 @@ One row per discard, from all 4 bots, each from that bot's own point of view.
 Layout (planned parts marked *):
 ```
 engine/   tiles.py, game.py, scoring.py, shanten.py, view.py, test_*.py
-bots/     random_bot.py, greedy_bot.py, network_bot.py, test_bots.py
+bots/     random_bot.py, greedy_bot.py, plan_bot.py, defensive_bot.py, network_bot.py,
+          test_bots.py, test_plan_bot.py, test_defensive_bot.py
 data/     collect_data.py
 ml/       encode.py, model.py, packed.py, train_bc.py, train_reinforce.py, train_ppo.py*,
           test_encode.py, test_model.py, test_reinforce.py
@@ -231,7 +258,7 @@ tools/    crosscheck_old_data.py, play_bots.py, merge_data.py, verify_bc.py, ana
 
 ```bash
 pip install -r requirements.txt
-python -m pytest engine bots ml tools -q        # all tests (about 1 minute)
+python -m pytest engine bots ml tools -q        # all tests (about 2 minutes, longer while training runs)
 python tools/play_bots.py --hands 1000 --bots greedy,greedy,random,random
 python data/collect_data.py --games 5000 --out greedy_games.pt
 python ml/train_bc.py greedy_games.pt --epochs 20 --model mlp      # or --model resnet
@@ -269,6 +296,21 @@ python ml/train_ppo.py --resume --init bc_model.pt --baseline critic --gae-lambd
 ```
 PPO training can be stopped at any time (power cut, closing the window): run the same command
 again with `--resume` and it carries on from its last save (every 10 rounds).
+Clone of the balanced bot (about 2 to 2.5 hours; run it again if it gets cut off):
+```bash
+python tools/make_balanced_clone.py --workers 14      # result: runs/balanced_clone/full/clone_with_critic.pt
+```
+PPO from the balanced-bot clone (about 70 minutes per seed):
+```bash
+python ml/train_ppo.py --resume --init runs/balanced_clone/clone_with_critic.pt --baseline critic --gae-lambda 0.5 --kl-weight 0.005 --iterations 300 --seed 0 --workers 14 --check-every 100 --check-vs balanced --out runs/bppo_s0.pt
+python tools/evaluate.py --bot net --model runs/bppo_s0.pt --vs balanced --deals 10000 --workers 14
+```
+Opponent bots:
+```bash
+python tools/evaluate.py --bot balanced --vs greedy --deals 10000 --workers 14      # also: hightai, defensive
+python tools/evaluate.py --bot net --model runs/ppo_s0.pt --vs balanced --deals 3000 --workers 14
+python tools/evaluate.py --bot net --model runs/ppo_s0.pt --vs balanced,hightai,defensive --deals 3000 --workers 14      # mixed table
+```
 Don't edit the training or evaluation scripts while a run is going: the checks start new
 processes, which would load the edited code.
 

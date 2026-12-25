@@ -6,6 +6,23 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 
 ## Tasks by week
 
+### Clone of the balanced bot (from 2026-12-23): a stronger start for RL
+
+| Task | Status |
+|---|---|
+| Collect the balanced bot's discards (`--teacher balanced_discards`) | Code done and tested; the 105,000 hands are not collected yet |
+| Train the clone and its critic, check them (`tools/make_balanced_clone.py`) | Script done and tried on tiny data; the real run is not started |
+| RL from the new clone | After the clone is checked |
+
+### Opponent bots (from 2026-12-22, next to the RL training)
+
+| Task | Status |
+|---|---|
+| High-tai, balanced and defensive bots, with tests | Done: `bots/plan_bot.py`, `bots/defensive_bot.py` |
+| Check that each one plays its style, and score them against GreedyBot | Done: balanced +0.986, defensive +0.035, hightai −0.293 chips per hand |
+| First look: RL bot against each style | Done: ahead of greedy, level with defensive and hightai, behind balanced (−1.108) |
+| Train the RL bot against the styles, keep one for testing only | Not started |
+
 ### Winter Week 3 (from 2026-12-17): first reinforcement learning (REINFORCE)
 
 | Task | Status |
@@ -15,6 +32,7 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 | RL from scratch (random weights): does it learn at all? | Done: yes, −4.41 to −2.00 chips per hand, then it gets stuck |
 | PPO from the clone, compared with REINFORCE over 3 seeds each | Done: `ml/train_ppo.py`; both beat GreedyBot, level with each other (see below) |
 | PPO with a weaker pull toward the clone (KL weight 0.005) | Done: +0.39 to +0.47 vs GreedyBot, beats the first PPO bots (see below) |
+| PPO from the balanced-bot clone, new scoring | Done: beats the balanced bot by +0.43 to +0.47 over 3 seeds (see below) |
 | PPO training resumes after a power cut | Done: `--resume` |
 
 ### Winter Week 2 (from 2026-12-14): fair evaluation, and a critic for RL
@@ -37,6 +55,69 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 | Save the work on a branch + PR, update docs for teammates | Done: branch `week1-clone` |
 
 ## Log
+
+### 2026-12-26: PPO from the balanced-bot clone beats the balanced bot (branch `ppo-from-balanced`)
+
+**Branch.** `ppo-from-balanced` = `ppo-looser-kl` (PR 8) + `balanced-clone` (PR 7, which has the
+opponent bots of PR 5 and the special hands of PR 6). The code merged without conflicts, only the docs
+clashed; 134 tests pass. `train_ppo.py` got `--check-vs` (opponents for the checks during training).
+Everything below uses the new scoring.
+
+**First: the weaker-pull PPO bots against the balanced bot** (3,000 deals each, new scoring, margin about ±0.29):
+seeds 0/1/2 scored −0.642 / −0.601 / −0.597; the first PPO bot (seed 0) −1.084 (−1.108 under the
+old scoring). So loosening the rope halved the gap, but every bot started from the GreedyBot clone still
+loses to the balanced bot. They win more hands (27.3%) but cheaper ones (2.25 tai on average).
+
+**The starting point:** the balanced-bot clone from the opponent bots thread
+(`runs/balanced_clone/clone_with_critic.pt`, copied from that worktree). Same discard as its teacher in
+98.3% of fresh positions; level with its teacher over 10,000 deals (−0.023); +0.628 vs GreedyBot
+(teacher: +0.676); its critic explains 8.9% of chips (the old one: 4.4%). Its teacher is
+`balanced_discards`: the balanced bot's discards with GreedyBot's rules for wins, kongs and pongs,
+the same fixed rules our self-play uses.
+
+**Settings:** the same as the best run so far (critic + GAE lambda 0.5, KL weight 0.005, temperature 5,
+lr 5e-5, 3 passes per batch), 300 rounds, since 300 rounds did as well as 600 last time.
+
+**Short check run** (60 rounds; checks against 3 balanced bots on 2,000 deals, margin about ±0.35):
++0.137 after 30 rounds and +0.415 after 60. This clone is less sure of itself than the GreedyBot
+clone (entropy 0.65 at temperature 5 against 0.20), so the first rounds moved further (about 3% of
+discards hit the clip in round 1, then under 1%). It settled within 20 rounds. Passed, so the long
+runs started with the same settings.
+
+**Long runs** (300 rounds × 3 seeds, about 70 minutes each; checks vs 3 balanced bots, 2,000 deals):
+
+| Seed | 100 | 200 | 300 | KL to clone at 300 | Favourite tile changed |
+|---|---|---|---|---|---|
+| 0 | +0.469 | +0.425 | +0.674 | 0.46 | 18.0% |
+| 1 | +0.312 | +0.421 | +0.471 | 0.45 | 18.2% |
+| 2 | +0.231 | +0.490 | +0.302 | 0.45 | 17.8% |
+
+**Final scores** (10,000 duplicate deals from wall 5,000,000, last checkpoint of every run):
+
+| Network | Against | Chips per hand | 95% CI | Won | Dealt in | Avg tai of wins |
+|---|---|---|---|---|---|---|
+| Seed 0 | 3 balanced bots | **+0.469** | +0.300 to +0.637 | 25.5% | 17.4% | 2.57 |
+| Seed 1 | 3 balanced bots | **+0.429** | +0.261 to +0.598 | 25.3% | 17.4% | 2.58 |
+| Seed 2 | 3 balanced bots | **+0.434** | +0.265 to +0.603 | 25.3% | 17.7% | 2.60 |
+| Seed 0 | 3 balanced-bot clones | +0.820 | +0.663 to +0.977 | 25.3% | 17.3% | 2.57 |
+| Seed 1 | 3 balanced-bot clones | +0.728 | +0.570 to +0.885 | 25.0% | 17.5% | 2.58 |
+| Seed 2 | 3 balanced-bot clones | +0.785 | +0.628 to +0.941 | 25.2% | 17.4% | 2.58 |
+| Seed 0 | 3 GreedyBots | +1.339 | +1.188 to +1.490 | 23.7% | 18.0% | 2.53 |
+| Seed 1 | 3 GreedyBots | +1.347 | +1.197 to +1.498 | 23.3% | 18.0% | 2.55 |
+| Seed 2 | 3 GreedyBots | +1.273 | +1.121 to +1.424 | 23.4% | 18.1% | 2.53 |
+
+**What this shows**
+- **The RL bot now beats our strongest hand-written bot**, with every seed, by about 0.43 to 0.47
+  chips per hand. All three CIs are well above 0. The 3 seeds agree closely.
+- Starting point mattered most: the same PPO from the GreedyBot clone lost to the balanced bot by 0.6.
+- Against GreedyBot it more than doubles what the clone did (+1.27 to +1.35 against +0.63).
+- It beats its own starting clone by more (+0.73 to +0.82) than it beats the balanced bot. The
+  balanced bot uses its own pong rule, while the clone uses GreedyBot's fixed rules like our bot does.
+- It deals in less often than the clone and the balanced bot (17.4% against about 18%) and wins
+  bigger hands than the old PPO bots (2.57 tai against 2.20).
+- The checks during training were close to the final numbers this time (+0.30 to +0.67 against
+  +0.43 to +0.47), unlike the last run, where they were about double.
+- Still untested: the hightai and defensive bots, and mixed tables.
 
 ### 2026-12-23: PPO with a weaker pull toward the clone (branch `ppo-looser-kl`)
 
@@ -104,6 +185,138 @@ Checked again on 4,000 other deals (from wall 7,000,000, kept apart from the fin
   per hand, so that's the real test. These networks were trained with the old scoring (before
   the new special hands).
 - The extra 600-round run with no rope was taken out of the queue so the PC could rest; it can run another day.
+
+### 2026-12-23: Getting ready to clone the balanced bot (branch `balanced-clone`)
+
+**Why.** xiaopang chose to start the next RL run from a copy of the balanced bot, which is much
+stronger than GreedyBot. This branch has the opponent bots and the special hands together, so
+the clone and the RL run after it use the same scoring.
+
+**The teacher is `balanced_discards`**: BalancedBot's discards, with GreedyBot's rules for wins,
+kongs and pongs. Our networks only decide discards and follow GreedyBot's rules for the rest, so
+the teacher plays the same way. Otherwise the clone would learn from hands it never meets itself.
+Under the new scoring the teacher scores **+0.733** chips per hand against 3 GreedyBots (CI +0.495 to
++0.971, 3,000 deals). That is about the best a perfect clone could do.
+
+**Can the network see everything the teacher uses?** Yes, as far as tested: the teacher's discard was
+rebuilt from the 49 × 34 grid alone for 547 out of 547 positions. One known gap: the grid doesn't
+show whether my own kong was concealed, which can matter for 1 tai. That didn't come up in the sample.
+
+**One command for the real run:** `tools/make_balanced_clone.py` collects 100,000 training hands and
+5,000 test hands, trains the clone (20 epochs) and its critic, checks for leaks, and plays the
+10,000-deal matches. Finished steps are skipped if the PC turns off halfway. A `--tiny` run
+(120 hands) went through every step; its 46% accuracy says nothing about the real run.
+
+**Time:** the teacher needs about 2.3 times GreedyBot's computing time per hand, so about 45 minutes to
+collect, about 50 to train and 25 to check: 2 to 2.5 hours in all (an estimate).
+
+**What to expect:** the balanced bot's choice is harder to copy than GreedyBot's (it compares up to 10
+plans), so the accuracy may be below the 99% of the old clone. The match against the teacher
+matters more: level with it means a good copy.
+
+### 2026-12-23: Opponent bots with their own playstyle (branch `playstyle-bots`)
+
+**Why.** GreedyBot is one style. xiaopang wants the RL bot to beat fast, high-tai and balanced
+players consistently before we call it the best, so we need those players. GreedyBot already is
+the fast one. Three new bots, all rule-based, none of them trained:
+
+| Bot | Rules in short | Code |
+|---|---|---|
+| `balanced` | For every plan the hand could go for (any hand, half/full flush, all pongs, ping hu, thirteen orphans): value = tai − 2 × steps away. Goes for the best value | `bots/plan_bot.py` |
+| `hightai` | Same, but a step only costs 0.7 tai, so it accepts slower hands. Passes on wins under 3 tai while more than 50 tiles are left | `bots/plan_bot.py` |
+| `defensive` | Plays like GreedyBot until someone looks close to winning (sets on the table, tiles left), then throws the safest tile it can, or gives up on a bad hand | `bots/defensive_bot.py` |
+
+They only see what their seat can see, and never chow. `balanced` and `hightai` also have their own
+pong/kong rule: only if the hand is worth more afterwards.
+
+**Do they play their style?** Each against 3 GreedyBots, 10,000 duplicate deals from wall 5,000,000:
+
+| Bot | Chips per hand | 95% CI | Won | Threw the winning tile | Average tai of wins |
+|---|---|---|---|---|---|
+| greedy (the baseline) | 0 | | 24.4% | 18.7% | 2.13 |
+| **balanced** | **+0.986** | +0.844 to +1.128 | 21.7% | 18.8% | 2.56 |
+| hightai | −0.293 | −0.460 to −0.126 | 9.0% | 21.9% | **3.77** |
+| defensive | +0.035 | −0.021 to +0.091 | 23.3% | **16.5%** | 2.12 |
+
+- Yes. `hightai` wins far less often but much bigger. `defensive` throws the winning tile less often
+  than GreedyBot (16.5% against 18.7%), but that is worth very little here: it scores level.
+- **`balanced` is clearly the strongest bot we have**: it wins slightly fewer hands than GreedyBot, but
+  each win is worth more (one more tai doubles the chips).
+
+**First look at our RL bot against them** (PPO seed 0, `runs/ppo_s0.pt`, trained only against itself;
+3,000 deals each, so the margins are wide):
+
+| PPO seed 0 against | Chips per hand | 95% CI | |
+|---|---|---|---|
+| 3 GreedyBots (10,000 deals, from 2026-12-22) | +0.155 | +0.093 to +0.217 | ahead |
+| 3 defensive | +0.143 | −0.013 to +0.299 | level |
+| 3 hightai | −0.005 | −0.371 to +0.361 | level |
+| 3 balanced | **−1.108** | −1.380 to −0.836 | **behind** |
+| one each of balanced, hightai, defensive | −0.440 | −0.722 to −0.157 | behind |
+
+- So the RL bot does **not** beat every style yet. Beating GreedyBot was too easy a test.
+- **Can better discards alone fix that?** The network only decides discards, while `balanced` also has
+  its own pong/kong rule. With `balanced` discards and GreedyBot's fixed win/pong/kong rules (a one-off
+  test, 3,000 deals) it still scores +0.756 (±0.234), against +0.967 (±0.252) for the full bot
+  on the same deals. So most of the lead comes from discards, which the network does control. RL
+  has found only a small part of it.
+- Likely reason (not tested): the RL bot starts as a copy of GreedyBot, still throws the
+  same tile 98% of the time, and is held close to the clone by the KL rope.
+
+**How the settings were chosen.** On practice deals only (from wall 7,000,000, 1,500 deals each),
+never on the deals used for the scores above:
+
+| Setting | Tried (chips per hand vs GreedyBot, margin ±0.33 to ±0.43 unless given) | Kept |
+|---|---|---|
+| `balanced`: cost of one step, in tai | 1: −0.01, 1.5: +0.69, 2: +0.71, 3: +0.69 | 2 (1.5 to 3 can't be told apart) |
+| `hightai`: cost of one step | 0.5: −1.54 (wins 5%), 0.7: −0.36, 1: −0.14 | 0.7, for the style: 3.75 tai per win |
+| `hightai`: pass on small wins | no: 3.48 tai, yes: 3.75 tai, chips level | yes |
+| `defensive`: when it gets careful | late: +0.20 ± 0.10, middle: +0.21 ± 0.16, early: −0.04 ± 0.20 | middle: threw the winning tile 16.4%, against 17.6% for late |
+
+The defensive bot's +0.21 on practice deals shrank to +0.035 on the 10,000 fresh deals: another
+reminder to trust only the big evaluation.
+
+**Which tiles are risky?** Measured, not guessed: 900 hands from wall 8,000,000 between greedy,
+balanced and hightai bots. For every tile a player could throw, how often would it have given
+a ready opponent the win? Thrown earlier by that opponent: 0.5%. Honours: 0 to 2.4%. Middle tiles
+with no copies visible elsewhere: 8 to 9%. An opponent with 3 sets on the table is ready about 80% of the time.
+These numbers are the `RISK` table in `bots/defensive_bot.py`. Measuring looked at hidden hands;
+the bot itself never does.
+
+**Tools.** `tools/evaluate.py` and `tools/play_bots.py` know the new names. `--vs` also takes three
+names for a mixed table: `--vs balanced,hightai,defensive`.
+
+**Next (not decided):** (a) train the RL bot against these styles, keeping one for testing only;
+(b) start RL from a clone of `balanced` instead of GreedyBot, since it is a much stronger teacher;
+(c) from now on report scores against `balanced` as well as GreedyBot.
+
+### 2026-12-23: Special hands from the Seedly guide (branch `seedly-hands`)
+
+xiaopang asked for the hands in <https://blog.seedly.sg/mahjong-probability-guide-singapore/>.
+Most were already there. Added:
+
+| Hand | Tai |
+|---|---|
+| Mixed terminals and honours | 2 (plus 2 for all pongs) |
+| All terminals | 5 |
+| Pure green | 5 |
+| Kong on kong | 5 |
+| Eight flowers (wins at once) | 5 |
+| Seven flowers robbing the eighth (wins at once) | 5 |
+| Winning on the tile that replaces a flower or animal | 1 |
+| Complete animal set | 1 extra, so 5 for all four animals |
+
+Code: `engine/scoring.py` and `engine/game.py`, with 12 new tests (114 in all pass).
+
+**Check against the old scoring:** the same 4,000 deals, 4 GreedyBots, old engine and new engine.
+98 hands (2.5%) differ, and every one of them contains a new pattern: 89 wins on a
+flower/animal replacement tile and 9 complete animal sets. In 5 of the 98 the hand itself
+ended differently, because the bot could now win a hand that used to have no tai. The six rare hands
+didn't come up in 4,000 deals, so only the tests cover them.
+
+**Effect on training:** probably small (chips changed in 89 of the 4,000 deals), but not measured. The PPO runs
+that were going at the time used the old scoring. RL from here on should start from this version.
+
 
 ### 2026-12-22: PPO from the clone, compared with REINFORCE (branch `week3-ppo`)
 
@@ -511,6 +724,20 @@ on, which is a sign of memorising (overfitting). More data is the usual fix.
   stops helping. Special-hand scoring comes early because the bot learns from chips: changing
   the payouts later would mean everything learned before used the wrong rewards. Claims are due
   by Term 2 Week 8 and the project in April, so time on discards is limited.
+
+- **2026-12-23, next RL run starts from a clone of the balanced bot** (xiaopang), not from the GreedyBot
+  clone. The old `bc_model.pt` is kept.
+- **2026-12-23, start with 100,000 hands for the new clone**: 15,000 were enough to copy GreedyBot, but this teacher's
+  rules are more complicated, and more data also gives a better critic.
+- **2026-12-23, opponent bots may have their own pong/kong rules**: a high-tai player who pongs like
+  GreedyBot isn't a high-tai player. The network's bots keep GreedyBot's fixed rules until the
+  network learns to claim. None of the bots chow.
+- **2026-12-23, `hightai` is tuned for style, not for chips**: a slightly faster version lost less, but
+  we want an opponent that really goes for big hands.
+- **2026-12-23, keep the team's tai values where the Seedly guide differs** (xiaopang): only
+  missing hands were added; full flush stays at 5 and seven pairs stays out. RULES.md has
+  the full list of differences.
+
 - **2026-12-22, PPO uses the critic with GAE lambda 0.5**: in `tools/compare_baselines.py` its
   learning direction matched the reference about 2.5 times better than the same-deal baseline.
   Lambda 0 was about as good, but it would trust a critic that explains only 4.4% of chips.
