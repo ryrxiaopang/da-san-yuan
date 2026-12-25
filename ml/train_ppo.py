@@ -158,8 +158,9 @@ def main(argv=None):
     ap.add_argument("--workers", type=int, default=1)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--check-every", type=int, default=0,
-                    help="every N iterations, save and play duplicate deals vs GreedyBot (0 = never)")
+                    help="every N iterations, save and play duplicate deals (0 = never)")
     ap.add_argument("--check-deals", type=int, default=2000)
+    ap.add_argument("--check-vs", default="greedy", help="opponents in the checks, as in tools/evaluate.py --vs")
     ap.add_argument("--resume-every", type=int, default=10, help="save everything needed to resume every N iterations")
     ap.add_argument("--resume", action="store_true", help="carry on from runs/NAME_resume.pt if it exists")
     args = ap.parse_args(argv)
@@ -189,14 +190,14 @@ def main(argv=None):
             f.write(json.dumps(record) + "\n")
 
     def check(iteration):
-        """Save the network, then play duplicate deals with it against 3 GreedyBots."""
+        """Save the network, then play duplicate deals with it (against 3 GreedyBots by default)."""
         path = args.out.replace(".pt", f"_{iteration}.pt")
         save(path, iteration)
-        result = evaluate("net", "greedy", args.check_deals, FIRST_CHECK_DEAL, args.workers, path)
+        result = evaluate("net", args.check_vs, args.check_deals, FIRST_CHECK_DEAL, args.workers, path)
         mean, low, high = result["chips"]
         note(iteration=iteration, chips=mean, low=low, high=high, win_rate=result["win_rate"],
              deal_in_rate=result["deal_in_rate"], agreement=result["agreement"][0])
-        print(f"  check after {iteration} iterations: {mean:+.3f} chips per hand vs GreedyBot "
+        print(f"  check after {iteration} iterations: {mean:+.3f} chips per hand vs {args.check_vs} "
               f"(95% CI {low:+.3f} to {high:+.3f}), won {result['win_rate']:.1%}, "
               f"same discard as GreedyBot {result['agreement'][0]:.1%}", flush=True)
 
