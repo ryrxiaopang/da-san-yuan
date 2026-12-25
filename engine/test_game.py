@@ -9,7 +9,7 @@ import random
 
 from engine.game import PASS, WIN, Action, Game, HandResult, TableState, RESERVE
 from engine.scoring import MIN_TAI
-from engine.tiles import full_set
+from engine.tiles import full_set, is_bonus, parse_tiles
 
 
 def check_census(game):
@@ -118,6 +118,118 @@ def test_only_next_player_may_chow_and_win_beats_pong():
         if found:
             break
     assert found, "no win-versus-pong situation found"
+
+
+# ------------------------------------------------------------ special wins (hands from the Seedly guide)
+FLOWERS = "f1 f2 f3 f4 g1 g2 g3 g4"
+
+
+def stacked_wall(dealer="", second="", draws="", back=""):
+    """
+    A full wall with chosen tiles in chosen places; the rest is filled up with leftover playing
+    tiles first, and leftover flowers and animals in the middle of the wall, far from any draw.
+      dealer, second: the first tiles dealt to seat 0 (14 tiles) and seat 1 (13)
+      draws:          the first normal draws after the deal (seat 1 draws first, then 2, 3, 0)
+      back:           replacement tiles, in the order they are taken from the back
+    """
+    wall = [None] * 148
+    for start, text in ((0, dealer), (14, second), (53, draws)):
+        for i, t in enumerate(parse_tiles(text)):
+            wall[start + i] = t
+    for i, t in enumerate(parse_tiles(back)):
+        wall[147 - i] = t
+    left = full_set()
+    for t in wall:
+        if t is not None:
+            left.remove(t)
+    bonus = [t for t in left if is_bonus(t)]
+    playing = [t for t in left if not is_bonus(t)]
+    random.Random(0).shuffle(playing)
+    for i in range(100, 100 + len(bonus)):
+        wall[i] = bonus.pop()
+    return [t if t is not None else playing.pop() for t in wall]
+
+
+def pass_and_discard(game, stop):
+    """Nobody claims or wins; everyone throws their lowest tile, until stop(game) or the end."""
+    while not game.is_over() and not stop(game):
+        seat = game.to_act()
+        options = game.legal_actions(seat)
+        game.apply(seat, PASS if PASS in options else next(a for a in options if a.kind == "discard"))
+
+
+def test_eight_flowers_win_at_once():
+    # The dealer is dealt 7 flowers and draws the 8th on their next turn (4th draw after the deal).
+    game = Game(wall=stacked_wall(dealer="f1 f2 f3 f4 g1 g2 g3", draws="1m 2m 3m g4"))
+    assert not game.is_over()
+    pass_and_discard(game, lambda g: False)
+    r = game.result
+    assert (r.winner, r.discarder, r.self_draw) == (0, None, True)
+    assert r.score.patterns == [("Eight flowers", 5)] and r.deltas == [96, -32, -32, -32]
+    check_census(game)
+
+
+def test_seven_flowers_rob_the_eighth():
+    # The dealer holds 7 flowers and seat 1 draws the 8th: seat 1 pays for everyone.
+    game = Game(wall=stacked_wall(dealer="f1 f2 f3 f4 g1 g2 g3", draws="g4"))
+    pass_and_discard(game, lambda g: False)
+    r = game.result
+    assert (r.winner, r.discarder, r.self_draw) == (0, 1, False)
+    assert r.score.patterns == [("Seven flowers robbing the eighth", 5)] and r.deltas == [64, -64, 0, 0]
+    check_census(game)
+
+
+def test_seventh_flower_does_not_rob_one_already_shown():
+    # Seat 1 already shows g4 when the dealer draws their 7th flower: there is nothing to rob.
+    game = Game(wall=stacked_wall(dealer="f1 f2 f3 f4 g1 g2", second="g4", draws="1m 2m 3m g3"))
+    pass_and_discard(game, lambda g: len(g.players[0].bonus) == 7)
+    assert not game.is_over() and len(game.players[0].bonus) == 7
+
+
+def test_flower_wins_during_the_deal():
+    game = Game(wall=stacked_wall(dealer=FLOWERS))
+    assert game.is_over() and game.to_act() is None
+    assert game.result.winner == 0 and game.result.deltas == [96, -32, -32, -32]
+    check_census(game)
+    # Dealer shows 7, then seat 1 shows the 8th. Seat 1's animal must not get lost.
+    game = Game(wall=stacked_wall(dealer="f1 f2 f3 f4 g1 g2 g3", second="g4 a1"))
+    assert game.is_over() and game.result.deltas == [64, -64, 0, 0]
+    check_census(game)
+
+
+def test_win_on_the_tile_that_replaces_a_bonus_tile():
+    # Seat 1 waits for 1s or 4s, draws an animal, and gets 4s from the back.
+    wait = "123m 456p 789s 23s 99m"
+    game = Game(wall=stacked_wall(second=wait, draws="a1", back="4s"))
+    pass_and_discard(game, lambda g: g.to_act() == 1 and g.phase == "turn")
+    assert ("Win on flower/animal replacement", 1) in game.win_score(1).patterns
+    # The same tile from the front of the wall doesn't get it.
+    game = Game(wall=stacked_wall(second=wait, draws="4s"))
+    pass_and_discard(game, lambda g: g.to_act() == 1 and g.phase == "turn")
+    assert "Win on flower/animal replacement" not in [name for name, _ in game.win_score(1).patterns]
+
+
+def test_kong_on_kong():
+    # Kong, replacement 9p, kong again, replacement 8s wins.
+    hand = "1111m 2222p 345s 67s 9p"
+    game = Game(wall=stacked_wall(dealer=hand, back="9p 8s"))
+    game.apply(0, Action("kong", 0))
+    game.apply(0, Action("kong", 10))
+    patterns = [name for name, _ in game.win_score(0).patterns]
+    assert "Kong on kong" in patterns and "Win on kong replacement" not in patterns
+
+    # One kong only: the ordinary 1 tai.
+    game = Game(wall=stacked_wall(dealer="1111m 234p 345s 67s 9p 9p", back="8s"))
+    game.apply(0, Action("kong", 0))
+    patterns = [name for name, _ in game.win_score(0).patterns]
+    assert "Win on kong replacement" in patterns and "Kong on kong" not in patterns
+
+    # A discard in between breaks the chain.
+    game = Game(wall=stacked_wall(dealer=hand, back="9p 8s"))
+    game.apply(0, Action("kong", 0))
+    assert game.kongs_in_a_row == 1
+    pass_and_discard(game, lambda g: g.phase == "turn" and g.to_act() == 1)
+    assert game.kongs_in_a_row == 0
 
 
 # ------------------------------------------------------------ dealer rule

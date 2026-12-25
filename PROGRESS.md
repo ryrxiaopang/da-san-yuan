@@ -6,6 +6,14 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 
 ## Tasks by week
 
+### Clone of the balanced bot (from 2026-12-23): a stronger start for RL
+
+| Task | Status |
+|---|---|
+| Collect the balanced bot's discards (`--teacher balanced_discards`) | Done: 100,000 training hands (4,446,431 discards) and 5,000 test hands |
+| Train the clone and its critic, check them (`tools/make_balanced_clone.py`) | Done: level with its teacher (−0.023), +0.628 against GreedyBot |
+| RL from the new clone | Next |
+
 ### Opponent bots (from 2026-12-22, next to the RL training)
 
 | Task | Status |
@@ -44,6 +52,61 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 | Save the work on a branch + PR, update docs for teammates | Done: branch `week1-clone` |
 
 ## Log
+
+### 2026-12-25: The clone of the balanced bot is a good copy (branch `balanced-clone`)
+
+`tools/make_balanced_clone.py --workers 14` ran from 4:17 PM to 6:28 PM (2 h 11 min): 49 minutes to
+collect, 60 to train the clone and its critic, 22 for the checks and matches.
+
+**Matches**, 10,000 duplicate deals each, new scoring:
+
+| Bot | Against | Chips per hand | 95% CI |
+|---|---|---|---|
+| Clone | 3 of its teacher (`balanced_discards`) | −0.023 | −0.092 to +0.045 |
+| **Clone** | 3 GreedyBots | **+0.628** | +0.495 to +0.762 |
+| Teacher | 3 GreedyBots | +0.676 | +0.544 to +0.809 |
+
+- **Level with its teacher**, so it is a good copy, and a much stronger start for RL than the GreedyBot clone.
+- The target written down before the run was +0.733, from 3,000 deals. The same teacher scores
+  +0.676 over 10,000 deals, so that is the fairer target.
+
+**Accuracy:** the same discard as the teacher on **98.32%** of 221,946 fresh positions (95% CI 98.25 to 98.38%).
+Random legal tile: 9.9%, untrained network: 14.9%. No test hand or test position was in the training files.
+Accuracy was still creeping up at round 20 (98.29% to 98.32%), so more rounds would add very little.
+
+**Critic:** explains 8.9% of the chips (CI 8.1 to 9.7%): 4.6% early, 9.7% in the middle, 12.0% late. The
+old critic explained 4.4%, but on GreedyBot's hands and the old scoring, so the two aren't directly comparable.
+
+**File for RL:** `runs/balanced_clone/full/clone_with_critic.pt` (not in Git). It needs the scoring on this branch.
+`bc_model.pt` is still the old GreedyBot clone.
+
+### 2026-12-23: Getting ready to clone the balanced bot (branch `balanced-clone`)
+
+**Why.** xiaopang chose to start the next RL run from a copy of the balanced bot, which is much
+stronger than GreedyBot. This branch has the opponent bots and the special hands together, so
+the clone and the RL run after it use the same scoring.
+
+**The teacher is `balanced_discards`**: BalancedBot's discards, with GreedyBot's rules for wins,
+kongs and pongs. Our networks only decide discards and follow GreedyBot's rules for the rest, so
+the teacher plays the same way. Otherwise the clone would learn from hands it never meets itself.
+Under the new scoring the teacher scores **+0.733** chips per hand against 3 GreedyBots (CI +0.495 to
++0.971, 3,000 deals). That is about the best a perfect clone could do.
+
+**Can the network see everything the teacher uses?** Yes, as far as tested: the teacher's discard was
+rebuilt from the 49 × 34 grid alone for 547 out of 547 positions. One known gap: the grid doesn't
+show whether my own kong was concealed, which can matter for 1 tai. That didn't come up in the sample.
+
+**One command for the real run:** `tools/make_balanced_clone.py` collects 100,000 training hands and
+5,000 test hands, trains the clone (20 epochs) and its critic, checks for leaks, and plays the
+10,000-deal matches. Finished steps are skipped if the PC turns off halfway. A `--tiny` run
+(120 hands) went through every step; its 46% accuracy says nothing about the real run.
+
+**Time:** the teacher needs about 2.3 times GreedyBot's computing time per hand, so about 45 minutes to
+collect, about 50 to train and 25 to check: 2 to 2.5 hours in all (an estimate).
+
+**What to expect:** the balanced bot's choice is harder to copy than GreedyBot's (it compares up to 10
+plans), so the accuracy may be below the 99% of the old clone. The match against the teacher
+matters more: level with it means a good copy.
 
 ### 2026-12-23: Opponent bots with their own playstyle (branch `playstyle-bots`)
 
@@ -120,6 +183,34 @@ names for a mixed table: `--vs balanced,hightai,defensive`.
 **Next (not decided):** (a) train the RL bot against these styles, keeping one for testing only;
 (b) start RL from a clone of `balanced` instead of GreedyBot, since it is a much stronger teacher;
 (c) from now on report scores against `balanced` as well as GreedyBot.
+
+### 2026-12-23: Special hands from the Seedly guide (branch `seedly-hands`)
+
+xiaopang asked for the hands in <https://blog.seedly.sg/mahjong-probability-guide-singapore/>.
+Most were already there. Added:
+
+| Hand | Tai |
+|---|---|
+| Mixed terminals and honours | 2 (plus 2 for all pongs) |
+| All terminals | 5 |
+| Pure green | 5 |
+| Kong on kong | 5 |
+| Eight flowers (wins at once) | 5 |
+| Seven flowers robbing the eighth (wins at once) | 5 |
+| Winning on the tile that replaces a flower or animal | 1 |
+| Complete animal set | 1 extra, so 5 for all four animals |
+
+Code: `engine/scoring.py` and `engine/game.py`, with 12 new tests (114 in all pass).
+
+**Check against the old scoring:** the same 4,000 deals, 4 GreedyBots, old engine and new engine.
+98 hands (2.5%) differ, and every one of them contains a new pattern: 89 wins on a
+flower/animal replacement tile and 9 complete animal sets. In 5 of the 98 the hand itself
+ended differently, because the bot could now win a hand that used to have no tai. The six rare hands
+didn't come up in 4,000 deals, so only the tests cover them.
+
+**Effect on training:** probably small (chips changed in 89 of the 4,000 deals), but not measured. The PPO runs
+that were going at the time used the old scoring. RL from here on should start from this version.
+
 
 ### 2026-12-22: PPO from the clone, compared with REINFORCE (branch `week3-ppo`)
 
@@ -518,11 +609,19 @@ on, which is a sign of memorising (overfitting). More data is the usual fix.
 
 ## Decisions and why
 
+- **2026-12-23, next RL run starts from a clone of the balanced bot** (xiaopang), not from the GreedyBot
+  clone. The old `bc_model.pt` is kept.
+- **2026-12-23, start with 100,000 hands for the new clone**: 15,000 were enough to copy GreedyBot, but this teacher's
+  rules are more complicated, and more data also gives a better critic.
 - **2026-12-23, opponent bots may have their own pong/kong rules**: a high-tai player who pongs like
   GreedyBot isn't a high-tai player. The network's bots keep GreedyBot's fixed rules until the
   network learns to claim. None of the bots chow.
 - **2026-12-23, `hightai` is tuned for style, not for chips**: a slightly faster version lost less, but
   we want an opponent that really goes for big hands.
+- **2026-12-23, keep the team's tai values where the Seedly guide differs** (xiaopang): only
+  missing hands were added; full flush stays at 5 and seven pairs stays out. RULES.md has
+  the full list of differences.
+
 - **2026-12-22, PPO uses the critic with GAE lambda 0.5**: in `tools/compare_baselines.py` its
   learning direction matched the reference about 2.5 times better than the same-deal baseline.
   Lambda 0 was about as good, but it would trust a critic that explains only 4.4% of chips.

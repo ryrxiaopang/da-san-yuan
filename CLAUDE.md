@@ -64,7 +64,9 @@ Opponent bots (2026-12-23): `balanced`, `hightai` and `defensive`, each with its
 Against 3 GreedyBots over 10,000 deals: balanced +0.986, defensive +0.035 (level), hightai −0.293.
 **`balanced` is the strongest bot we have.** PPO seed 0 is level with defensive and hightai but loses
 to balanced (−1.108, CI −1.380 to −0.836), so beating GreedyBot alone is no longer enough.
-Next: not decided yet (see PROGRESS.md for options). The old Rust project lives on the `old` branch.
+Clone of the balanced bot (2026-12-25, `tools/make_balanced_clone.py`): 98.32% on fresh hands, level with its
+teacher (−0.023, CI −0.092 to +0.045) and +0.628 against GreedyBot (CI +0.495 to +0.762). File:
+`runs/balanced_clone/full/clone_with_critic.pt`. Next (chosen by xiaopang): RL from that clone. The old Rust project lives on the `old` branch.
 
 ## Decisions already made
 
@@ -117,6 +119,12 @@ Next: not decided yet (see PROGRESS.md for options). The old Rust project lives 
 - **No human game data.** All training data comes from bots.
 - **Rules:** RULES.md is the rulebook (min 1 tai, max 5, payment table, draw at
   15 live tiles, no instant kong/animal payments).
+- **Special hands follow the Seedly guide (Dec 2026):** RULES.md lists the hands and the few
+  values where the team's own were kept (full flush stays 5, seven pairs stays out). Networks
+  and data made before branch `seedly-hands` used the older scoring, so compare bots only when
+  both are played with the same engine version.
+- **A hand can end without a decision:** eight flowers, or seven robbing the eighth, ends it at
+  once, even during the deal. Any loop over a `Game` must check `is_over()` before `to_act()`.
 - **Hands:** played one after another with the dealer rule (dealer stays after a
   dealer win or a drawn hand with no kong; otherwise the deal passes; the round
   wind moves on after 4 dealers). Data therefore covers every seat and round wind.
@@ -134,6 +142,8 @@ Next: not decided yet (see PROGRESS.md for options). The old Rust project lives 
     wins under 3 tai while more than 50 tiles are left.
   - `defensive`: GreedyBot until an opponent looks close to winning, then the safest tile
     (measured `RISK` table).
+  - `balanced_discards`: balanced discards with GreedyBot's rules for everything else. The teacher for
+    the balanced clone, because our networks also only decide discards.
   - Tune them on walls from 7,000,000, never on the evaluation walls (5,000,000 up).
 
 ## Conventions
@@ -213,7 +223,8 @@ One row per discard, from all 4 bots, each from that bot's own point of view.
 | `tools/merge_data.py` | Combine data files (renumbers game_id so the split by game stays honest). |
 | `tools/crosscheck_old_data.py` | One-off check that the engine (and shanten, with `--shanten`) matches the old Rust engine on its recorded games. |
 | `ml/encode.py` | `encode(view)`: the 49 × 34 input grid and the legal-discard mask. |
-| `data/collect_data.py` | 4 GreedyBots play hands with the real engine; every discard saved as a row. |
+| `data/collect_data.py` | 4 copies of the teacher (`--teacher greedy` or `balanced_discards`) play hands with the real engine; every discard saved as a row. |
+| `tools/make_balanced_clone.py` | Makes the clone of the balanced bot in one command: collect, train, critic, checks, matches. Skips finished steps when run again. |
 | `ml/test_encode.py` | Checks every grid line, no hidden information, and that the data file loads in `train_bc.py`. |
 | `ml/model.py` | The networks: `DiscardNet` ("mlp"), `DiscardResNet` ("resnet") and `SuitGridResNet` ("suitgrid"). `load_model(path)` loads any saved one. Training, bots and RL all import from here. |
 | `ml/train_bc.py` | Behavioral cloning. Loads one or more data files (packed onto the GPU), splits by game or uses a separate `--test-data` file, trains `--model mlp/resnet/suitgrid`, saves the best model by test accuracy. Also `--seed` and `--shuffle-labels` (sanity check). Value head: `--value-weight` (both heads together) or `--init clone.pt --value-only` (frozen clone, critic only). |
@@ -278,6 +289,10 @@ Week 3 (PPO):
 python tools/compare_baselines.py --model bc_model.pt --workers 14      # which advantage is clearest? about 13 minutes
 python ml/train_ppo.py --init bc_model.pt --baseline critic --gae-lambda 0.5 --iterations 300 --seed 0 --workers 14 --check-every 100 --out runs/ppo_s0.pt      # about 1 hour
 python tools/evaluate.py --bot net --model runs/ppo_s0.pt --vs net:runs/rf_s0.pt --deals 10000 --workers 14      # PPO against REINFORCE
+```
+Clone of the balanced bot (took 2 h 11 min; run it again if it gets cut off):
+```bash
+python tools/make_balanced_clone.py --workers 14      # result: runs/balanced_clone/full/clone_with_critic.pt
 ```
 Opponent bots:
 ```bash

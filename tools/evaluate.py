@@ -48,13 +48,13 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from bots.defensive_bot import DefensiveBot                # noqa: E402
 from bots.greedy_bot import GreedyBot                      # noqa: E402
-from bots.plan_bot import BalancedBot, HighTaiBot          # noqa: E402
+from bots.plan_bot import BalancedBot, BalancedDiscardBot, HighTaiBot  # noqa: E402
 from bots.random_bot import RandomBot                      # noqa: E402
 from engine.game import Game                               # noqa: E402
 from engine.view import view_for                           # noqa: E402
 
 FIRST_DEAL = 5_000_000
-STYLE_BOTS = {b.name: b for b in (BalancedBot, HighTaiBot, DefensiveBot)}
+STYLE_BOTS = {b.name: b for b in (BalancedBot, BalancedDiscardBot, HighTaiBot, DefensiveBot)}
 
 
 def make_bot(name, model_path):

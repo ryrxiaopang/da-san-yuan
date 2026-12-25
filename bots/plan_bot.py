@@ -28,6 +28,7 @@ other bots. HighTaiBot also passes on small wins early in the hand (`pass_wins_b
 
 from functools import lru_cache
 
+from bots.greedy_bot import GreedyBot
 from engine.game import PASS, WIN, Action
 from engine.scoring import MAX_TAI, Meld, WinContext, bonus_patterns, score_hand
 from engine.shanten import orphans_shanten, shanten, standard_shanten
@@ -294,6 +295,24 @@ class BalancedBot(PlanBot):
     """Weighs speed against tai. Takes every win."""
     name = "balanced"
     step_cost = 2.0           # 1.5, 2 and 3 scored the same on practice deals; 1 was worse
+
+
+class BalancedDiscardBot(BalancedBot):
+    """BalancedBot's discards, but GreedyBot's fixed rules for wins, kongs and pongs.
+
+    This is the teacher for the balanced clone. Our networks only decide discards, and the
+    rest of their moves follow GreedyBot's rules, so the teacher has to play that way too:
+    then the hands the clone learns from look like the hands it will meet when it plays."""
+    name = "balanced_discards"
+
+    def __init__(self):
+        self.rules = GreedyBot()
+
+    def choose_action(self, view):
+        action = self.rules.choose_action(view)
+        if action.kind != "discard":
+            return action
+        return Action("discard", self.choose_discard(view))
 
 
 class HighTaiBot(PlanBot):
