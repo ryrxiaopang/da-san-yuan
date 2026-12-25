@@ -10,9 +10,9 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 
 | Task | Status |
 |---|---|
-| Collect the balanced bot's discards (`--teacher balanced_discards`) | Code done and tested; the 105,000 hands are not collected yet |
-| Train the clone and its critic, check them (`tools/make_balanced_clone.py`) | Script done and tried on tiny data; the real run is not started |
-| RL from the new clone | After the clone is checked |
+| Collect the balanced bot's discards (`--teacher balanced_discards`) | Done: 100,000 training hands (4,446,431 discards) and 5,000 test hands |
+| Train the clone and its critic, check them (`tools/make_balanced_clone.py`) | Done: level with its teacher (−0.023), +0.628 against GreedyBot |
+| RL from the new clone | Next |
 
 ### Opponent bots (from 2026-12-22, next to the RL training)
 
@@ -52,6 +52,33 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 | Save the work on a branch + PR, update docs for teammates | Done: branch `week1-clone` |
 
 ## Log
+
+### 2026-12-25: The clone of the balanced bot is a good copy (branch `balanced-clone`)
+
+`tools/make_balanced_clone.py --workers 14` ran from 4:17 PM to 6:28 PM (2 h 11 min): 49 minutes to
+collect, 60 to train the clone and its critic, 22 for the checks and matches.
+
+**Matches**, 10,000 duplicate deals each, new scoring:
+
+| Bot | Against | Chips per hand | 95% CI |
+|---|---|---|---|
+| Clone | 3 of its teacher (`balanced_discards`) | −0.023 | −0.092 to +0.045 |
+| **Clone** | 3 GreedyBots | **+0.628** | +0.495 to +0.762 |
+| Teacher | 3 GreedyBots | +0.676 | +0.544 to +0.809 |
+
+- **Level with its teacher**, so it is a good copy, and a much stronger start for RL than the GreedyBot clone.
+- The target written down before the run was +0.733, from 3,000 deals. The same teacher scores
+  +0.676 over 10,000 deals, so that is the fairer target.
+
+**Accuracy:** the same discard as the teacher on **98.32%** of 221,946 fresh positions (95% CI 98.25 to 98.38%).
+Random legal tile: 9.9%, untrained network: 14.9%. No test hand or test position was in the training files.
+Accuracy was still creeping up at round 20 (98.29% to 98.32%), so more rounds would add very little.
+
+**Critic:** explains 8.9% of the chips (CI 8.1 to 9.7%): 4.6% early, 9.7% in the middle, 12.0% late. The
+old critic explained 4.4%, but on GreedyBot's hands and the old scoring, so the two aren't directly comparable.
+
+**File for RL:** `runs/balanced_clone/full/clone_with_critic.pt` (not in Git). It needs the scoring on this branch.
+`bc_model.pt` is still the old GreedyBot clone.
 
 ### 2026-12-23: Getting ready to clone the balanced bot (branch `balanced-clone`)
 
