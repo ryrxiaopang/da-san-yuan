@@ -4,6 +4,7 @@ Scoring: is this a winning hand, how many tai is it worth, and who pays what.
 The rules come from RULES.md. In short:
   - A win is 4 sets (pong or chow, including declared melds) + 1 pair,
     or Thirteen Orphans. Seven pairs is NOT a winning hand.
+    (The flower wins at the bottom need no sets at all.)
   - Tai from every pattern is added up, then capped at 5 (MAX_TAI).
   - A hand needs at least 1 tai (MIN_TAI) to be allowed to win.
   - When a hand can be read more than one way, the best reading counts.
@@ -13,7 +14,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 
 from engine.tiles import (
-    ANIMALS, DRAGONS, NUM_TILE_TYPES, ORPHANS, PLANTS, SEASONS, WINDS,
+    ANIMALS, DRAGONS, GREENS, NUM_TILE_TYPES, ORPHANS, PLANTS, SEASONS, TERMINALS, WINDS,
     is_suited, number, suit, wind_tile,
 )
 
@@ -53,6 +54,8 @@ class WinContext:
     self_draw: bool                 # won on own draw (True) or on a discard / robbed kong (False)
     win_tile: int                   # the tile that completed the hand
     kong_replacement: bool = False  # won on the replacement tile after a kong
+    kong_on_kong: bool = False      # ... and that kong was itself made right after another kong
+    bonus_replacement: bool = False  # won on the replacement tile after a flower or animal
     robbing_kong: bool = False      # won on a tile someone added to their pong
     last_tile: bool = False         # won on the last drawable tile, or the discard after it
     heavenly: bool = False          # dealer wins with the dealt hand
@@ -175,7 +178,7 @@ def bonus_patterns(bonus, seat_wind):
     Tai from bonus tiles. Returns (patterns, has_scoring_bonus, only_plain_flowers).
       - Flower matching your seat: 1 tai per set (seasons, plants). East = f1/g1, South = f2/g2 ...
       - All 4 of one set: 2 tai, replacing that set's matching-flower tai.
-      - Each animal: 1 tai.
+      - Each animal: 1 tai. All 4 animals: 1 tai extra (so 5 in total).
     "Plain flowers" are flowers that don't match your seat; they matter for ping hu.
     """
     patterns = []
@@ -188,6 +191,8 @@ def bonus_patterns(bonus, seat_wind):
     for b in bonus:
         if b in ANIMALS:
             patterns.append(("Animal", 1))
+    if all(a in bonus for a in ANIMALS):
+        patterns.append(("Complete animal set", 1))
     has_scoring = len(patterns) > 0
     only_plain_flowers = len(bonus) > 0 and not has_scoring
     return patterns, has_scoring, only_plain_flowers
@@ -196,8 +201,12 @@ def bonus_patterns(bonus, seat_wind):
 def _context_patterns(ctx):
     """Tai that depend on how the hand was won rather than what it contains."""
     patterns = []
-    if ctx.kong_replacement:
+    if ctx.kong_on_kong:
+        patterns.append(("Kong on kong", 5))                  # replaces the 1 tai below
+    elif ctx.kong_replacement:
         patterns.append(("Win on kong replacement", 1))
+    if ctx.bonus_replacement:
+        patterns.append(("Win on flower/animal replacement", 1))
     if ctx.robbing_kong:
         patterns.append(("Robbing a kong", 1))
     if ctx.last_tile:
@@ -273,6 +282,17 @@ def _score_reading(pair, sets, win_set, ctx, nine_gates):
         else:
             patterns.append(("Full flush", 5))
 
+    # Hands made of special tiles only
+    if len(pongs) == 4 and all(t in TERMINALS for t in tiles):
+        patterns.append(("All terminals", 5))
+    elif len(pongs) == 4 and suits_used and has_honours and all(t in ORPHANS for t in tiles):
+        patterns.append(("Mixed terminals and honours", 2))   # on top of the all pongs tai
+    all_tiles = [pair]
+    for s in sets:                                            # a chow's "tile" is only its lowest one
+        all_tiles += [s["tile"]] if s["kind"] == "pong" else [s["tile"], s["tile"] + 1, s["tile"] + 2]
+    if all(t in GREENS for t in all_tiles):
+        patterns.append(("Pure green", 5))
+
     if nine_gates:
         patterns.append(("Nine gates", 5))
 
@@ -346,6 +366,16 @@ def score_hand(counts, melds, ctx):
         if best is None or (score.tai, score.raw_tai) > (best.tai, best.raw_tai):
             best = score
     return best
+
+
+def flower_win_score(robbed):
+    """
+    The two wins that need no sets: they happen the moment the 8th flower is drawn.
+      robbed=False: one player holds all 8 flowers.
+      robbed=True:  a player holding 7 flowers takes the 8th from whoever just drew it.
+    """
+    name = "Seven flowers robbing the eighth" if robbed else "Eight flowers"
+    return Score(tai=5, raw_tai=5, patterns=[(name, 5)])
 
 
 # --------------------------------------------------------------------------
