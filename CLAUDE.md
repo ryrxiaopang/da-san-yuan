@@ -82,7 +82,7 @@ The old Rust project lives on the `old` branch.
   always win if allowed; kong > pong; never chow. Hand claims to the network
   later, one at a time (pong/kong first, chow next, win last), as extra
   outputs on the same network with masking.
-- **Pong and kong: a claim head on the same network** (`suitgrid` only, `claim_head=True`, +63k weights, 1.92M in
+- **Pong and kong: a claim head on the same network** (`suitgrid` only, `claim_head=True`, +67k weights, 1.92M in
   all). Every pong/kong moment is one question about one tile: "pass, pong or kong?" (`ml/decisions.py`; choices
   34, 35, 36 after the 34 tiles). Kongs on my own turn are asked first, one tile at a time, then the discard. The
   tile and who gives it go straight into the claim head, so **the 49-line input grid didn't change**. Win (always)
