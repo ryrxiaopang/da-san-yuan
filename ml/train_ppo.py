@@ -195,6 +195,8 @@ def main(argv=None):
                     help="freeze everything except the claim head: the discards stay exactly as they are")
     ap.add_argument("--temperature", type=float, default=5.0)
     ap.add_argument("--lr", type=float, default=5e-5)
+    ap.add_argument("--claim-lr", type=float, help="a different learning rate for the claim head (default: --lr). "
+                    "Only 1 row in 10 is a pong/kong question, so at the same rate it learns more slowly than the rest")
     ap.add_argument("--epochs", type=int, default=3, help="passes over each batch")
     ap.add_argument("--minibatch", type=int, default=8192)
     ap.add_argument("--clip", type=float, default=0.2)
@@ -241,7 +243,10 @@ def main(argv=None):
         weight.requires_grad_(False)
     for name, weight in critic.named_parameters():
         weight.requires_grad_(name.startswith("value_head."))
-    optimizer = torch.optim.Adam([w for w in model.parameters() if w.requires_grad], lr=args.lr)
+    groups = [{"params": [w for name, w in model.named_parameters()
+                          if w.requires_grad and name.startswith("claim_head.") == is_claim_head], "lr": lr}
+              for is_claim_head, lr in ((False, args.lr), (True, args.claim_lr or args.lr))]
+    optimizer = torch.optim.Adam([group for group in groups if group["params"]])
     critic_optimizer = torch.optim.Adam(critic.value_head.parameters(), lr=1e-4)
     checkpoint = torch.load(args.init, map_location="cpu")
     if args.claim_lambda is None:

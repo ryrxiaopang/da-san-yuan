@@ -90,6 +90,9 @@ def test_make_claim_clone_end_to_end_and_ppo_can_start_from_it(tmp_path):
     assert clone.claim_head is not None and clone.claim_rule == rule
     state, mask = torch.rand(5, NUM_PLANES, 34), torch.rand(5, 34) > 0.5
     assert torch.equal(clone(state, mask), load_model(parent)(state, mask))      # the parent's discards, exactly
+    parent_rule = load_model(out / "parent_rule.pt")                             # the parent, playing with that rule
+    assert parent_rule.claim_rule == rule and parent_rule.claim_head is None
+    assert torch.equal(clone(state, mask), parent_rule(state, mask))
     assert json.load(open(out / "copy.json"))["questions"] > 0
     best = json.load(open(out / "lambda.json"))["claim_lambda"]
     assert best in make_claim_clone.LAMBDAS

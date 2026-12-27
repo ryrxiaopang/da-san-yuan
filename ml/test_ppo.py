@@ -200,6 +200,16 @@ def test_claim_numbers_in_the_log_only_count_the_questions(played_claims):
     assert 0 < stats["rule_takes"] < 1
 
 
+def test_the_claim_head_can_learn_at_its_own_rate(tmp_path):
+    init = save_small_network(tmp_path / "tiny.pt", claim_head=True)
+    main(["--init", init, "--deals", "4", "--repeats", "2", "--workers", "0", "--baseline", "critic", "--iterations", "1",
+          "--lr", "1e-9", "--claim-lr", "1e-3", "--out", str(tmp_path / "o.pt")])
+    saved, start = torch.load(tmp_path / "o.pt", map_location="cpu")["state_dict"], small_network(claim_head=True).state_dict()
+    moved = {name: (weight - start[name]).abs().max().item() for name, weight in saved.items()}
+    assert max(m for name, m in moved.items() if name.startswith("claim_head.")) > 1e-4
+    assert max(m for name, m in moved.items() if not name.startswith("claim_head.")) < 1e-7
+
+
 def test_only_claims_leaves_the_discards_exactly_as_they_were(tmp_path):
     init = save_small_network(tmp_path / "tiny.pt", claim_head=True)
     main(["--init", init, "--deals", "4", "--repeats", "2", "--workers", "0", "--baseline", "critic", "--minibatch",

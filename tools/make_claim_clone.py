@@ -23,9 +23,12 @@ Steps:
               ml/train_ppo.py uses it
   6. check    duplicate deals against the parent with the rule (level = a good copy)
 
-Results in OUT: clone.pt (for train_ppo.py --init), critic_head.pt (for --critic-head), parent.pt,
-rule.json, copy.json, lambda.json and, when everything is done, level.json. Run the same command again
-after a power cut: finished steps are skipped.
+Results in OUT:
+  clone.pt, critic_head.pt    for ml/train_ppo.py: --init and --critic-head
+  parent.pt                   the parent exactly as it was
+  parent_rule.pt              the parent playing with the better rule: what training starts level with
+  rule.json, copy.json, lambda.json, level.json     what steps 2, 4, 5 and 6 found (level.json comes last)
+Run the same command again after a power cut: finished steps are skipped.
 """
 
 import argparse
@@ -199,6 +202,11 @@ def main(argv=None):
         os.replace(out(name) + ".unfinished", out(name))
         print(f"  {json.dumps(result)}", flush=True)
 
+    def save(name, network, **changes):
+        """A copy of a network file with some entries changed. Also under a temporary name first."""
+        torch.save(dict(torch.load(out(network), map_location="cpu"), **changes), out(name) + ".unfinished")
+        os.replace(out(name) + ".unfinished", out(name))
+
     def step(name, title):
         """True if this step still has to be done (its result file isn't there yet)."""
         done = os.path.exists(out(name))
@@ -221,6 +229,8 @@ def main(argv=None):
               else compare_rules(out("parent.pt"), args.deals, args.workers))
     with open(out("rule.json"), encoding="utf-8") as f:
         rule = json.load(f)["rule"]
+    if not os.path.exists(out("parent_rule.pt")):
+        save("parent_rule.pt", "parent.pt", claim_rule=rule)
 
     if step("copy.json", f"3 and 4. play with {rule}'s rule, and copy it"):
         parent = load_model(out("parent.pt"), device, value_head=False)
@@ -247,9 +257,7 @@ def main(argv=None):
         for _ in range(3):
             train_critic(critic, optimizer, some_rows(rows, learn), returns[learn])
 
-        checkpoint = torch.load(out("parent.pt"), map_location="cpu")
-        torch.save(dict(checkpoint, state_dict=model.state_dict(), value_head=False, claim_head=True, claim_rule=rule),
-                   out("copy.pt"))
+        save("copy.pt", "parent.pt", state_dict=model.state_dict(), value_head=False, claim_head=True, claim_rule=rule)
         torch.save({"value_head": critic.value_head.state_dict()}, out("critic_head.pt"))
         write("copy.json", {"questions": int(ask.sum()), "same answer as the rule": agreement(model, test),
                             "critic explains, before": before, "critic explains, after": critic_report()})
@@ -265,9 +273,7 @@ def main(argv=None):
 
     if step("clone.pt", "   save the finished copy"):
         with open(out("lambda.json"), encoding="utf-8") as f:
-            best = json.load(f)["claim_lambda"]
-        torch.save(dict(torch.load(out("copy.pt"), map_location="cpu"), claim_lambda=best), out("clone.pt.unfinished"))
-        os.replace(out("clone.pt.unfinished"), out("clone.pt"))
+            save("clone.pt", "copy.pt", claim_lambda=json.load(f)["claim_lambda"])
 
     if step("level.json", "6. is the copy as strong as the rule?"):
         result = evaluate("net:" + out("clone.pt"), "net-rule:" + out("clone.pt"), args.deals, workers=args.workers)
