@@ -56,6 +56,21 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 
 ## Log
 
+### 2026-12-28: Long runs look after themselves (branch `ppo-from-balanced`)
+
+`tools/run_queue.py` works through a list of runs and tests (`runs/queue.jsonl`), so the PC keeps working
+overnight with nobody there. The next job starts when the one before it finishes. A crashed or hung job is
+started again from its last save, with 2 fewer workers. A training run is stopped, and the reason saved in
+`runs/NAME.stopped`, if its numbers break, it drifts too far from its start, it stops trying different
+discards, or a check shows it is clearly worse than the bot it started from.
+
+**Memory.** With 14 workers the PC had promised out 53.4 of its 55.4 GB. Each worker reserved about 0.5 GB for
+maths threads it never uses; `OPENBLAS_NUM_THREADS=1` (set by the queue) removes that, about 7 GB in total.
+The network and the hands it plays are not affected.
+
+**What it can't survive:** a restart or shutdown of the PC. After that, start it again with the command in
+CLAUDE.md; it skips finished jobs.
+
 ### 2026-12-26: PPO from the balanced-bot clone beats the balanced bot (branch `ppo-from-balanced`)
 
 **Branch.** `ppo-from-balanced` = `ppo-looser-kl` (PR 8) + `balanced-clone` (PR 7, which has the

@@ -234,6 +234,7 @@ One row per discard, from all 4 bots, each from that bot's own point of view.
 | `ml/train_reinforce.py` | REINFORCE self-play. `--init bc_model.pt` starts from the clone, `--init scratch` from random weights. Writes a learning-curve file (`runs/NAME.jsonl`) and, with `--check-every`, plays duplicate deals during training. Tests in `ml/test_reinforce.py`. |
 | `ml/train_ppo.py` | PPO self-play from the clone: same self-play as REINFORCE, but each batch is learned from in several passes, with the clip and a `--target-kl` brake. `--baseline critic` (GAE, `--gae-lambda`, default 0.95; 0.5 was used) or `deal`. Tests in `ml/test_ppo.py`. |
 | `tools/compare_baselines.py` | Measures which way of scoring discards (same deal, critic with different GAE lambdas) gives a learning direction closest to the true one. Trains nothing. |
+| `tools/run_queue.py` | Runs a list of long jobs one after another, unattended: restarts crashed ones from their last save, stops unhealthy training runs. The queue file format is at the top of the script. Tests in `tools/test_run_queue.py`. |
 | `ml/packed.py` | Packs the grid into 205 bytes (bits) so 100k+ hands fit on the GPU while training; unpacks it exactly. |
 | `tools/verify_bc.py` | Checks a clone's score is real: no test hands in training, baselines (random legal tile 10.0%, untrained 12.4%), 95% confidence interval. |
 | `tools/analyze_bc.py` | Sorts a clone's disagreements with GreedyBot: same quality (tie-break only), fewer useful tiles, worse shanten. |
@@ -304,6 +305,10 @@ PPO from the balanced-bot clone (about 70 minutes per seed):
 ```bash
 python ml/train_ppo.py --resume --init runs/balanced_clone/clone_with_critic.pt --baseline critic --gae-lambda 0.5 --kl-weight 0.005 --iterations 300 --seed 0 --workers 14 --check-every 100 --check-vs balanced --out runs/bppo_s0.pt
 python tools/evaluate.py --bot net --model runs/bppo_s0.pt --vs balanced --deals 10000 --workers 14
+```
+Many long runs in a row, unattended (the queue file format is explained at the top of the script):
+```bash
+python tools/run_queue.py runs/queue.jsonl      # what it is doing now: runs/queue_status.txt; everything it did: runs/queue.log
 ```
 Opponent bots:
 ```bash
