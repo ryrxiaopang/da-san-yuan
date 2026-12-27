@@ -117,7 +117,23 @@ runs started with the same settings.
   bigger hands than the old PPO bots (2.57 tai against 2.20).
 - The checks during training were close to the final numbers this time (+0.30 to +0.67 against
   +0.43 to +0.47), unlike the last run, where they were about double.
-- Still untested: the hightai and defensive bots, and mixed tables.
+- **Against every playstyle** (10,000 duplicate deals each, run on 26–27 Dec; the PC was shut down after
+  the first matchup, the cut-off one was rerun from the start):
+
+| Opponents | Seed 0 | Seed 1 | Seed 2 | 95% CI (widest) | Won / dealt in (seed 0) |
+|---|---|---|---|---|---|
+| 3 balanced | +0.469 | +0.429 | +0.434 | ±0.17 | 25.5% / 17.4% |
+| 3 hightai | +2.676 | +2.662 | +2.811 | ±0.24 | 39.0% / 10.6% |
+| 3 defensive | +1.378 | +1.380 | +1.323 | ±0.16 | 23.5% / 18.9% |
+| balanced + hightai + defensive | +1.442 | +1.343 | +1.412 | ±0.19 | 28.5% / 16.1% |
+| 3 GreedyBots | +1.339 | +1.347 | +1.273 | ±0.15 | 23.7% / 18.0% |
+
+  **The goal from 22 Dec is met for these opponents:** every seed beats every playstyle, every CI
+  is well above 0. The closest matchup is still the balanced bot.
+- New in `train_ppo.py` for the next round: `--critic` / `--critic-head` (carry on from an earlier
+  PPO bot, keeping the critic it trained; the bot itself has no value head) and `--opponents` /
+  `--opponent-share` (style bots in 2 seats of a share of the training games; their seats give no
+  training rows). Tests in `ml/test_ppo.py` and `ml/test_reinforce.py`.
 
 ### 2026-12-23: PPO with a weaker pull toward the clone (branch `ppo-looser-kl`)
 
