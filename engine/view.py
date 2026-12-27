@@ -30,6 +30,8 @@ class PlayerView:
     offer_from: int         # "claim"/"rob": who offers it, relative to me, else None
     drawn: int              # "turn": the tile I just drew, else None
     legal: list             # the Actions I may take right now
+    history: tuple = ()     # everything the table has seen so far, in order: Event objects (see
+                            #   engine/game.py). Unlike the lists above, these use absolute seats
 
 
 def view_for(game, seat):
@@ -61,4 +63,5 @@ def view_for(game, seat):
         offer_from=(game.offer_from - seat) % 4 if game.phase in ("claim", "rob") else None,
         drawn=game.drawn if game.phase == "turn" else None,
         legal=game.legal_actions(seat),
+        history=tuple(game.log),
     )

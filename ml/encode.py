@@ -19,6 +19,7 @@ is fixed (see CLAUDE.md, "Input grid"); never change it once data has been colle
 Everything in the grid is between 0 and 1.
 """
 
+import numpy as np
 import torch
 
 from engine.tiles import FIRST_BONUS, NUM_TILE_TYPES, WALL_SIZE
@@ -87,3 +88,36 @@ def encode(view):
     # Legal discards: every tile type in my hand (when it's my turn to discard).
     mask = [hand_c[t] > 0 for t in range(NUM_TILE_TYPES)]
     return torch.tensor(lines, dtype=torch.float16), torch.tensor(mask)
+
+
+def encode_many(views):
+    """
+    The same grids and masks as encode(), for a list of views at once. About 5 times faster per
+    view, because it only writes down where the 1s are instead of building 49 little lists.
+    Returns states [views, 49, 34] (float32) and masks [views, 34] (bool).
+    """
+    grids = np.zeros((len(views), NUM_PLANES, NUM_TILE_TYPES), dtype=np.float32)
+    ones = []                                                    # positions of the 1s, all grids in one long row
+    for number, view in enumerate(views):
+        start = number * NUM_PLANES * NUM_TILE_TYPES
+        seen = [0] * NUM_TILE_TYPES
+        # Lines 0-35: my hand, 4 discard piles, 4 sets of melds, 4 lines each.
+        for block, tiles in enumerate([view.hand, *view.discards, *view.melds]):
+            have = [0] * NUM_TILE_TYPES
+            for t in tiles:                                      # the k-th copy puts a 1 in the "at least k" line
+                ones.append(start + (4 * block + have[t]) * NUM_TILE_TYPES + t)
+                ones.append(start + (36 + seen[t]) * NUM_TILE_TYPES + t)          # lines 36-39
+                have[t] += 1
+                seen[t] += 1
+        for line, position in ((40, view.last_discard), (41, view.seat_wind), (42, view.prevailing_wind),
+                               (48, view.dealer)):
+            if position is not None:
+                ones.append(start + line * NUM_TILE_TYPES + position)
+        for player, bonus in enumerate(view.bonus):
+            for b in bonus:
+                ones.append(start + (44 + player) * NUM_TILE_TYPES + b - FIRST_BONUS)
+    grids.reshape(-1)[ones] = 1.0
+    # Line 43. Rounded like the float16 numbers encode() makes, so the network sees exactly the same.
+    grids[:, 43, :] = np.array([v.wall_left / WALL_SIZE for v in views], dtype=np.float16)[:, None]
+    states = torch.from_numpy(grids)
+    return states, states[:, 0] > 0
