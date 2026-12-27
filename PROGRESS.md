@@ -6,6 +6,16 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 
 ## Tasks by week
 
+### What is each discard worth? (from 2026-12-28): estimates for the learning platform
+
+| Task | Status |
+|---|---|
+| Chips for every possible discard, with a margin of error and the reasons | Done: `ml/discard_values.py` |
+| Imagine the hidden tiles realistically (the "hand reader" network) | Done with a small network trained on the CPU; the bigger one waits for the GPU |
+| Check against real hands: right on average, honest margins | Done: `tools/check_discard_values.py` (see below) |
+| Show a position with every discard's value and the reasons in words, also as JSON | Done: `tools/explain_discards.py` |
+| Live hints: one fast network that learned from these playouts | Not started |
+
 ### Clone of the balanced bot (from 2026-12-23): a stronger start for RL
 
 | Task | Status |
@@ -55,6 +65,109 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 | Save the work on a branch + PR, update docs for teammates | Done: branch `week1-clone` |
 
 ## Log
+
+### 2026-12-28: What is each discard worth, in chips? (branch `discard-values`)
+
+**Goal.** The learning platform should be able to explain why one discard is better than another. Our
+network gives every tile a score, but a score isn't a number of chips and it doesn't explain anything.
+`ml/discard_values.py` gives for every possible discard: the average chips, a margin of error, and where
+the chips come from (hands I win, winning tiles I throw, others' self-draws).
+
+**How it works ("playouts").**
+1. *Imagine* the tiles I can't see: three hidden hands and the wall. One made-up set is called a "world".
+2. *Play:* in that world, throw tile A, and let the bot play the rest of the hand for all 4 players. Write
+   down my chips. Go back, throw tile B in the same world, and so on.
+3. *Repeat* in many worlds (1,000 is a good start) and take the averages.
+
+The only input is a `PlayerView`, so the real hidden tiles can't get in. Tests check this: swap the hidden
+tiles of a real game for others and the answer stays exactly the same.
+
+**The hard part is step 1.** Dealing the unseen tiles at random looks fair, but it isn't: a real opponent has been
+collecting for ten turns, while a random hand is a mess. Compared with the real hands:
+
+| How the hidden hands are filled in (120 positions) | Tiles away from ready | Already ready |
+|---|---|---|
+| The real hands | 2.14 | 10.0% |
+| Dealt at random | 3.45 | 0.1% |
+| By the hand reader (small version) | 2.28 | 7.3% |
+
+**The hand reader** (`ml/read_hands.py`, `ml/train_reader.py`) fixes that. It is a second network that learned from
+self-play what players hold after certain discards. It fills in a hidden hand one tile at a time, each time
+looking at the tiles it already filled in, so the hand fits together. The real hands are only used as the
+right answers during training. Its input is the usual grid seen from that opponent's chair (with an empty
+hand), plus when each tile was thrown.
+
+**Tried and dropped:** working out the opponents' hands from the bot's own scores, without a new network. Make up
+hundreds of hands, replay all discards, and keep the hands with which the bot would have made these
+discards (a "particle filter"). Hardly any made-up hand explains ten discards in a row, so after a few turns
+all guesses were copies of the same few hands: very sure, and wrong. Slow too (5 to 15 seconds per opponent).
+Also tried: giving every imagined player their own row of tiles to draw, so that one pong doesn't change the luck of
+the whole table. That made the margins only 8% smaller, so the simpler version stayed.
+
+**Is it honest?** `tools/check_discard_values.py` compares the estimates with playouts that use the REAL hidden hands.
+
+400 random positions from self-play, 4 discards each, 32 worlds per discard:
+
+| | Truth | Hand reader | Dealt at random |
+|---|---|---|---|
+| Chips of the bot's own discard | −0.10 | +0.31 | +5.42 |
+| **Estimate minus truth** | | **+0.41 ± 0.68** | +5.52 ± 0.82 |
+| Hands won | 23.2% | 24.2% | 36.4% |
+| Winning tiles thrown | 19.3% | 17.8% | 12.7% |
+| Size of the gaps between discards (slope, 1 = right) | | 1.01 ± 0.34 | 0.85 ± 0.31 |
+| Two separate estimates agree within their margin (should be about 95%) | | 93% | 94% |
+
+- With the hand reader the estimates are right on average (0 is inside the margin), the gaps have the right size,
+  and the margins are honest. Without it, every position looks more than 5 chips better than it is.
+- Weak spot: it still finds the table a little too safe, most of all late in a hand (17.0% winning tiles thrown,
+  the truth is 21.6%). A bigger reader should help.
+- Choosing the discard with the best average of only 32 worlds was 0.5 ± 0.4 chips per decision *worse* than what
+  the bot throws. So few worlds are fine for this check but not for advice, and when it's too close to call, the
+  bot's own choice (marked with *) is the safest answer.
+
+**Margin of error.** One hand can be +96 or −64 chips, so averages are noisy. All discards are tried in the same
+worlds, so a lucky wall is lucky for all of them, and the gap between two discards is what we look at. With 1,000
+worlds a gap is known to about ±1.3 chips (±0.6 late in a small hand, ±2.2 early in a big one). 4 times as many
+worlds = half the margin. A discard is only called "clearly worse" when the gap is more than 1.5 times its margin
+(with ten discards to compare, one easily looks bad by luck). Everything else is "too close to call", and we say so.
+
+**Speed.** One CPU core plays about 80 hands per second. Discards that are clearly worse after a quarter or half of
+the worlds sit out the rest, so the time goes to the close calls. One position with 400 worlds takes about 50
+seconds on one core; `--workers 14` shares it over 14 cores.
+
+**Three example hands** (4,000 worlds each; `tools/explain_discards.py --worlds 4000` with these numbers shows everything):
+
+| Position | Discard | Chips | Wins | Winning tiles thrown |
+|---|---|---|---|---|
+| **Which wait?** `--deal 800000015 --seat 3 --turn 12` | 3m: ready, 8 tiles finish the hand | **+5.8** | 69% | 7% |
+| | 6m: ready, 4 tiles finish the hand | +3.6 | 56% | 10% |
+| **Quick or big?** `--deal 800000024 --seat 0 --turn 9` | 9m: stay ready for a small hand (1.4 tai) | +2.6 | 46% | 14% |
+| | 1p: give that up for a big hand (3.0 tai) | +3.1 (too close to call) | 18% | 18% |
+| **Push or give up?** `--deal 800000029 --seat 1 --turn 12` | 6s: stay close to ready | −4.0 | 14% | 34% |
+| | 3m: break the hand with a safe tile | **−2.7** | 2% | 6% |
+
+In the last one the next player shows three sets, and 6s is somebody's winning tile in 24% of the worlds. All four
+3m are visible (three in that player's set), so nobody can win with it.
+
+**What it says about our bot.** 27 positions, 400 worlds each: the bot's own discard was the best one in 6, too
+close to call in 20, and clearly worse in 1 (`--deal 800000017 --seat 1 --turn 3`: it throws 4m, but 5s brings
+5.5 ± 2.0 chips more, checked with 1,000 new worlds). In that hand the bot could make a hidden "ping hu" (5 tai), but
+it keeps three pairs and then pongs one of them, because GreedyBot's fixed rule pongs whenever that brings the hand
+closer to ready. With pongs forbidden, 4m brings 2.1 ± 1.0 chips more. So the fixed pong rule costs real chips, one more
+reason to let the network decide pongs.
+
+**Good to know**
+- The value means "if everybody plays on like the bot". It is not the value against a human or another style.
+- The margin only covers luck. What the reader gets wrong about the hidden hands comes on top; the check above
+  shows how much that is on average.
+- The best discard is picked because its average is the highest, so its lead is on average a bit too big
+  when the race is close. Another reason to say "too close to call".
+- Train a new reader when the bot changes a lot (about 25 minutes): it reads the discards of one bot.
+- New in the engine: `Game.log`, everything the whole table has seen, in order, and `PlayerView.history`, a copy
+  of it. No hidden tiles in there (tested). `encode()` and the network's input did not change.
+
+**Next:** train the bigger reader on the GPU and repeat the check. Then live hints: a network that learns the
+chips of every discard from many playouts, so the platform gets an answer at once instead of after a minute.
 
 ### 2026-12-28: Long runs look after themselves (branch `ppo-from-balanced`)
 

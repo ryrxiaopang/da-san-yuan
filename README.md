@@ -10,7 +10,7 @@ A bot that learns Singapore mahjong: first by copying a rule-based greedy bot (b
 
 ```bash
 pip install -r requirements.txt
-python -m pytest engine bots ml tools -q   # should print "141 passed"
+python -m pytest engine bots ml tools -q   # should print "173 passed"
 ```
 
 To train on an NVIDIA GPU, install the CUDA build of PyTorch (see "GPU setup"
@@ -45,3 +45,4 @@ print(game.result)
 | 4. Behavioural cloning | Copies GreedyBot on 98.4% (ResNet) / 99.2% (suitgrid) of discards in fresh hands |
 | 5. Reinforcement learning | REINFORCE (`ml/train_reinforce.py`) and PPO (`ml/train_ppo.py`) from the clone both beat GreedyBot: PPO +0.152 to +0.159 chips per hand over 3 seeds, REINFORCE +0.120 to +0.148, level with each other; PPO with a weaker pull to the clone +0.386 to +0.474, and it beats the first PPO bots. **PPO from a clone of the balanced bot beats the balanced bot by +0.43 to +0.47 and GreedyBot by +1.27 to +1.35** (3 seeds) |
 | 6. Evaluation | Duplicate matches built (`tools/evaluate.py`); both clones level with GreedyBot over 10,000 deals |
+| 7. Explaining discards | `tools/explain_discards.py` gives every possible discard a value in chips, with a margin of error and the reason, by playing the hand out many times with imagined hidden tiles. Right on average: +0.41 ± 0.68 chips from the truth over 400 positions |
