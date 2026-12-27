@@ -135,3 +135,12 @@ def test_resume_carries_on_exactly(tmp_path):
     assert max((straight[k] - start[k]).abs().max().item() for k in straight) > 1e-3
     lines = [json.loads(line)["iteration"] for line in open(tmp_path / "cut.jsonl")]
     assert lines == [1, 2, 3]
+
+
+def test_choose_seats_keeps_two_network_seats():
+    import random
+    from ml.train_ppo import choose_seats
+    seats = choose_seats(1000, ["balanced", "defensive"], 0.5, random.Random(0))
+    assert 400 < len(seats) < 600                                          # about half the games
+    assert all(names.count("net") == 2 for names in seats.values())
+    assert choose_seats(10, [], 0.5, random.Random(0)) == {}               # no opponents: self-play only
