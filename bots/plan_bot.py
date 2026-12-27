@@ -23,7 +23,8 @@ winning cuts the chance of winning by some factor. Doubling and halving become p
 minus when you count in tai.
 
 The bots only use what their seat can see (PlayerView). They never chow, like all our
-other bots. HighTaiBot also passes on small wins early in the hand (`pass_wins_below`).
+other bots, except BalancedChowBot. HighTaiBot also passes on small wins early in the hand
+(`pass_wins_below`).
 """
 
 from functools import lru_cache
@@ -97,8 +98,9 @@ def _run_options(suit_counts):
 
 
 @lru_cache(maxsize=100_000)
-def runs_distance(counts, valued):
-    """Shanten for ping hu: four runs and a pair that isn't a dragon, my wind or the round wind."""
+def runs_distance(counts, valued, n_melds=0):
+    """Shanten for ping hu: four runs and a pair that isn't a dragon, my wind or the round wind.
+    n_melds: runs that are already on the table (chows)."""
     plain_honour_pair = any(counts[t] >= 2 and t not in valued for t in range(27, 34))
     options = {(0, 0): 0}
     if plain_honour_pair:
@@ -111,7 +113,8 @@ def runs_distance(counts, valued):
                     key = (p1 + p2, r1 + r2)
                     merged[key] = max(merged.get(key, 0), t1 + t2)
         options = merged
-    return min(8 - 2 * min(r, 4) - min(t, 4 - min(r, 4)) - p for (p, r), t in options.items())
+    need = 4 - n_melds                                        # runs still to make
+    return min(2 * need - 2 * min(r, need) - min(t, need - min(r, need)) - p for (p, r), t in options.items())
 
 
 # --------------------------------------------------------------------------
@@ -124,6 +127,9 @@ class PlanBot:
     step_cost = 1.0           # how many tai one step of speed is worth
     pass_wins_below = 0       # don't take wins smaller than this many tai ...
     pass_wins_until = 0       # ... while more than this many tiles are left in the wall
+    chows = False             # may it chow?
+    chow_margin = 0.0         # ... and only if the hand gets better by more than this
+    open_ping_hu_with_flower = 0.75    # tai to count for ping hu with chows on the table and a flower
 
     # ------------------------------------------------------------------ what is a hand worth?
     def plans(self, counts, melds, view):
@@ -152,12 +158,16 @@ class PlanBot:
                 plans.append((f"half flush {s}", flush_distance(c, n, s, True), have + 2))
                 if not any(is_honour(t) for t in meld_tiles):
                     plans.append((f"full flush {s}", flush_distance(c, n, s, False), have + 5))
-        plans.append(("all pongs", pongs_distance(c, n), have + 2))
+        chows = [m for m in melds if m.kind == "chow"]
+        if not chows:
+            plans.append(("all pongs", pongs_distance(c, n), have + 2))
         if n == 0:
             plans.append(("thirteen orphans", orphans_shanten(c), have + 5))
-            if not bonus_scores:
-                # Worth 4, but only on a two-sided wait, which we can't promise: count 3.
-                plans.append(("ping hu", runs_distance(c, tuple(valued)), have + 3))
+        if len(chows) == n and not bonus_scores:              # (also without any meld)
+            # Worth 4, but only on a two-sided wait, which we can't promise: count 3.
+            # With chows on the table and a flower (not my own number) it is worth only 1.
+            ping_hu = 3 if concealed or not view.bonus[0] else self.open_ping_hu_with_flower
+            plans.append(("ping hu", runs_distance(c, tuple(valued), n), have + ping_hu))
         return [(name, d, min(tai, MAX_TAI)) for name, d, tai in plans]
 
     @staticmethod
@@ -265,7 +275,25 @@ class PlanBot:
             left[tile] -= 2
             if self._best_discard(left, view.my_melds + [Meld("pong", tile)], view)[0] > now:
                 return Action("pong")
+        if self.chows:
+            gains = {action: gain for action, gain in self.chow_gains(view).items() if gain > self.chow_margin}
+            if gains:
+                return max(gains, key=gains.get)
         return PASS
+
+    def chow_gains(self, view):
+        """For every chow I could make: how much more is my hand worth after it (and after the best discard)?"""
+        counts, gains = counts_of(view.hand), {}
+        now = self.best_value(counts, view.my_melds, view)
+        for action in view.legal:
+            if action.kind == "chow":
+                left = list(counts)
+                for t in (action.tile, action.tile + 1, action.tile + 2):
+                    if t != view.offer_tile:
+                        left[t] -= 1
+                after = self._best_discard(left, view.my_melds + [Meld("chow", action.tile)], view)[0]
+                gains[action] = after - now
+        return gains
 
     # ------------------------------------------------------------------ is this win big enough?
     def _take_win(self, view):
@@ -295,6 +323,18 @@ class BalancedBot(PlanBot):
     """Weighs speed against tai. Takes every win."""
     name = "balanced"
     step_cost = 2.0           # 1.5, 2 and 3 scored the same on practice deals; 1 was worse
+
+
+class BalancedChowBot(BalancedBot):
+    """BalancedBot that also chows, if its hand is worth clearly more afterwards.
+
+    Why "clearly"? Passing isn't giving up: I'm next, so I draw a tile myself, and that may help just as
+    much. A margin of 1.5 leaves the chows that bring the hand a full step closer without costing a tai, so
+    mostly those of a hand that is already open. Tried on 1,000 practice hands, every chow played out both
+    ways: those bring +1.7 chips each, the ones that open a closed hand and cost its tai -0.8."""
+    name = "balanced_chow"
+    chows = True
+    chow_margin = 1.5
 
 
 class BalancedDiscardBot(BalancedBot):

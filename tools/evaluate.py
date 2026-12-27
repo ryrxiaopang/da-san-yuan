@@ -9,6 +9,8 @@ Duplicate evaluation: is bot A really better than bot B, or just luckier?
     python tools/evaluate.py --bot net:runs/claims.pt --vs net-rule:runs/claims.pt --deals 2000 --workers 14
                                                         (what do its own pongs and kongs bring? The same
                                                         network against itself with the fixed pong/kong rule)
+    python tools/evaluate.py --bot net:runs/chow.pt --vs net-nochow:runs/chow.pt --deals 2000 --workers 14
+                                                        (what do its chows bring? Itself without them)
 
 Why "duplicate"?
     In mahjong most of the result is luck: who gets the good tiles. Playing more
@@ -51,17 +53,24 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from bots.defensive_bot import DefensiveBot                # noqa: E402
 from bots.greedy_bot import GreedyBot                      # noqa: E402
-from bots.plan_bot import BalancedBot, BalancedDiscardBot, HighTaiBot  # noqa: E402
+from bots.plan_bot import BalancedBot, BalancedChowBot, BalancedDiscardBot, HighTaiBot  # noqa: E402
 from bots.random_bot import RandomBot                      # noqa: E402
 from engine.game import Game                               # noqa: E402
 from engine.view import view_for                           # noqa: E402
 
 FIRST_DEAL = 5_000_000
-STYLE_BOTS = {b.name: b for b in (BalancedBot, BalancedDiscardBot, HighTaiBot, DefensiveBot)}
-# Who decides a network's pongs and kongs? (See bots/network_bot.py.) "net": the network itself if it has
-# learned that, otherwise a fixed rule. "net-rule": always the fixed rule it started from.
-# "net-greedy" and "net-balanced": always that bot's fixed rule.
-NETWORK_CLAIMS = {"net": None, "net-rule": "rule", "net-greedy": "greedy", "net-balanced": "balanced"}
+STYLE_BOTS = {b.name: b for b in (BalancedBot, BalancedChowBot, BalancedDiscardBot, HighTaiBot, DefensiveBot)}
+# Who decides a network's (pongs and kongs, chows)? See bots/network_bot.py. None: the network itself if it has
+# learned that, otherwise the fixed rule it plays with.
+NETWORK_CLAIMS = {
+    "net": (None, None),
+    "net-rule": ("rule", "rule"),                # the fixed rules it started from
+    "net-greedy": ("greedy", "rule"),            # GreedyBot's pong/kong rule
+    "net-balanced": ("balanced", "rule"),        # BalancedBot's pong/kong rule
+    "net-nochow": (None, "never"),               # its own pongs and kongs, but it never chows
+    "net-balancedchow": (None, "balanced"),      # its own pongs and kongs, and BalancedChowBot's chow rule
+    "net-chowrule": (None, "rule"),              # its own pongs and kongs, and the chow rule it started from
+}
 
 
 def make_bot(name, model_path):
@@ -74,7 +83,8 @@ def make_bot(name, model_path):
         import torch
         from bots.network_bot import NetworkBot
         torch.set_num_threads(1)       # one core per worker; the workers already use all cores
-        return NetworkBot(file or model_path, claims=NETWORK_CLAIMS[kind])
+        claims, chows = NETWORK_CLAIMS[kind]
+        return NetworkBot(file or model_path, claims=claims, chows=chows)
     if name in STYLE_BOTS:
         return STYLE_BOTS[name]()
     raise ValueError(f"unknown bot {name!r} (use greedy, random, net or {', '.join(STYLE_BOTS)})")
@@ -179,8 +189,9 @@ def evaluate(bot, vs, deals, first_deal=FIRST_DEAL, workers=1, model_path="bc_mo
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--bot", default="net", help="bot to test: net, greedy, balanced, hightai, defensive or random; "
-                                                 "net-rule, net-greedy, net-balanced: a network with a fixed pong/kong rule")
+    ap.add_argument("--bot", default="net", help="bot to test: net, greedy, balanced, balanced_chow, hightai, defensive "
+                    "or random; net-rule, net-greedy, net-balanced: a network with a fixed pong/kong rule; "
+                    "net-nochow, net-balancedchow, net-chowrule: a network with a fixed chow rule")
     ap.add_argument("--vs", default="greedy", help="baseline bot in the other 3 seats (any --bot name, or net:FILE), "
                                                  "or three names with commas for a mixed table")
     ap.add_argument("--model", default="bc_model.pt", help="network file for 'net'")

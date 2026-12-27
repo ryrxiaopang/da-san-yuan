@@ -1,24 +1,28 @@
 """
-Teach a trained discard network to answer "pass, pong or kong?" the way a fixed rule does:
+Teach a trained discard network to answer "pass, pong or kong?" the way a fixed rule does. After that is
+learned, --chow does the same for chows, starting from a network that already decides pongs and kongs:
 
     python tools/make_claim_clone.py --parent runs/r2_s0.pt --out runs/claims --workers 14
+    python tools/make_claim_clone.py --chow --parent runs/claims_s0.pt --out runs/chow --workers 14
     python tools/make_claim_clone.py --parent runs/r2_s0.pt --out runs/tiny --tiny      # a minute, to test the steps
 
 Why copy a rule first? It is the same idea as cloning before RL for the discards: PPO then starts from
 the level we already have, instead of from ponging at random. PPO (ml/train_ppo.py) does the improving.
 
 Steps:
-  1. parent   copy the discard network to OUT/parent.pt. If several files are given, take the one with the
-              best 10,000-deal test results (runs/dup_NAME_balanced.log and runs/dup_NAME_mixed.log)
-  2. rule     which rule to copy, GreedyBot's or BalancedBot's? The parent with BalancedBot's rule plays
-              duplicate deals against itself with GreedyBot's rule. The better rule is copied
-  3. play     the parent plays itself with that rule. All pong/kong questions and the rule's answers are kept.
+  1. parent   copy the network to start from to OUT/parent.pt. If several files are given, take the one with
+              the best 10,000-deal test results (dup_NAME_balanced.log and dup_NAME_mixed.log, next to the
+              network or in the --logs folder)
+  2. rule     which rule to copy, BalancedBot's or GreedyBot's? The parent plays duplicate deals with the one
+              against itself with the other. The better rule is copied. For chows the choice is between
+              BalancedChowBot's rule and never chowing
+  3. play     the parent plays itself with that rule. All questions and the rule's answers are kept.
               A few questions get a random answer, so that the network also learns what the rule says in
-              spots it would not get into by itself
-  4. copy     train only the new claim head to give the rule's answers. The rest of the network is frozen,
-              so its discards stay exactly the parent's.
-              The critic practises on the same hands: it has never seen a pong/kong question before
-  5. lambda   how much of what happens later should count when PPO judges a pong? Measured the same way
+              spots it would not get into by itself. (With --chow the parent decides its own pongs and kongs)
+  4. copy     train only the new head to give the rule's answers. The rest of the network is frozen,
+              so its discards (and with --chow its pongs and kongs) stay exactly the parent's.
+              The critic practises on the same hands: it has never seen such a question before
+  5. lambda   how much of what happens later should count when PPO judges an answer? Measured the same way
               as for the discards (tools/compare_baselines.py). The best value is saved in clone.pt, and
               ml/train_ppo.py uses it
   6. check    duplicate deals against the parent with the rule (level = a good copy)
@@ -39,28 +43,47 @@ import shutil
 import sys
 import time
 
+from typing import NamedTuple
+
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ml.decisions import KONG_CHOICE, NUM_CHOICES, PASS_CHOICE, PONG_CHOICE          # noqa: E402
+from ml.decisions import FIRST_CHOW, KONG_CHOICE, PASS_CHOICE, PONG_CHOICE           # noqa: E402
 from ml.model import VALUE_SCALE, load_model                                         # noqa: E402
-from ml.train_ppo import all_log_probs, some_rows, train_critic                      # noqa: E402
+from ml.packed import unpack_states                                                  # noqa: E402
+from ml.train_ppo import all_log_probs, chow_questions, some_rows, train_critic      # noqa: E402
 from ml.train_reinforce import SelfPlay, choice_scores, critic_values                # noqa: E402
 from tools.compare_baselines import compare                                          # noqa: E402
 from tools.evaluate import evaluate                                                  # noqa: E402
 
-FIRST_CLONE_DEAL = 8_000_000      # walls used by nothing else
 TEMPERATURE = 5.0                 # the same as in the PPO runs
 LAMBDAS = (0.95, 0.8, 0.5)        # lambda 0 is left out: it would trust the critic's very next guess completely
+
+
+class Lesson(NamedTuple):
+    """Everything that differs between learning pongs and kongs, and learning chows."""
+    head: str               # the new part of the network
+    rule: str               # the network file remembers under this name which rule was copied ...
+    lambda_name: str        # ... and under this name the GAE lambda for these questions
+    rules: tuple            # the two rules to choose from ...
+    players: tuple          # ... and what tools/evaluate.py calls a network that follows them
+    started_from: str       # its name for "this network, with the rule it started from"
+    first_deal: int         # walls to learn from, used by nothing else
+
+
+PONGS = Lesson("claim_head", "claim_rule", "claim_lambda", ("balanced", "greedy"), ("net-balanced", "net-greedy"),
+               "net-rule", 8_000_000)
+CHOWS = Lesson("chow_head", "chow_rule", "chow_lambda", ("balanced", "never"), ("net-balancedchow", "net-nochow"),
+               "net-chowrule", 8_200_000)
 
 
 # ---------------------------------------------------------------------------
 # Steps 1 and 2: which network, which rule
 # ---------------------------------------------------------------------------
-def past_score(network):
-    """Average chips per hand of a network in its 10,000-deal tests, read from the test logs next to it.
-    None if there are none."""
-    folder, name = os.path.dirname(network), os.path.basename(network).replace(".pt", "")
+def past_score(network, logs=None):
+    """Average chips per hand of a network in its 10,000-deal tests, read from the test logs (in the folder
+    `logs`, or else next to it). None if there are none."""
+    folder, name = logs or os.path.dirname(network), os.path.basename(network).replace(".pt", "")
     scores = []
     for table in ("balanced", "mixed"):
         path = os.path.join(folder, f"dup_{name}_{table}.log")
@@ -70,35 +93,38 @@ def past_score(network):
     return sum(scores) / len(scores) if len(scores) == 2 else None
 
 
-def best_parent(files):
+def best_parent(files, logs=None):
     """The network with the best test results. Missing files are left out."""
     files = [f for f in files if os.path.exists(f)]
     if not files:
         sys.exit("none of the --parent files exists")
     for f in files:
-        print(f"  {f}: test score {past_score(f)}", flush=True)
-    return max(files, key=lambda f: -999 if past_score(f) is None else past_score(f))
+        print(f"  {f}: test score {past_score(f, logs)}", flush=True)
+    return max(files, key=lambda f: -999 if past_score(f, logs) is None else past_score(f, logs))
 
 
-def compare_rules(parent, deals, workers):
-    """Which fixed rule suits this network's discards?"""
-    result = evaluate("net-balanced:" + parent, "net-greedy:" + parent, deals, workers=workers)
+def compare_rules(parent, lesson, deals, workers):
+    """Which fixed rule suits this network?"""
+    first, second = lesson.rules
+    result = evaluate(f"{lesson.players[0]}:{parent}", f"{lesson.players[1]}:{parent}", deals, workers=workers)
     mean, low, high = result["chips"]
-    return {"rule": "balanced" if mean > 0 else "greedy", "balanced_vs_greedy": mean, "low": low, "high": high,
+    return {"rule": first if mean > 0 else second, f"{first}_vs_{second}": mean, "low": low, "high": high,
             "deals": deals}
 
 
 # ---------------------------------------------------------------------------
 # Steps 3 and 4: play, then copy
 # ---------------------------------------------------------------------------
-def play_hands(parent, rule, batches, hands, workers, device, surprise):
+def play_hands(parent, lesson, rule, batches, hands, workers, device, surprise):
     """The parent plays itself with the fixed rule. Returns (rows, returns, batch number of every row)."""
+    answers = ({"claims": "rule", "claim_rule": rule} if lesson is PONGS else
+               {"claims": "network", "chows": "rule", "chow_rule": rule})
     selfplay = SelfPlay(workers)
     everything, returns, batch_of = {}, [], []
     for batch in range(batches):
-        first = FIRST_CLONE_DEAL + batch * hands
+        first = lesson.first_deal + batch * hands
         rows, chips = selfplay.play(parent, range(first, first + hands), 1, TEMPERATURE, device,
-                                    claims="rule", claim_rule=rule, surprise=surprise)
+                                    surprise=surprise, **answers)
         for name, column in rows.items():
             everything.setdefault(name, []).append(column)
         returns.append(chips[rows["game"], rows["seat"]] / VALUE_SCALE)
@@ -112,17 +138,20 @@ def play_hands(parent, rule, batches, hands, workers, device, surprise):
 def soft_answers(rows, doubt):
     """What to copy: the rule's answer gets 1 - doubt, the other allowed answers share `doubt`.
     A copy that is 100% sure of itself would never try anything else in PPO, so it couldn't learn."""
-    rule = torch.nn.functional.one_hot(rows["rule"], NUM_CHOICES).float()
+    rule = torch.nn.functional.one_hot(rows["rule"], rows["masks"].shape[1]).float()
     others = rows["masks"].float() - rule
     return (1 - doubt) * rule + doubt * others / others.sum(1, keepdim=True)
 
 
-def copy_rule(model, train, test, doubt, epochs, lr=1e-3, minibatch=1024):
-    """Train the claim head (nothing else) on pong/kong questions. Keeps the best epoch."""
+def copy_rule(model, train, test, doubt, epochs, lr=1e-3, minibatch=1024, head="claim_head"):
+    """Train this head (nothing else) on its questions. Keeps the epoch that fits new questions best: the rule's
+    answers AND the wanted doubt. (Counting only the same answers isn't enough. A rule that nearly always
+    passes is matched at once, long before the head has learned to be sure of it.)"""
     for name, weight in model.named_parameters():
-        weight.requires_grad_(name.startswith("claim_head."))
-    optimizer = torch.optim.Adam(model.claim_head.parameters(), lr=lr)
-    target, best, best_weights = soft_answers(train, doubt), -1.0, None
+        weight.requires_grad_(name.startswith(head + "."))
+    learner = getattr(model, head)
+    optimizer = torch.optim.Adam(learner.parameters(), lr=lr)
+    target, test_target, best, best_weights = soft_answers(train, doubt), soft_answers(test, doubt), None, None
     for epoch in range(1, epochs + 1):
         for pick in torch.randperm(len(target), device=target.device).split(minibatch):
             log_probs = torch.log_softmax(choice_scores(model, some_rows(train, pick)) / TEMPERATURE, dim=1)
@@ -130,11 +159,12 @@ def copy_rule(model, train, test, doubt, epochs, lr=1e-3, minibatch=1024):
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
-        agree = agreement(model, test)["all"]
-        print(f"  epoch {epoch:2d}: same answer as the rule on {agree:.2%} of new questions", flush=True)
-        if agree > best:
-            best, best_weights = agree, {k: v.clone() for k, v in model.claim_head.state_dict().items()}
-    model.claim_head.load_state_dict(best_weights)
+        misfit = -(test_target * all_log_probs(model, test, TEMPERATURE)).sum(1).mean().item()
+        print(f"  epoch {epoch:2d}: same answer as the rule on {agreement(model, test)['all']:.2%} of new questions, "
+              f"misfit {misfit:.4f}", flush=True)
+        if best is None or misfit < best:
+            best, best_weights = misfit, {k: v.clone() for k, v in learner.state_dict().items()}
+    learner.load_state_dict(best_weights)
 
 
 def agreement(model, rows):
@@ -145,7 +175,7 @@ def agreement(model, rows):
     mine = rows["giver"] == 0
     groups = {"all": torch.ones_like(mine), "rule passes": (rows["rule"] == PASS_CHOICE) & ~mine,
               "rule pongs": rows["rule"] == PONG_CHOICE, "rule kongs": (rows["rule"] == KONG_CHOICE) & ~mine,
-              "my own kongs": mine}
+              "rule chows": rows["rule"] >= FIRST_CHOW, "my own kongs": mine}
     result = {name: same[group].mean().item() for name, group in groups.items() if group.any()}
     result["tries another answer"] = 1 - probs.gather(1, rows["rule"][:, None]).mean().item()
     return result
@@ -154,9 +184,7 @@ def agreement(model, rows):
 def load_critic(network, head_file, device):
     """The critic of ml/train_ppo.py: this network's frozen body, with the value head from another file."""
     critic = load_model(network, device, value_head=True)
-    head = torch.load(head_file, map_location=device, weights_only=False)["value_head"]
-    if head is not None:
-        critic.value_head.load_state_dict(head)
+    critic.value_head.load_state_dict(torch.load(head_file, map_location=device, weights_only=False)["value_head"])
     for name, weight in critic.named_parameters():
         weight.requires_grad_(name.startswith("value_head."))
     return critic
@@ -167,12 +195,23 @@ def explained(values, returns):
     return 1 - ((returns - values).var() / returns.var()).item()
 
 
+def chow_of_mine(rows, chunk=32768):
+    """True for the rows where one of my own chows lies on the table: then there are tiles in my melds
+    (line 20 of the grid) that I have fewer than three of there (line 22)."""
+    return torch.cat([(states[:, 20] > states[:, 22]).any(dim=1)
+                      for states in (unpack_states(part) for part in rows["states"].split(chunk))])
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--parent", nargs="+", required=True, help="discard network to start from (several: the best one)")
+    ap.add_argument("--parent", nargs="+", required=True, help="network to start from (several: the best one)")
+    ap.add_argument("--logs", help="folder with the test logs of the parents (default: next to each network)")
+    ap.add_argument("--chow", action="store_true", help="learn chows instead of pongs and kongs. The parent must "
+                    "have a claim head already")
     ap.add_argument("--critic", default="runs/balanced_clone/clone_with_critic.pt",
                     help="network whose frozen body the critic uses, as in ml/train_ppo.py")
-    ap.add_argument("--rule", choices=["auto", "greedy", "balanced"], default="auto", help="auto = play to find out")
+    ap.add_argument("--rule", choices=["auto", "greedy", "balanced", "never"], default="auto",
+                    help="auto = play to find out. greedy is only for pongs and kongs, never only for chows")
     ap.add_argument("--out", default="runs/claims")
     ap.add_argument("--workers", type=int, default=14)
     ap.add_argument("--batches", type=int, default=40, help="batches of hands to learn from")
@@ -185,6 +224,9 @@ def main(argv=None):
     ap.add_argument("--lambda-batches", type=int, default=80, help="batches of 2,048 hands for the reference in step 5")
     ap.add_argument("--tiny", action="store_true", help="very little of everything, to test the steps")
     args = ap.parse_args(argv)
+    lesson = CHOWS if args.chow else PONGS
+    if args.rule not in ("auto", *lesson.rules):
+        ap.error(f"--rule {args.rule} doesn't fit here, use one of {', '.join(lesson.rules)}")
     if args.tiny:
         args.batches, args.test_batches, args.hands, args.epochs, args.deals = 2, 1, 16, 2, 4
         args.lambda_batches = 2
@@ -214,11 +256,15 @@ def main(argv=None):
         return not done
 
     if step("parent.pt", "1. choose the parent"):
-        parent = best_parent(args.parent)
+        parent = best_parent(args.parent, args.logs)
+        if args.chow and not torch.load(parent, map_location="cpu").get("claim_head"):
+            sys.exit(f"{parent} has no claim head. First teach it pongs and kongs (without --chow)")
         # The critic this parent trained along the way is in its resume file; carry on from there.
-        head, resume = None, parent.replace(".pt", "_resume.pt")
+        resume = parent.replace(".pt", "_resume.pt")
         if os.path.exists(resume):
             head = torch.load(resume, map_location="cpu", weights_only=False)["value_head"]
+        else:                                                      # not made by PPO: the critic as it is in --critic
+            head = load_model(args.critic, value_head=True).value_head.state_dict()
         torch.save({"value_head": head, "parent": parent}, out("parent_critic_head.pt"))
         shutil.copyfile(parent, out("parent.pt.unfinished"))
         os.replace(out("parent.pt.unfinished"), out("parent.pt"))
@@ -226,57 +272,64 @@ def main(argv=None):
 
     if step("rule.json", "2. choose the rule to copy"):
         write("rule.json", {"rule": args.rule} if args.rule != "auto"
-              else compare_rules(out("parent.pt"), args.deals, args.workers))
+              else compare_rules(out("parent.pt"), lesson, args.deals, args.workers))
     with open(out("rule.json"), encoding="utf-8") as f:
         rule = json.load(f)["rule"]
     if not os.path.exists(out("parent_rule.pt")):
-        save("parent_rule.pt", "parent.pt", claim_rule=rule)
+        save("parent_rule.pt", "parent.pt", **{lesson.rule: rule})
 
-    if step("copy.json", f"3 and 4. play with {rule}'s rule, and copy it"):
+    if step("copy.json", f"3 and 4. play with the rule {rule!r}, and copy it"):
         parent = load_model(out("parent.pt"), device, value_head=False)
-        rows, returns, batch = play_hands(parent, rule, args.batches + args.test_batches, args.hands, args.workers,
-                                          device, args.surprise)
-        learn, ask = batch < args.batches, rows["rule"] >= 0       # split by batch, so by hand
-        print(f"  {len(returns):,} decisions, of which {ask.sum():,} pong/kong questions "
+        rows, returns, batch = play_hands(parent, lesson, rule, args.batches + args.test_batches, args.hands,
+                                          args.workers, device, args.surprise)
+        learn = batch < args.batches                               # split by batch, so by hand
+        ask = chow_questions(rows) if args.chow else rows["rule"] >= 0
+        print(f"  {len(returns):,} decisions, of which {ask.sum():,} {'chow' if args.chow else 'pong/kong'} questions "
               f"({ask.sum() / ((args.batches + args.test_batches) * args.hands):.1f} per hand)", flush=True)
 
-        model = load_model(out("parent.pt"), device, value_head=False, claim_head=True)
+        model = load_model(out("parent.pt"), device, value_head=False, **{lesson.head: True})
         test = some_rows(rows, ask & ~learn)
-        copy_rule(model, some_rows(rows, ask & learn), test, args.doubt, args.epochs)
+        copy_rule(model, some_rows(rows, ask & learn), test, args.doubt, args.epochs, head=lesson.head)
 
         critic = load_critic(args.critic, out("parent_critic_head.pt"), device)
+        after_chow = chow_of_mine(some_rows(rows, ~learn))
 
         def critic_report():
-            values = critic_values(critic, some_rows(rows, ~learn))
+            values, real = critic_values(critic, some_rows(rows, ~learn)), returns[~learn]
             asked = ask[~learn]
-            return {"discards": explained(values[~asked], returns[~learn][~asked]),
-                    "questions": explained(values[asked], returns[~learn][asked])}
+            report = {"discards": explained(values[~asked], real[~asked]), "questions": explained(values[asked], real[asked])}
+            if after_chow.any():                 # it had never seen a chow. Is its guess right on average?
+                report["chips with my chow on the table"] = {"guess": VALUE_SCALE * values[after_chow].mean().item(),
+                                                             "real": VALUE_SCALE * real[after_chow].mean().item()}
+            return report
 
         before = critic_report()
         optimizer = torch.optim.Adam(critic.value_head.parameters(), lr=1e-4)
         for _ in range(3):
             train_critic(critic, optimizer, some_rows(rows, learn), returns[learn])
 
-        save("copy.pt", "parent.pt", state_dict=model.state_dict(), value_head=False, claim_head=True, claim_rule=rule)
+        save("copy.pt", "parent.pt", state_dict=model.state_dict(), value_head=False,
+             **{lesson.head: True, lesson.rule: rule})
         torch.save({"value_head": critic.value_head.state_dict()}, out("critic_head.pt"))
         write("copy.json", {"questions": int(ask.sum()), "same answer as the rule": agreement(model, test),
                             "critic explains, before": before, "critic explains, after": critic_report()})
 
-    if step("lambda.json", "5. how much of what happens later should count for a pong?"):
+    if step("lambda.json", "5. how much of what happens later should count for an answer?"):
         model = load_model(out("copy.pt"), device)
         critic = load_critic(args.critic, out("critic_head.pt"), device)
-        match, _ = compare(model, critic, True, args.workers, device, TEMPERATURE, args.lambda_batches,
+        match, _ = compare(model, critic, lesson.head, args.workers, device, TEMPERATURE, args.lambda_batches,
                            test_batches=max(2, args.lambda_batches // 4), deals=args.hands // 8, repeats=8)
         match = {name: way.mean(0).tolist() for name, way in match.items()}
         best = max(LAMBDAS, key=lambda lam: match[f"critic, GAE lambda {lam}"][1])
-        write("lambda.json", {"claim_lambda": best, "match with the true direction [all, without be-more-sure]": match})
+        write("lambda.json", {lesson.lambda_name: best, "match with the true direction [all, without be-more-sure]": match})
 
     if step("clone.pt", "   save the finished copy"):
         with open(out("lambda.json"), encoding="utf-8") as f:
-            save("clone.pt", "copy.pt", claim_lambda=json.load(f)["claim_lambda"])
+            save("clone.pt", "copy.pt", **{lesson.lambda_name: json.load(f)[lesson.lambda_name]})
 
     if step("level.json", "6. is the copy as strong as the rule?"):
-        result = evaluate("net:" + out("clone.pt"), "net-rule:" + out("clone.pt"), args.deals, workers=args.workers)
+        result = evaluate("net:" + out("clone.pt"), f"{lesson.started_from}:{out('clone.pt')}", args.deals,
+                          workers=args.workers)
         mean, low, high = result["chips"]
         write("level.json", {"clone_vs_rule": mean, "low": low, "high": high, "deals": args.deals})
 
