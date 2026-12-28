@@ -56,7 +56,7 @@ from ml.train_reinforce import SelfPlay, choice_scores, critic_values           
 from tools.compare_baselines import compare                                          # noqa: E402
 from tools.evaluate import evaluate                                                  # noqa: E402
 
-TEMPERATURE = 5.0                 # the same as in the PPO runs
+TEMPERATURE = 5.0                 # the same as in the PPO runs so far; --temperature changes it
 LAMBDAS = (0.95, 0.8, 0.5)        # lambda 0 is left out: it would trust the critic's very next guess completely
 
 
@@ -115,7 +115,7 @@ def compare_rules(parent, lesson, deals, workers):
 # ---------------------------------------------------------------------------
 # Steps 3 and 4: play, then copy
 # ---------------------------------------------------------------------------
-def play_hands(parent, lesson, rule, batches, hands, workers, device, surprise):
+def play_hands(parent, lesson, rule, batches, hands, workers, device, surprise, temperature=TEMPERATURE):
     """The parent plays itself with the fixed rule. Returns (rows, returns, batch number of every row)."""
     answers = ({"claims": "rule", "claim_rule": rule} if lesson is PONGS else
                {"claims": "network", "chows": "rule", "chow_rule": rule})
@@ -123,7 +123,7 @@ def play_hands(parent, lesson, rule, batches, hands, workers, device, surprise):
     everything, returns, batch_of = {}, [], []
     for batch in range(batches):
         first = lesson.first_deal + batch * hands
-        rows, chips = selfplay.play(parent, range(first, first + hands), 1, TEMPERATURE, device,
+        rows, chips = selfplay.play(parent, range(first, first + hands), 1, temperature, device,
                                     surprise=surprise, **answers)
         for name, column in rows.items():
             everything.setdefault(name, []).append(column)
@@ -143,7 +143,7 @@ def soft_answers(rows, doubt):
     return (1 - doubt) * rule + doubt * others / others.sum(1, keepdim=True)
 
 
-def copy_rule(model, train, test, doubt, epochs, lr=1e-3, minibatch=1024, head="claim_head"):
+def copy_rule(model, train, test, doubt, epochs, lr=1e-3, minibatch=1024, head="claim_head", temperature=TEMPERATURE):
     """Train this head (nothing else) on its questions. Keeps the epoch that fits new questions best: the rule's
     answers AND the wanted doubt. (Counting only the same answers isn't enough. A rule that nearly always
     passes is matched at once, long before the head has learned to be sure of it.)"""
@@ -154,23 +154,23 @@ def copy_rule(model, train, test, doubt, epochs, lr=1e-3, minibatch=1024, head="
     target, test_target, best, best_weights = soft_answers(train, doubt), soft_answers(test, doubt), None, None
     for epoch in range(1, epochs + 1):
         for pick in torch.randperm(len(target), device=target.device).split(minibatch):
-            log_probs = torch.log_softmax(choice_scores(model, some_rows(train, pick)) / TEMPERATURE, dim=1)
+            log_probs = torch.log_softmax(choice_scores(model, some_rows(train, pick)) / temperature, dim=1)
             loss = -(target[pick] * log_probs).sum(1).mean()
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
-        misfit = -(test_target * all_log_probs(model, test, TEMPERATURE)).sum(1).mean().item()
-        print(f"  epoch {epoch:2d}: same answer as the rule on {agreement(model, test)['all']:.2%} of new questions, "
-              f"misfit {misfit:.4f}", flush=True)
+        misfit = -(test_target * all_log_probs(model, test, temperature)).sum(1).mean().item()
+        agree = agreement(model, test, temperature)["all"]
+        print(f"  epoch {epoch:2d}: same answer as the rule on {agree:.2%} of new questions, misfit {misfit:.4f}", flush=True)
         if best is None or misfit < best:
             best, best_weights = misfit, {k: v.clone() for k, v in learner.state_dict().items()}
     learner.load_state_dict(best_weights)
 
 
-def agreement(model, rows):
+def agreement(model, rows, temperature=TEMPERATURE):
     """Share of questions where the network's favourite answer is the rule's: overall, and split by what
     the rule says and by whose tile it is."""
-    probs = all_log_probs(model, rows, TEMPERATURE).exp()
+    probs = all_log_probs(model, rows, temperature).exp()
     same = (probs.argmax(1) == rows["rule"]).float()
     mine = rows["giver"] == 0
     groups = {"all": torch.ones_like(mine), "rule passes": (rows["rule"] == PASS_CHOICE) & ~mine,
@@ -219,6 +219,8 @@ def main(argv=None):
     ap.add_argument("--hands", type=int, default=2048, help="hands per batch")
     ap.add_argument("--surprise", type=float, default=0.1, help="share of questions with a random answer")
     ap.add_argument("--doubt", type=float, default=0.1, help="how often the copy tries another answer in PPO")
+    ap.add_argument("--temperature", type=float, default=TEMPERATURE, help="use the same as for ml/train_ppo.py: the "
+                    "doubt is set for this temperature")
     ap.add_argument("--epochs", type=int, default=15)
     ap.add_argument("--deals", type=int, default=10_000, help="duplicate deals per match")
     ap.add_argument("--lambda-batches", type=int, default=80, help="batches of 2,048 hands for the reference in step 5")
@@ -281,7 +283,7 @@ def main(argv=None):
     if step("copy.json", f"3 and 4. play with the rule {rule!r}, and copy it"):
         parent = load_model(out("parent.pt"), device, value_head=False)
         rows, returns, batch = play_hands(parent, lesson, rule, args.batches + args.test_batches, args.hands,
-                                          args.workers, device, args.surprise)
+                                          args.workers, device, args.surprise, args.temperature)
         learn = batch < args.batches                               # split by batch, so by hand
         ask = chow_questions(rows) if args.chow else rows["rule"] >= 0
         print(f"  {len(returns):,} decisions, of which {ask.sum():,} {'chow' if args.chow else 'pong/kong'} questions "
@@ -289,7 +291,8 @@ def main(argv=None):
 
         model = load_model(out("parent.pt"), device, value_head=False, **{lesson.head: True})
         test = some_rows(rows, ask & ~learn)
-        copy_rule(model, some_rows(rows, ask & learn), test, args.doubt, args.epochs, head=lesson.head)
+        copy_rule(model, some_rows(rows, ask & learn), test, args.doubt, args.epochs, head=lesson.head,
+                  temperature=args.temperature)
 
         critic = load_critic(args.critic, out("parent_critic_head.pt"), device)
         after_chow = chow_of_mine(some_rows(rows, ~learn))
@@ -311,13 +314,14 @@ def main(argv=None):
         save("copy.pt", "parent.pt", state_dict=model.state_dict(), value_head=False,
              **{lesson.head: True, lesson.rule: rule})
         torch.save({"value_head": critic.value_head.state_dict()}, out("critic_head.pt"))
-        write("copy.json", {"questions": int(ask.sum()), "same answer as the rule": agreement(model, test),
+        write("copy.json", {"questions": int(ask.sum()),
+                            "same answer as the rule": agreement(model, test, args.temperature),
                             "critic explains, before": before, "critic explains, after": critic_report()})
 
     if step("lambda.json", "5. how much of what happens later should count for an answer?"):
         model = load_model(out("copy.pt"), device)
         critic = load_critic(args.critic, out("critic_head.pt"), device)
-        match, _ = compare(model, critic, lesson.head, args.workers, device, TEMPERATURE, args.lambda_batches,
+        match, _ = compare(model, critic, lesson.head, args.workers, device, args.temperature, args.lambda_batches,
                            test_batches=max(2, args.lambda_batches // 4), deals=args.hands // 8, repeats=8)
         match = {name: way.mean(0).tolist() for name, way in match.items()}
         best = max(LAMBDAS, key=lambda lam: match[f"critic, GAE lambda {lam}"][1])

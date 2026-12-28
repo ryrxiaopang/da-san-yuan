@@ -60,7 +60,8 @@ def test_soft_answers_leave_room_to_try_the_other_answers():
     assert torch.allclose(target.sum(1), torch.ones(2)) and target[:, :34].sum() == 0
 
 
-def test_the_copy_learns_the_rule_and_only_the_claim_head_changes(tmp_path):
+@pytest.mark.parametrize("temperature", [5.0, 2.0])
+def test_the_copy_learns_the_rule_and_only_the_claim_head_changes(tmp_path, temperature):
     """A rule that is easy to see: pong honours, pass on everything else."""
     parent = save_network(tmp_path / "parent.pt")
     selfplay = SelfPlay(workers=0)
@@ -72,8 +73,8 @@ def test_the_copy_learns_the_rule_and_only_the_claim_head_changes(tmp_path):
     torch.manual_seed(0)
     model = load_model(parent, claim_head=True)
     before = {k: v.clone() for k, v in model.state_dict().items()}
-    make_claim_clone.copy_rule(model, rows, rows, doubt=0.1, epochs=60, minibatch=64, lr=1e-2)
-    result = make_claim_clone.agreement(model, rows)
+    make_claim_clone.copy_rule(model, rows, rows, doubt=0.1, epochs=60, minibatch=64, lr=1e-2, temperature=temperature)
+    result = make_claim_clone.agreement(model, rows, temperature)
     assert result["all"] > 0.95 and 0.03 < result["tries another answer"] < 0.25
     moved = {k for k, v in model.state_dict().items() if not torch.equal(v, before[k])}
     assert moved and all(k.startswith("claim_head.") for k in moved)
@@ -84,7 +85,7 @@ def test_make_claim_clone_end_to_end_and_ppo_can_start_from_it(tmp_path):
     head = {"value_head": load_model(critic).value_head.state_dict()}
     torch.save(head, tmp_path / "parent_resume.pt")
     out = tmp_path / "claims"
-    command = ["--parent", parent, "--critic", critic, "--out", str(out), "--workers", "0", "--tiny"]
+    command = ["--parent", parent, "--critic", critic, "--out", str(out), "--workers", "0", "--tiny", "--temperature", "4"]
     make_claim_clone.main(command)
     rule = json.load(open(out / "rule.json"))["rule"]
     clone = load_model(out / "clone.pt")
@@ -115,7 +116,7 @@ def test_chow_clone_end_to_end_and_ppo_can_start_from_it(tmp_path):
     """--chow: the same steps, starting from a network that already decides its pongs and kongs."""
     parent, critic = save_network(tmp_path / "parent.pt", claim_head=True), save_network(tmp_path / "critic.pt", value_head=True)
     out = tmp_path / "chow"
-    command = ["--chow", "--critic", critic, "--out", str(out), "--workers", "0", "--tiny"]
+    command = ["--chow", "--critic", critic, "--out", str(out), "--workers", "0", "--tiny", "--temperature", "4"]
     with pytest.raises(SystemExit):                                              # pongs and kongs come first
         make_claim_clone.main(command + ["--parent", save_network(tmp_path / "old.pt")])
     with pytest.raises(SystemExit):                                              # not a chow rule
