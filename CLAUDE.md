@@ -81,7 +81,8 @@ The old Rust project lives on the `old` branch.
 
 - **Language:** Python for everything, including the engine. Only rewrite hot
   spots (e.g. shanten) in Rust/Numba later, if profiling shows the engine is
-  the bottleneck.
+  the bottleneck. (Dec 2026: working suit by suit made the bots' shanten questions
+  about 10 times faster in plain Python, so that isn't needed now.)
 - **Network decides discards only at first.** Claims follow fixed rules:
   always win if allowed; kong > pong; never chow. Hand claims to the network
   later, one at a time (pong/kong first, chow next, win last), as extra
@@ -226,7 +227,7 @@ One row per discard, from all 4 bots, each from that bot's own point of view.
 | `engine/tiles.py` | Tile numbers, names, the 148-tile set, `parse_tiles("123m E E f1")`. |
 | `engine/scoring.py` | Win detection, every tai pattern, payments. |
 | `engine/game.py` | One hand step by step (`Game`), and the dealer rule between hands (`TableState`). |
-| `engine/shanten.py` | Shanten (tiles from ready) and useful tiles. |
+| `engine/shanten.py` | Shanten (tiles from ready), which tiles would lower it, and useful tiles. Works suit by suit and remembers its answers, so it is fast. |
 | `engine/view.py` | `PlayerView`: what one seat may see. Bots and the network only get this. |
 | `engine/test_*.py`, `bots/test_bots.py` | Tests. Run before every commit. |
 | `bots/random_bot.py` | `RandomBot`: wins when it can, otherwise random legal moves. Lowest benchmark. |

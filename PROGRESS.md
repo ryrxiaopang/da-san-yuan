@@ -67,6 +67,32 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 
 ## Log
 
+### 2026-12-29: The rule-based bots think faster, with the same choices (branch `faster-matches`)
+
+**Why.** In a match against the balanced bot, that bot's own thinking took three quarters of the time, and the graphics
+card can't help with it. GreedyBot uses the same calculations, and so does the "balanced" rule for pongs and kongs, which
+is worked out for every pong/kong question during training.
+
+**What changed**
+- *A drawn tile only changes its own suit* (`engine/shanten.py`). To find the tiles that would help a hand, the old code
+  worked out the whole hand again for every tile. Now the rest of the hand is worked out once, and only the suit of the
+  drawn tile is tried again. Small patterns are remembered, because the same ones come up all the time.
+- *The balanced and high-tai bots skip what can't matter* (`_better_draws` in `bots/plan_bot.py`). One tile brings a plan
+  at most one step closer. So they only look at plans that would beat the hand's value now with one step less, and only at
+  the tiles that help one of those plans.
+- *Ping hu* (runs only) had its own copy of the shanten calculation. It now uses the normal one with pongs switched off.
+
+**Checked, on one processor core**
+- Old and new code side by side in 5,490 positions, with random players at some tables for strange hands: the same move
+  every time for all five rule-based bots, and the same value for every plan.
+- 240 whole hands between balanced, high-tai, GreedyBot and defensive: the same chips in every hand.
+- New tests compare both short cuts with the slow way, which tries every tile.
+- Time per decision: balanced from 2.9 to 0.4 milliseconds, GreedyBot from 1.4 to 0.1. A whole hand of rule-based bots:
+  from 126 to 20 milliseconds, with half the memory.
+
+**Still to check**, once training may run again: an old match against the balanced bot must give the same numbers again
+(best bot: +0.691, 634 seconds the old way).
+
 ### 2026-12-29: Faster test matches and lighter training games (branch `faster-matches`)
 
 **Why.** A match of 10,000 deals takes 10 to 11 minutes, and the tuning of PPO needs many of them. About two thirds
