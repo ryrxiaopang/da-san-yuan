@@ -95,7 +95,7 @@ def test_the_graphics_card_plays_the_same_hands(networks):
 
 
 def test_the_workers_do_not_load_pytorch():
-    """It would cost about 1 GB of memory per worker."""
+    """It would cost about 0.5 GB of memory per worker."""
     code = "import sys, ml.tables; print('torch' in sys.modules, 'numpy' in sys.modules)"
     assert subprocess.run([sys.executable, "-c", code], capture_output=True, text=True).stdout.split() == ["False", "False"]
 

@@ -104,8 +104,10 @@ position as for hundreds of positions at once.
   When a network has to decide something, that hand waits and the worker goes on with the next one. When all its hands
   are waiting, the worker sends the questions to the main process. That one has the networks and answers the questions
   of all workers in one go, on the graphics card if there is one.
-- *The workers no longer load PyTorch*, which takes about 1 GB of memory each, so about 14 GB with 14 workers. For that,
-  the input grid can now also be made without PyTorch, straight in its packed form (`encode_bytes` in `ml/encode.py`).
+- *The workers no longer load PyTorch*. With it, a worker took 0.55 GB of memory (and reserved 1.45 GB) before it had
+  played anything; now that is 0.02 GB. So 14 workers should save about 7 of the 12 GB that a training run took. For
+  that, the input grid can now also be made without PyTorch, straight in its packed form (`encode_bytes` in
+  `ml/encode.py`).
 - *Self-play during training* already asked its questions in batches. It now uses the same tables, so there is only one
   copy of this code, and training needs less memory too.
 - *"Same tile as GreedyBot"* is now only counted where the tested bot sits in seat 0. Working out GreedyBot's tile took

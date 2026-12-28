@@ -15,7 +15,7 @@ hundreds of hands at the same time, and collect the questions:
     tables.close()
 
 Don't import PyTorch in this file, or in a file it imports. Every worker would load it too, and that takes
-about 1 GB of memory per worker.
+about 0.5 GB of memory per worker, and it reserves 1.4 GB.
 """
 
 import multiprocessing
