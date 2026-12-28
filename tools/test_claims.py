@@ -221,7 +221,7 @@ def test_situations():
     assert lines(view)[0] == "pong of a dragon, my wind or the round wind"
     view = make_view("99m 123m 456p 78s 24s", [PONG, PASS], phase="claim", offer=tile("9m"))
     assert lines(view) == ["pong of a 1 or 9", "pong, doesn't bring the hand closer", "pong, hand still closed",
-                           "pong, more than 60 tiles left"]
+                           "pong, more than 60 tiles left", "pong, gives up a closed ping hu"]
     view = make_view("555p 123m", [PONG, TABLE_KONG, PASS], phase="claim", offer=tile("5p"))
     assert lines(view) == ["I hold three of it: pong"] and lines(view, KONG_CHOICE) == ["I hold three of it: kong"]
     kong = Action("kong", tile("5p"))
@@ -245,6 +245,28 @@ def test_situations():
     # Nothing gained: 123s is a run already.
     view = make_view("123s 456p 789m 99m E", [Action("chow", tile("1s")), PASS], phase="claim", offer=tile("1s"))
     assert lines(view, FIRST_CHOW) == ["chow, closed hand, doesn't bring it closer"]
+
+
+def test_a_pong_that_gives_up_a_closed_ping_hu():
+    """A hand from real self-play. A pong of the 7p makes it ready at once, but ready for a hand without any tai,
+    which isn't allowed to win. Closed it is close to a ping hu worth 5 tai. GreedyBot's rule falls for it."""
+    from bots.greedy_bot import GreedyBot
+    from bots.plan_bot import BalancedBot
+    from bots.test_bots import make_view, tile
+    from engine.game import PASS
+    from engine.tiles import parse_tiles
+    from ml.decisions import PONG, questions
+
+    def lines(bonus):
+        view.bonus[0][:] = parse_tiles(bonus)
+        return analyze_claims.situations(view, questions(view)[0], PONG_CHOICE)
+
+    view = make_view("4577p 234557789s", [PONG, PASS], phase="claim", offer=tile("7p"))
+    assert GreedyBot().choose_action(view) == PONG and BalancedBot().choose_action(view) == PASS
+    line = "pong, gives up a closed ping hu"
+    assert line in lines("") and "pong, brings the hand closer" in lines("")
+    assert line in lines("f3")                                 # a flower that isn't mine (I'm East) changes nothing
+    assert line not in lines("f1") and line not in lines("a1")          # my own flower or an animal: no ping hu
 
 
 # ------------------------------------------------------------ compare_baselines.py

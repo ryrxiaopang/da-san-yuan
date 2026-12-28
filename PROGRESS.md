@@ -220,6 +220,10 @@ questions). Every question was played to the end both ways on the same wall, tak
   rules, and switching could already help before any training. The 10,000-deal match in `make_claim_clone.py` checks this.
 - What costs chips is opening a closed hand too easily, and breaking up a set of three. What pays is a tile that scores tai,
   and speeding up a hand that is already open. The fixed rules only see part of this, so there is something to learn.
+- An example from real self-play (found with the chip estimates of `discard-values`, PR 12): the closed hand
+  4577p 234557789s is close to a ping hu worth 5 tai. GreedyBot's rule pongs a 7p or a 5s, because then the hand is ready
+  at once. But that open hand has no tai at all, so it isn't even allowed to win. The balanced bot's rule passes. The
+  report of `tools/analyze_claims.py` now has a line for such pongs, so we'll see whether the network learns to avoid them.
 
 ### 2026-12-28: Long runs look after themselves (branch `ppo-from-balanced`)
 

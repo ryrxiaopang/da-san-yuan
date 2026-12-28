@@ -28,7 +28,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from bots.greedy_bot import GreedyBot                      # noqa: E402
-from bots.plan_bot import BalancedBot, BalancedChowBot     # noqa: E402
+from bots.plan_bot import BalancedBot, BalancedChowBot, runs_distance  # noqa: E402
 from engine.game import Game                               # noqa: E402
 from engine.scoring import bonus_patterns                  # noqa: E402
 from engine.shanten import shanten                         # noqa: E402
@@ -44,7 +44,8 @@ RULES = {"greedy": GreedyBot, "balanced": BalancedBot, "bal.chow": BalancedChowB
 LINES = ["pong of a dragon, my wind or the round wind", "pong of another wind", "pong of a 1 or 9",
          "pong of a 2 to 8", "pong, brings the hand closer", "pong, doesn't bring the hand closer",
          "pong, hand still closed", "pong, hand already open", "pong, more than 60 tiles left",
-         "pong, 60 tiles or fewer left", "I hold three of it: pong", "I hold three of it: kong",
+         "pong, 60 tiles or fewer left", "pong, gives up a closed ping hu",
+         "I hold three of it: pong", "I hold three of it: kong",
          "my own kong: four in hand", "my own kong: fourth tile of my pong",
          "chow, open hand, brings it closer", "chow, open hand, doesn't bring it closer",
          "chow, closed hand, brings it closer", "chow, closed hand, doesn't bring it closer",
@@ -90,10 +91,20 @@ def situations(view, question, choice):
         kind = "pong of a 1 or 9" if number(tile) in (1, 9) else "pong of a 2 to 8"
     counts[tile] -= 2
     closer = shanten(counts, melds + 1) < before
-    return [kind,
-            "pong, " + ("brings the hand closer" if closer else "doesn't bring the hand closer"),
-            "pong, " + ("hand already open" if is_open else "hand still closed"),
-            f"pong, {late}"]
+    lines = [kind,
+             "pong, " + ("brings the hand closer" if closer else "doesn't bring the hand closer"),
+             "pong, " + ("hand already open" if is_open else "hand still closed"),
+             f"pong, {late}"]
+    return lines + (["pong, gives up a closed ping hu"] if near_ping_hu(view) else [])
+
+
+def near_ping_hu(view):
+    """Is this a closed hand, at most 3 tiles away from winning with four runs, and no other win is nearer? That
+    can become a ping hu worth 5 tai (unless a bonus tile scores: an animal or my own flower). Any pong gives it up."""
+    counts = tuple(counts_of(view.hand))
+    distance = runs_distance(counts, tuple(BalancedBot._valued_tiles(view)))        # 0 = one tile away, like shanten
+    _, bonus_scores, _ = bonus_patterns(view.bonus[0], view.seat_wind - EAST)
+    return not view.my_melds and not bonus_scores and distance <= 2 and distance == shanten(counts, 0)
 
 
 def has_tai(view):
