@@ -72,6 +72,8 @@ to +0.47 chips per hand and GreedyBot by +1.27 to +1.35** (10,000 deals each).
 Round 2 (300 more rounds from those bots, 2026-12-28) gained only +0.09 to +0.22 on them. Style bots at the training
 table did not help: self-play only was at least as good and faster. **Best bot: `runs/r2_selfplay_s0.pt`, +0.69 vs the
 balanced bot.** Checks during training (2,000 deals) are only for spotting broken runs; quote 10,000-deal scores.
+Pong and kong (2026-12-28, step 3 of the roadmap): the code for letting the network decide them is ready and
+tested (`ml/decisions.py`, `tools/make_claim_clone.py`); the training runs come next. Details in PROGRESS.md.
 The old Rust project lives on the `old` branch.
 
 ## Decisions already made
@@ -83,6 +85,13 @@ The old Rust project lives on the `old` branch.
   always win if allowed; kong > pong; never chow. Hand claims to the network
   later, one at a time (pong/kong first, chow next, win last), as extra
   outputs on the same network with masking.
+- **Pong and kong: a claim head on the same network** (`suitgrid` only, `claim_head=True`, +67k weights, 1.92M in
+  all). Every pong/kong moment is one question about one tile: "pass, pong or kong?" (`ml/decisions.py`; choices
+  34, 35, 36 after the 34 tiles). Kongs on my own turn are asked first, one tile at a time, then the discard. The
+  tile and who gives it go straight into the claim head, so **the 49-line input grid didn't change**. Win (always)
+  and chow (never) are still fixed. The claim head first copies a fixed rule (`tools/make_claim_clone.py`: discards
+  stay exactly the parent's), then PPO trains discards and claims together. A network file without a claim head
+  plays with a fixed rule, exactly as before.
 - **"Greedy"** = picks the discard that keeps the hand closest to winning
   (lowest shanten), no lookahead, no defence, ignores tai.
 - **Model:** start with a simple MLP (`DiscardNet`). Switch to a 1-D/2-D
@@ -225,7 +234,7 @@ One row per discard, from all 4 bots, each from that bot's own point of view.
 | `bots/defensive_bot.py` | `DefensiveBot`: stops throwing risky tiles when someone looks close to winning. Tests in `bots/test_defensive_bot.py`. |
 | `tools/play_bots.py` | Bots play each other; prints points per hand, wins, deal-ins, tai. |
 | `tools/analyze_value.py` | How well a value head predicts chips, early/middle/late in the hand, with a 95% CI (whole hands re-drawn). |
-| `tools/evaluate.py` | Duplicate evaluation: tested bot vs 3 baseline bots on the same deals, seats rotated. Chips per hand with a 95% CI. `--vs a,b,c` plays a mixed table. Tests in `tools/test_evaluate.py`. |
+| `tools/evaluate.py` | Duplicate evaluation: tested bot vs 3 baseline bots on the same deals, seats rotated. Chips per hand with a 95% CI. `--vs a,b,c` plays a mixed table. `net-rule:FILE` = that network with the fixed pong/kong rule it started from. Tests in `tools/test_evaluate.py`. |
 | `tools/merge_data.py` | Combine data files (renumbers game_id so the split by game stays honest). |
 | `tools/crosscheck_old_data.py` | One-off check that the engine (and shanten, with `--shanten`) matches the old Rust engine on its recorded games. |
 | `ml/encode.py` | `encode(view)`: the 49 × 34 input grid and the legal-discard mask. |
@@ -235,14 +244,17 @@ One row per discard, from all 4 bots, each from that bot's own point of view.
 | `ml/model.py` | The networks: `DiscardNet` ("mlp"), `DiscardResNet` ("resnet") and `SuitGridResNet` ("suitgrid"). `load_model(path)` loads any saved one. Training, bots and RL all import from here. |
 | `ml/train_bc.py` | Behavioral cloning. Loads one or more data files (packed onto the GPU), splits by game or uses a separate `--test-data` file, trains `--model mlp/resnet/suitgrid`, saves the best model by test accuracy. Also `--seed` and `--shuffle-labels` (sanity check). Value head: `--value-weight` (both heads together) or `--init clone.pt --value-only` (frozen clone, critic only). |
 | `ml/train_reinforce.py` | REINFORCE self-play. `--init bc_model.pt` starts from the clone, `--init scratch` from random weights. Writes a learning-curve file (`runs/NAME.jsonl`) and, with `--check-every`, plays duplicate deals during training. Tests in `ml/test_reinforce.py`. |
-| `ml/train_ppo.py` | PPO self-play from the clone: same self-play as REINFORCE, but each batch is learned from in several passes, with the clip and a `--target-kl` brake. `--baseline critic` (GAE, `--gae-lambda`, default 0.95; 0.5 was used) or `deal`. Tests in `ml/test_ppo.py`. |
-| `tools/compare_baselines.py` | Measures which way of scoring discards (same deal, critic with different GAE lambdas) gives a learning direction closest to the true one. Trains nothing. |
+| `ml/train_ppo.py` | PPO self-play from the clone: same self-play as REINFORCE, but each batch is learned from in several passes, with the clip and a `--target-kl` brake. `--baseline critic` (GAE, `--gae-lambda`, default 0.95; 0.5 was used) or `deal`. Also learns pongs and kongs if `--init` has a claim head (`--claim-lambda`, `--claim-lr`, `--only-claims`). Tests in `ml/test_ppo.py`. |
+| `tools/compare_baselines.py` | Measures which way of scoring discards (same deal, critic with different GAE lambdas) gives a learning direction closest to the true one. `--claims`: the same for pongs and kongs. Trains nothing. |
 | `tools/run_queue.py` | Runs a list of long jobs one after another, unattended: restarts crashed ones from their last save, stops unhealthy training runs. The queue file format is at the top of the script. Tests in `tools/test_run_queue.py`. |
 | `ml/packed.py` | Packs the grid into 205 bytes (bits) so 100k+ hands fit on the GPU while training; unpacks it exactly. |
 | `tools/verify_bc.py` | Checks a clone's score is real: no test hands in training, baselines (random legal tile 10.0%, untrained 12.4%), 95% confidence interval. |
 | `tools/analyze_bc.py` | Sorts a clone's disagreements with GreedyBot: same quality (tie-break only), fewer useful tiles, worse shanten. |
 | `PROGRESS.md` | Dated log of what was done, results and decisions. Add to it after every step. |
-| `bots/network_bot.py` | `NetworkBot`: a trained model chooses discards; wins/kongs/claims follow GreedyBot's rules. Reports how often it matches GreedyBot. |
+| `bots/network_bot.py` | `NetworkBot`: a trained model chooses discards, and pongs/kongs if it has a claim head (otherwise a fixed rule). Always wins when allowed, never chows. Reports how often its discards match GreedyBot's. |
+| `ml/decisions.py` | The questions a network is asked (which tile to throw, or "pass, pong or kong?") and how its answer becomes a move. Used by self-play and by `NetworkBot`, so training and real play ask the same things. Tests in `ml/test_decisions.py`. |
+| `tools/make_claim_clone.py` | Gives a discard network a claim head that copies a fixed pong/kong rule: the start for PPO on claims. Chooses the parent, the rule and the GAE lambda for claims by measuring. Skips finished steps when run again. Tests in `tools/test_claims.py`. |
+| `tools/analyze_claims.py` | What a network does with pongs and kongs compared with the fixed rules, and whether each kind pays: every question is played out both ways on the same wall. |
 | `ml/test_model.py` | Network masking, NetworkBot legality, and a tiny end-to-end training run. |
 | `bc_model.pt` | Saved BC weights: `{"state_dict", "num_planes", "model_type", "dropout", "size", "value_head", "value_scale"}` (the last two only in Week 2+ files). Load with `ml.model.load_model`. Loaded by the RL stage. |
 
@@ -252,10 +264,11 @@ engine/   tiles.py, game.py, scoring.py, shanten.py, view.py, test_*.py
 bots/     random_bot.py, greedy_bot.py, plan_bot.py, defensive_bot.py, network_bot.py,
           test_bots.py, test_plan_bot.py, test_defensive_bot.py
 data/     collect_data.py
-ml/       encode.py, model.py, packed.py, train_bc.py, train_reinforce.py, train_ppo.py*,
-          test_encode.py, test_model.py, test_reinforce.py
+ml/       encode.py, model.py, decisions.py, packed.py, train_bc.py, train_reinforce.py, train_ppo.py,
+          test_encode.py, test_model.py, test_decisions.py, test_reinforce.py, test_ppo.py
 tools/    crosscheck_old_data.py, play_bots.py, merge_data.py, verify_bc.py, analyze_bc.py,
-          evaluate.py, test_evaluate.py, analyze_value.py
+          evaluate.py, test_evaluate.py, analyze_value.py, compare_baselines.py, run_queue.py,
+          make_balanced_clone.py, make_claim_clone.py, analyze_claims.py, test_claims.py
 ```
 
 ## Commands
@@ -313,6 +326,14 @@ PPO round 2, carrying on from an earlier PPO bot with the critic it trained (abo
 ```bash
 python ml/train_ppo.py --resume --init runs/bppo_s0.pt --critic runs/balanced_clone/clone_with_critic.pt --critic-head runs/bppo_s0_resume.pt --baseline critic --gae-lambda 0.5 --kl-weight 0.005 --iterations 300 --seed 13 --workers 14 --check-every 100 --check-vs balanced --out runs/r2_selfplay_s0.pt
 ```
+Pong and kong (first the copy of a fixed rule, about 70 minutes; then PPO on discards and claims, about 80 minutes per seed):
+```bash
+python tools/make_claim_clone.py --parent runs/r2_selfplay_s0.pt --critic runs/balanced_clone/clone_with_critic.pt --out runs/claims --workers 14
+python ml/train_ppo.py --resume --init runs/claims/clone.pt --critic runs/balanced_clone/clone_with_critic.pt --critic-head runs/claims/critic_head.pt --baseline critic --gae-lambda 0.5 --kl-weight 0.005 --claim-lr 2e-4 --iterations 300 --seed 21 --workers 14 --check-every 100 --check-vs net:runs/claims/parent_rule.pt --out runs/claims_s0.pt
+python tools/evaluate.py --bot net:runs/claims_s0.pt --vs net:runs/claims/parent.pt --deals 10000 --workers 14      # better than the bot it started from?
+python tools/evaluate.py --bot net:runs/claims_s0.pt --vs net-rule:runs/claims_s0.pt --deals 10000 --workers 14      # what do its own pongs and kongs bring?
+python tools/analyze_claims.py runs/claims_s0.pt --hands 10000 --workers 14      # which pongs and kongs does it take, and do they pay?
+```
 Many long runs in a row, unattended (the queue file format is explained at the top of the script):
 ```bash
 python tools/run_queue.py runs/queue.jsonl      # what it is doing now: runs/queue_status.txt; everything it did: runs/queue.log
@@ -361,5 +382,7 @@ take about 4 minutes and make a 2.9 GB file (850,343 discards). While training,
 - **GAE (generalized advantage estimation):** scores a discard by how the critic's guess changed right after it, plus a shrinking share (lambda) of later changes. Lambda 1 = final chips minus the guess; lower lambda = calmer, but leans on the critic.
 - **Entropy:** how unsure the network is. 0 = always the same tile. An entropy bonus rewards staying unsure, so it keeps trying things.
 - **Temperature:** divides the scores before picking a tile; above 1 = more random choices during training.
+- **Claim:** taking a tile someone else threw (pong, kong, chow or win). In the code "claims" means the pong/kong decisions, kongs on my own turn included.
+- **Head:** a small last part of the network that turns what the shared body knows into one kind of answer. Ours has up to three: discard head, claim head (pass, pong, kong) and value head (the critic).
 - **Actor / critic:** the discard head (picks moves) / the value head (guesses how many chips the hand will bring). RL uses the critic's guess as a baseline: a move is good if things went better than the critic expected.
 - **Explained variance:** how much of the spread in results the critic predicts. 0% = no better than always guessing the average; 100% = perfect.

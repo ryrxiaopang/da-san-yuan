@@ -6,6 +6,9 @@ Duplicate evaluation: is bot A really better than bot B, or just luckier?
                                                         (one network against 3 copies of another)
     python tools/evaluate.py --bot net --vs greedy,balanced,defensive --deals 2000 --workers 14
                                                         (a mixed table: three different bots)
+    python tools/evaluate.py --bot net:runs/claims.pt --vs net-rule:runs/claims.pt --deals 2000 --workers 14
+                                                        (what do its own pongs and kongs bring? The same
+                                                        network against itself with the fixed pong/kong rule)
 
 Why "duplicate"?
     In mahjong most of the result is luck: who gets the good tiles. Playing more
@@ -55,6 +58,10 @@ from engine.view import view_for                           # noqa: E402
 
 FIRST_DEAL = 5_000_000
 STYLE_BOTS = {b.name: b for b in (BalancedBot, BalancedDiscardBot, HighTaiBot, DefensiveBot)}
+# Who decides a network's pongs and kongs? (See bots/network_bot.py.) "net": the network itself if it has
+# learned that, otherwise a fixed rule. "net-rule": always the fixed rule it started from.
+# "net-greedy" and "net-balanced": always that bot's fixed rule.
+NETWORK_CLAIMS = {"net": None, "net-rule": "rule", "net-greedy": "greedy", "net-balanced": "balanced"}
 
 
 def make_bot(name, model_path):
@@ -62,13 +69,12 @@ def make_bot(name, model_path):
         return GreedyBot()
     if name == "random":
         return RandomBot()
-    if name.startswith("net:"):        # "net:FILE" = the network saved in FILE
-        name, model_path = "net", name[4:]
-    if name == "net":
+    kind, _, file = name.partition(":")    # "net:FILE" = the network saved in FILE
+    if kind in NETWORK_CLAIMS:
         import torch
         from bots.network_bot import NetworkBot
         torch.set_num_threads(1)       # one core per worker; the workers already use all cores
-        return NetworkBot(model_path)
+        return NetworkBot(file or model_path, claims=NETWORK_CLAIMS[kind])
     if name in STYLE_BOTS:
         return STYLE_BOTS[name]()
     raise ValueError(f"unknown bot {name!r} (use greedy, random, net or {', '.join(STYLE_BOTS)})")
@@ -140,7 +146,7 @@ def mean_and_ci(values):
 
 def evaluate(bot, vs, deals, first_deal=FIRST_DEAL, workers=1, model_path="bc_model.pt"):
     """Play `deals` duplicate deals of `bot` against three `vs` bots. Returns a summary dict."""
-    block = -(-deals // workers)
+    block = -(-deals // max(workers, 1))
     jobs = [(first_deal + s, min(block, deals - s), bot, vs, model_path) for s in range(0, deals, block)]
     if len(jobs) == 1:
         results = [play_deals(jobs[0])]
@@ -173,7 +179,8 @@ def evaluate(bot, vs, deals, first_deal=FIRST_DEAL, workers=1, model_path="bc_mo
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--bot", default="net", help="bot to test: net, greedy, balanced, hightai, defensive or random")
+    ap.add_argument("--bot", default="net", help="bot to test: net, greedy, balanced, hightai, defensive or random; "
+                                                 "net-rule, net-greedy, net-balanced: a network with a fixed pong/kong rule")
     ap.add_argument("--vs", default="greedy", help="baseline bot in the other 3 seats (any --bot name, or net:FILE), "
                                                  "or three names with commas for a mixed table")
     ap.add_argument("--model", default="bc_model.pt", help="network file for 'net'")
@@ -185,7 +192,7 @@ def main():
     start = time.time()
     s = evaluate(args.bot, args.vs, args.deals, args.first_deal, args.workers, args.model)
     mean, lo, hi = s["chips"]
-    label = f"{args.bot} ({args.model})" if args.bot == "net" else args.bot
+    label = f"{args.bot} ({args.model})" if args.bot in NETWORK_CLAIMS else args.bot
     print(f"{label} vs {'' if ',' in args.vs else '3x '}{args.vs}: {s['deals']:,} deals x 4 seats = {4 * s['deals']:,} hands "
           f"in {time.time() - start:.0f}s\n")
     print(f"  chips per hand vs {args.vs}: {mean:+.3f}   95% CI {lo:+.3f} to {hi:+.3f}")

@@ -5,22 +5,30 @@ import copy
 import pytest
 import torch
 
+from ml.decisions import KONG_CHOICE, PASS_CHOICE, PONG_CHOICE
 from ml.encode import NUM_PLANES
 from ml.model import build_model
 from ml.packed import unpack_states
-from ml.train_ppo import clipped_objective, gae, ppo_update, scale_advantage, train_critic
+from ml.train_ppo import all_log_probs, clipped_objective, gae, main, ppo_update, scale_advantage, train_critic
 from ml.train_reinforce import SelfPlay, reinforce_step
 
 
-def small_network():
+def small_network(claim_head=False):
     torch.manual_seed(0)
-    return build_model("suitgrid", NUM_PLANES, value_head=True, channels=16, blocks=1).eval()
+    return build_model("suitgrid", NUM_PLANES, value_head=True, claim_head=claim_head, channels=16, blocks=1).eval()
+
+
+def save_small_network(path, claim_head=False):
+    torch.save({"num_planes": NUM_PLANES, "model_type": "suitgrid", "size": {"channels": 16, "blocks": 1},
+                "value_head": True, "claim_head": claim_head,
+                "state_dict": small_network(claim_head).state_dict()}, path)
+    return str(path)
 
 
 @pytest.fixture(scope="module")
 def played():
     """A few real self-play hands: (rows, chips)."""
-    play = SelfPlay(workers=2)
+    play = SelfPlay(workers=0)
     result = play.play(small_network(), range(10_000_000, 10_000_006), 2, 1.0, "cpu")
     play.close()
     return result
@@ -112,29 +120,28 @@ def test_critic_training_only_moves_the_value_head(played):
     assert moved and all(k.startswith("value_head.") for k in moved)
 
 
-def test_resume_carries_on_exactly(tmp_path):
+@pytest.mark.parametrize("claim_head", [False, True])
+def test_resume_carries_on_exactly(tmp_path, claim_head):
     """3 iterations in one go must give the same network as 2 iterations, a 'power cut', and a
     resumed run that does the 3rd. Also: the history file must list each iteration once."""
     import json
-    from ml.train_ppo import main
-    init = str(tmp_path / "tiny.pt")
-    torch.save({"num_planes": NUM_PLANES, "model_type": "suitgrid", "size": {"channels": 16, "blocks": 1},
-                "value_head": True, "state_dict": small_network().state_dict()}, init)
-    common = ["--init", init, "--deals", "2", "--repeats", "2", "--workers", "1", "--resume-every", "1",
+    init = save_small_network(tmp_path / "tiny.pt", claim_head)
+    common = ["--init", init, "--deals", "2", "--repeats", "2", "--workers", "0", "--resume-every", "1",
               "--baseline", "critic", "--minibatch", "64"]
     main(common + ["--iterations", "3", "--out", str(tmp_path / "straight.pt")])
     main(common + ["--iterations", "2", "--out", str(tmp_path / "cut.pt")])
     main(common + ["--iterations", "3", "--out", str(tmp_path / "cut.pt"), "--resume"])
     straight = torch.load(tmp_path / "straight.pt", map_location="cpu")["state_dict"]
     resumed = torch.load(tmp_path / "cut.pt", map_location="cpu")["state_dict"]
-    start = small_network().state_dict()
+    start = small_network(claim_head).state_dict()
     # The GPU adds numbers up in a slightly different order from run to run, so allow a tiny
     # difference (1e-5). Training itself moved the weights about 100 times further than that.
     for name in straight:
         assert torch.allclose(straight[name], resumed[name], atol=1e-5), name
     assert max((straight[k] - start[k]).abs().max().item() for k in straight) > 1e-3
-    lines = [json.loads(line)["iteration"] for line in open(tmp_path / "cut.jsonl")]
-    assert lines == [1, 2, 3]
+    lines = [json.loads(line) for line in open(tmp_path / "cut.jsonl")]
+    assert [line["iteration"] for line in lines] == [1, 2, 3]
+    assert all(("takes" in line) == claim_head for line in lines)      # pong/kong numbers only if it decides them
 
 
 def test_choose_seats_keeps_two_network_seats():
@@ -155,3 +162,72 @@ def test_scale_advantage():
     capped = scale_advantage(raw, cap=3.0)
     assert torch.equal(capped[:-1], raw[:-1])                              # normal hands are untouched
     assert torch.isclose(capped[-1], raw.mean() + 3 * raw.std())           # the freak hand is pulled in
+
+
+# ------------------------------------------------------------ pongs and kongs
+@pytest.fixture(scope="module")
+def played_claims():
+    """Self-play hands in which the network also answered the pong/kong questions."""
+    play = SelfPlay(workers=0)
+    result = play.play(small_network(claim_head=True), range(10_000_000, 10_000_005), 2, 1.0, "cpu", claims="network")
+    play.close()
+    return result
+
+
+@pytest.mark.parametrize("wanted", [PASS_CHOICE, PONG_CHOICE])
+def test_learns_the_rewarded_answer_to_pong_questions(played_claims, wanted):
+    """Pay +1 for one answer and -1 for the others (discards get nothing): it must start giving that
+    answer, while the rope holds its discards in place (they share the body with the claims)."""
+    rows = dict(played_claims[0])
+    ask = rows["masks"][:, PONG_CHOICE]
+    model = small_network(claim_head=True)
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+    before = all_log_probs(model, rows, 1.0).exp()
+    for _ in range(12):
+        probs = all_log_probs(model, rows, 1.0).exp()
+        rows["actions"] = torch.multinomial(probs, 1)[:, 0]
+        reward = torch.where(rows["actions"] == wanted, 1.0, -1.0) * ask
+        stats = ppo_update(model, small_network(claim_head=True), optimizer, rows, reward, 1.0,
+                           minibatch=128, target_kl=1.0, kl_weight=0.2)
+    after = all_log_probs(model, rows, 1.0).exp()
+    assert after[ask, wanted].mean() > max(0.8, before[ask, wanted].mean() + 0.2)
+    assert (after - before)[~ask].abs().sum(1).mean() < 0.3                 # 2 = completely different
+    assert (stats["takes"] > 0.8) == (wanted == PONG_CHOICE)
+
+
+def test_claim_numbers_in_the_log_only_count_the_questions(played_claims):
+    rows, _ = played_claims
+    model = small_network(claim_head=True)
+    with torch.no_grad():
+        for weight in model.claim_head.parameters():
+            weight.zero_()
+        model.claim_head[-1].bias[KONG_CHOICE - PASS_CHOICE] = 50.0          # kong whenever it can
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.0)
+    stats = ppo_update(model, model, optimizer, rows, torch.zeros(len(rows["actions"])), 1.0, epochs=1)
+    ask = rows["rule"] >= 0
+    kong = rows["masks"][ask][:, KONG_CHOICE].float().mean().item()
+    assert abs(stats["claims"] - ask.float().mean().item()) < 1e-6
+    assert stats["takes"] >= kong > 0 and stats["claims_kl"] == 0
+    assert 0 < stats["rule_takes"] < 1
+
+
+def test_the_claim_head_can_learn_at_its_own_rate(tmp_path):
+    init = save_small_network(tmp_path / "tiny.pt", claim_head=True)
+    main(["--init", init, "--deals", "4", "--repeats", "2", "--workers", "0", "--baseline", "critic", "--iterations", "1",
+          "--lr", "1e-9", "--claim-lr", "1e-3", "--out", str(tmp_path / "o.pt")])
+    saved, start = torch.load(tmp_path / "o.pt", map_location="cpu")["state_dict"], small_network(claim_head=True).state_dict()
+    moved = {name: (weight - start[name]).abs().max().item() for name, weight in saved.items()}
+    assert max(m for name, m in moved.items() if name.startswith("claim_head.")) > 1e-4
+    assert max(m for name, m in moved.items() if not name.startswith("claim_head.")) < 1e-7
+
+
+def test_only_claims_leaves_the_discards_exactly_as_they_were(tmp_path):
+    init = save_small_network(tmp_path / "tiny.pt", claim_head=True)
+    main(["--init", init, "--deals", "4", "--repeats", "2", "--workers", "0", "--baseline", "critic", "--minibatch",
+          "64", "--iterations", "2", "--lr", "1e-3", "--only-claims", "--claim-lambda", "1", "--out", str(tmp_path / "o.pt")])
+    saved = torch.load(tmp_path / "o.pt", map_location="cpu")
+    start = small_network(claim_head=True).state_dict()
+    moved = {name for name, weight in saved["state_dict"].items() if not torch.equal(weight, start[name])}
+    assert moved and all(name.startswith("claim_head.") for name in moved) and saved["claim_head"]
+    with pytest.raises(SystemExit):                                         # nothing to train without a claim head
+        main(["--init", save_small_network(tmp_path / "old.pt"), "--only-claims", "--out", str(tmp_path / "x.pt")])
