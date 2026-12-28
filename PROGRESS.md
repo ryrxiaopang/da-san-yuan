@@ -90,8 +90,8 @@ is worked out for every pong/kong question during training.
 - Time per decision: balanced from 2.9 to 0.4 milliseconds, GreedyBot from 1.4 to 0.1. A whole hand of rule-based bots:
   from 126 to 20 milliseconds, with half the memory.
 
-**Still to check**, once training may run again: an old match against the balanced bot must give the same numbers again
-(best bot: +0.691, 634 seconds the old way).
+**Checked on the graphics card** too: an old match against the balanced bot gives the same score again, in 95 instead of
+634 seconds (table in the next entry).
 
 ### 2026-12-29: Faster test matches and lighter training games (branch `faster-matches`)
 
@@ -123,10 +123,20 @@ The commands stay the same. New: `--device cpu` if the graphics card is busy.
 - The two ways to make the input grid give the same bytes in every position of 16 hands.
 - A worker that makes a mistake or dies is reported. Before, the main process could wait forever.
 
-**Still to check on the graphics card**, once training may run again: the speed, the memory, and whether an old match gives the
-same numbers again. A good one is the best bot against its parent (+0.222, 618 seconds the old way). A few hands may
-differ: the graphics card rounds a little differently, so when two answers score almost exactly the same, it can pick the
-other one.
+**Checked on the graphics card.** Two old matches of the best bot (`r2_selfplay_s0`) again, 10,000 deals each, 14 workers:
+
+| Match | Old way | New way |
+|---|---|---|
+| Against its parent `bppo_s0` | +0.222 ± 0.147 in 618 seconds | +0.219 ± 0.148 in 43 seconds |
+| Against the balanced bot | +0.691 ± 0.179 in 634 seconds | +0.692 ± 0.179 in 95 seconds |
+
+- The scores differ a tiny bit, as expected. The graphics card rounds a little differently, so when two answers score
+  almost exactly the same, it can pick the other one. The shares of hands won and dealt in are the same.
+- A training round takes 11.4 instead of 13.5 seconds, because playing takes 2.0 instead of 4.1. The rest is learning.
+- A training run uses 4 GB of memory instead of 12.
+
+**What this allows.** Matches that decide something can use 100,000 deals from now on (7 minutes against another network).
+Ten times as many deals make the margin about three times smaller: ±0.05 instead of ±0.15 chips per hand.
 
 ### 2026-12-29: Pongs and kongs wait for the tuning of PPO (branch `learn-pong-kong`)
 
