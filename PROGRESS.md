@@ -88,23 +88,29 @@ from what the network knows about the run's three tiles, the table and my hand, 
 that chow is. That way, adding it changes nothing the network has learned about discards, pongs and kongs. Networks
 without a chow head play exactly as before and never chow.
 
-**When does a chow pay?** Four balanced bots, which here chowed whenever their hand looked better for it, played 1,000
-practice hands. At each of the 5,654 chances to chow, the hand was played to the end both ways on the same wall.
-"Worth" = my chips after the chow minus my chips after passing.
+**When does a chow pay?** I asked that for two kinds of players: four balanced bots, which here chowed whenever their hand
+looked better for it (1,000 practice hands), and four copies of the round 2 bot `r2_s0`, a network that never chows (2,000
+hands). At every chance to chow, the hand was played to the end both ways on the same wall. "Worth" = my chips after the
+chow minus my chips after passing.
 
-| My hand | The chow brings it a step closer? | Per 100 hands | Worth (chips) |
+| My hand | The chow brings it a step closer? | Worth for the balanced bots | Worth for the network |
 |---|---|---|---|
-| already open | yes | 90 | **+1.75 ± 1.30** |
-| already open | no | 126 | −0.19 ± 0.94 |
-| still closed | yes | 146 | −0.75 ± 0.99 |
-| still closed | no | 161 | **−3.90 ± 1.05** |
+| already open | yes | **+1.75 ± 1.30** | **+1.56 ± 1.18** |
+| already open | no | −0.19 ± 0.94 | **−0.90 ± 0.87** |
+| still closed | yes | −0.75 ± 0.99 | **−1.36 ± 0.58** |
+| still closed | no | **−3.90 ± 1.05** | **−4.82 ± 0.56** |
 
 A chow is worth less than a pong, for two reasons. Passing isn't giving up: I'm next, so instead of the chow I draw a
 tile, and that may help just as much. And the first chow opens the hand, which costs the tai for a closed hand.
 
 **The rule to start from** is a new bot, `BalancedChowBot`: chow only if the hand is worth at least 1.5 more afterwards,
-so a full step closer (worth 2) without losing a tai. In the practice hands that was about one chow per hand, and it
-brought +1.65 chips per hand (both added up over the 4 players). Without the limit it was 2.5 chows for only +0.81.
+so a full step closer (worth 2) without losing a tai. In the balanced bots' practice hands that was about one chow per hand,
+and it brought +1.65 chips per hand (both added up over the 4 players). Without the limit it was 2.5 chows for only +0.81.
+
+The rule fits the network too. The chows it picks would bring the network +2.39 ± 1.25 chips each, which makes +0.47 ± 0.28
+chips per hand for one player, if every chow is counted on its own. In a real match over 4,000 practice deals, the network
+with this rule beat itself without chows by **+0.23 ± 0.14 chips per hand**. So chowing helps even before any training, and
+the training starts from there.
 
 **Does the network know what to throw after a chow?** It has never seen one. In 250 practice hands with chows, the
 round 2 bot chose the balanced bot's tile just as often as without a chow (71% to 75%), and it rarely threw a really bad
