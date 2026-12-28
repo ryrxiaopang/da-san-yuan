@@ -110,7 +110,14 @@ and it brought +1.65 chips per hand (both added up over the 4 players). Without 
 The rule fits the network too. The chows it picks would bring the network +2.39 ± 1.25 chips each, which makes +0.47 ± 0.28
 chips per hand for one player, if every chow is counted on its own. In a real match over 4,000 practice deals, the network
 with this rule beat itself without chows by **+0.23 ± 0.14 chips per hand**. So chowing helps even before any training, and
-the training starts from there.
+the training starts from there. For the balanced bot the rule brings even more, **+0.33 ± 0.12** over 4,000 practice deals:
+`balanced_chow` is now our strongest rule-based bot.
+
+**Both better rules together** (the balanced bot's rule for pongs and kongs instead of GreedyBot's, and this rule for chows)
+make the round 2 bot **+0.57 ± 0.20 chips per hand** stronger than it is now, over 4,000 practice deals and without any
+training. For comparison: the whole second round of PPO brought +0.09 to +0.22. So until the training is done, a round 2 bot
+with these two rules is the best bot we have. To make one, save a copy of its file with two entries changed:
+`torch.save(dict(torch.load("runs/r2_s0.pt"), claim_rule="balanced", chow_rule="balanced"), "runs/r2_s0_both_rules.pt")`.
 
 **Does the network know what to throw after a chow?** It has never seen one. In 250 practice hands with chows, the
 round 2 bot chose the balanced bot's tile just as often as without a chow (71% to 75%), and it rarely threw a really bad
@@ -129,6 +136,8 @@ tile (3% with one chow, 5% with more, against 1%). So it needs no extra lessons 
   rule's chows. Seeing all three tiles of the run helped a bit (55%), a second layer helped more (65%). A third layer, more
   weights or other extra inputs brought nothing on top. The same test on the pong/kong head showed no gain from a second
   layer, so that one stays as it was.
+- *The bots at the training table stay the same three as before* (balanced, high tai, defensive), although
+  `balanced_chow` is stronger. One change at a time. It is a good candidate for later, also because people chow a lot.
 - *Finished when* (the same rule as for pongs and kongs): the new bot beats its parent over 10,000 deals on 3 seeds. A
   control run gets the same extra training without chows, so we can tell "chows help" from "just more training".
 

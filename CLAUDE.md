@@ -166,7 +166,8 @@ The old Rust project lives on the `old` branch.
   - `balanced_discards`: balanced discards with GreedyBot's rules for everything else. The teacher for
     the balanced clone, because our networks also only decide discards.
   - `balanced_chow`: balanced, plus chows that make the hand worth at least 1.5 more: a full step closer without
-    losing a tai. That is the chow rule the network starts from.
+    losing a tai. That is the chow rule the network starts from. Beats `balanced` by +0.33 ± 0.12 chips per hand (4,000
+    practice deals), so it is our strongest rule-based bot.
   - Tune them on walls from 7,000,000, never on the evaluation walls (5,000,000 up).
 
 ## Conventions
