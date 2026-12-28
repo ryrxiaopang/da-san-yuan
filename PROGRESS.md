@@ -75,6 +75,33 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 
 ## Log
 
+### 2026-12-28: Does it ever pay to pass on a win? Almost never (branch `learn-chow`)
+
+**Why.** Winning is the last claim that still follows a fixed rule (always win). Before building anything for it, I measured
+how much there is to gain. Four copies of the best round 2 bot (`r2_selfplay_s0`, with the better pong/kong and chow rules)
+played 6,000 practice hands. At each of the 5,867 wins on offer, the hand was finished both ways on the same wall: winning
+now, and passing, then winning at the next chance.
+
+| Win on offer | Times | Win now | Passing brings |
+|---|---|---|---|
+| 1 tai | 1,356 | +4.4 | **−4.3 ± 1.0** |
+| 2 tai | 1,857 | +8.8 | **−7.4 ± 0.7** |
+| 3 tai | 1,138 | +17.9 | **−11.4 ± 1.2** |
+| 4 tai | 585 | +35.6 | **−24.2 ± 2.4** |
+| 5 tai | 931 | +71.3 | **−43.1 ± 2.8** |
+
+After passing, the bot still wins the hand only 45% of the time, and mostly with the same tai. Even with more than 60 tiles
+left, passing on 1 tai costs 2.0 ± 1.8 chips.
+
+**One exception:** a closed hand that draws its own 1-tai win (95 times). Passing brought **+10.6 ± 7.0** there. Those hands are
+nearly a ping hu: four runs and a plain pair, but the last tile filled a gap, so only 1 tai counts. If the hand is played on, it
+can still win with 5 tai. I found this group by looking at many small groups, so the true gain may well be smaller.
+
+**What it means:** training the network on wins isn't worth it for now. The exception comes up in 1 or 2 of 100 hands, which makes
+about +0.04 chips per hand. The better pong/kong and chow rules brought +0.57 together. If we ever want it, one small fixed
+rule for that kind of hand is enough. (Measured with a one-off script that isn't in the repo. A bot that builds bigger hands on
+purpose after passing could gain a bit more than this test shows.)
+
 ### 2026-12-28: The network can decide chows too (branch `learn-chow`)
 
 **Why.** Step 4 of the roadmap. Until now none of our bots ever chowed. This is the code, its tests and some small
