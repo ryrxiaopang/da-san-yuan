@@ -141,6 +141,8 @@ The old Rust project lives on the `old` branch.
   with a 95% CI over deals. Deals start at wall number 5,000,000 (never a
   training or BC test hand). Dealer = deal % 4, round wind = (deal // 4) % 4.
   "Level with" a baseline means the CI includes 0.
+  On the PC with the graphics card 10,000 deals take 1 to 2 minutes (margin about ±0.15). Use 100,000 for close
+  calls (±0.05).
 - **No human game data.** All training data comes from bots.
 - **Rules:** RULES.md is the rulebook (min 1 tai, max 5, payment table, draw at
   15 live tiles, no instant kong/animal payments).
