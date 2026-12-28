@@ -73,7 +73,8 @@ Round 2 (300 more rounds from those bots, 2026-12-28) gained only +0.09 to +0.22
 table did not help: self-play only was at least as good and faster. **Best bot: `runs/r2_selfplay_s0.pt`, +0.69 vs the
 balanced bot.** Checks during training (2,000 deals) are only for spotting broken runs; quote 10,000-deal scores.
 Pong and kong (2026-12-28, step 3 of the roadmap): the code for letting the network decide them is ready and
-tested (`ml/decisions.py`, `tools/make_claim_clone.py`); the training runs come next. Details in PROGRESS.md.
+tested (`ml/decisions.py`, `tools/make_claim_clone.py`). The training runs wait until PPO has been tuned on discards
+(KL penalty, exploration, reward scaling; since 2026-12-29, branch `ppo-tuning`). Details in PROGRESS.md.
 The old Rust project lives on the `old` branch.
 
 ## Decisions already made
@@ -326,7 +327,8 @@ PPO round 2, carrying on from an earlier PPO bot with the critic it trained (abo
 ```bash
 python ml/train_ppo.py --resume --init runs/bppo_s0.pt --critic runs/balanced_clone/clone_with_critic.pt --critic-head runs/bppo_s0_resume.pt --baseline critic --gae-lambda 0.5 --kl-weight 0.005 --iterations 300 --seed 13 --workers 14 --check-every 100 --check-vs balanced --out runs/r2_selfplay_s0.pt
 ```
-Pong and kong (first the copy of a fixed rule, about 70 minutes; then PPO on discards and claims, about 80 minutes per seed):
+Pong and kong (first the copy of a fixed rule, about 70 minutes; then PPO on discards and claims, about 80 minutes per seed).
+If PPO uses another `--temperature` than 5, give the copy tool the same one:
 ```bash
 python tools/make_claim_clone.py --parent runs/r2_selfplay_s0.pt --critic runs/balanced_clone/clone_with_critic.pt --out runs/claims --workers 14
 python ml/train_ppo.py --resume --init runs/claims/clone.pt --critic runs/balanced_clone/clone_with_critic.pt --critic-head runs/claims/critic_head.pt --baseline critic --gae-lambda 0.5 --kl-weight 0.005 --claim-lr 2e-4 --iterations 300 --seed 21 --workers 14 --check-every 100 --check-vs net:runs/claims/parent_rule.pt --out runs/claims_s0.pt
