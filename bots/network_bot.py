@@ -69,20 +69,19 @@ class NetworkBot:
         """The network's favourite among the allowed answers (or the fixed rule's, see the top of this file)."""
         if question.is_claim() and self.claim_rule is not None:
             return rule_choice(self.claim_rule, view, question)
-        state, _ = encode(view)                       # [None] = a batch of one
-        return self.favourites(state[None].float(), torch.tensor([question.allowed]),
-                               torch.tensor([question.tile]), torch.tensor([question.giver]))[0]
+        state, _ = encode(view)
+        batch = (state.float(), torch.tensor(question.allowed), torch.tensor(question.tile), torch.tensor(question.giver))
+        return int(self.favourites(*(x[None].to(self.device) for x in batch)))      # [None] = a batch of one
 
     def favourites(self, states, allowed, tiles, givers):
-        """The network's favourite answer to each of N questions, as a list of choices (ml/decisions.py).
-        states [N, 49, 34], allowed [N, 37], tiles [N] and givers [N]: tensors on the CPU or the graphics card."""
-        states, allowed = states.to(self.device), allowed.to(self.device)
+        """The network's favourite answer (a choice, see ml/decisions.py) to each of N questions.
+        states [N, 49, 34], allowed [N, 37], tiles [N], givers [N]: tensors on the network's device."""
         with torch.no_grad():                         # we're only using the network, not training it
             if self.claims == "network":
-                scores = self.model.all_scores(states, allowed, tiles.to(self.device), givers.to(self.device))
+                scores = self.model.all_scores(states, allowed, tiles, givers)
             else:                                     # only asked for discards: 34 choices are enough
                 scores = self.model(states, allowed[:, :NUM_TILE_TYPES])
-        return scores.argmax(dim=1).tolist()
+        return scores.argmax(dim=1)
 
     def agreement(self):
         """Share of discards where the network threw the same tile GreedyBot would have."""

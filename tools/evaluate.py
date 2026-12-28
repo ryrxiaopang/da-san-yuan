@@ -121,19 +121,17 @@ class Networks:
     def answer(self, batch):
         """Answer a batch of questions from the tables (the columns are listed in ml/tables.py)."""
         import torch
-        from ml.packed import NUM_BYTES, unpack_states
-        states = torch.frombuffer(bytearray(batch["states"]), dtype=torch.uint8).view(-1, NUM_BYTES + 1)
-        allowed = torch.frombuffer(bytearray(batch["allowed"]), dtype=torch.bool).view(len(states), -1)
-        network, tile, giver, rule = (torch.tensor(batch[name]) for name in ("network", "tile", "giver", "rule"))
-        choices = torch.zeros(len(states), dtype=torch.long)
+        from ml.packed import questions_as_tensors, unpack_states
+        q = questions_as_tensors(batch, self.device)
+        choices = torch.zeros_like(q["hand"])
         for number, bot in enumerate(self.bots):
-            mine = network == number
+            mine = q["network"] == number
             if mine.any():
                 # half(): rounded like the grid of encode(), so that a bot plays exactly as it does at a real table.
-                grid = unpack_states(states[mine].to(self.device)).half().float()
-                choices[mine] = torch.tensor(bot.favourites(grid, allowed[mine], tile[mine], giver[mine]))
-        self.discards += (rule >= 0).sum().item()
-        self.same_as_greedy += (rule == choices).sum().item()
+                grid = unpack_states(q["states"][mine]).half().float()
+                choices[mine] = bot.favourites(grid, q["allowed"][mine], q["tile"][mine], q["giver"][mine])
+        self.discards += (q["rule"] >= 0).sum().item()
+        self.same_as_greedy += (q["rule"] == choices).sum().item()
         return choices.tolist()
 
 
