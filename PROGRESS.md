@@ -19,8 +19,8 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 | Task | Status |
 |---|---|
 | The network can answer "pass, pong or kong?" (claim head), in self-play, PPO and at the table | Done: `ml/decisions.py`, `ml/model.py` |
-| Copy a fixed pong/kong rule first, so PPO starts from the level we have (`tools/make_claim_clone.py`) | Code done and tested on tiny data; the real run is next |
-| Short check run of PPO on discards + claims (60 rounds) | Waiting for the PC |
+| Copy a fixed pong/kong rule first, so PPO starts from the level we have (`tools/make_claim_clone.py`) | Code done and tested on tiny data. On hold since 29 Dec: PPO is tuned on discards first (see below) |
+| Short check run of PPO on discards + claims (60 rounds) | After the copy |
 | Long runs, 3 seeds, then 10,000-deal tests against the parent and against its own fixed-rule version | After the check run |
 | Control: the same training with the fixed rule | After the long runs |
 
@@ -75,6 +75,33 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 
 ## Log
 
+### 2026-12-29: Pongs and kongs wait for the tuning of PPO (branch `learn-pong-kong`)
+
+**On hold.** xiaopang decided that PPO is tuned on discards first (KL penalty, exploration, reward scaling; branch
+`ppo-tuning`). Pongs, kongs and later chows are trained after that. This order makes sense: the pong/kong training
+starts from the best discard bot and uses the same PPO settings, and the tuning may change both. The copy step had
+only just started and was stopped, so nothing is lost. It has to run again from the new best bot, with a new `--out`
+folder (the tool skips steps whose result is already in the folder).
+
+**Two small changes while waiting**
+- *The copy tool knows the temperature* (`tools/make_claim_clone.py --temperature`, default 5). The copy is meant to try
+  another answer 10% of the time during PPO, but that only works out for the temperature it was made for: used at
+  temperature 3, the same copy would try another answer only 2.5% of the time, and at temperature 8 it would be 20%.
+  So if the tuning picks another temperature, the copy step gets the same one.
+- *A calmer test for "training carries on exactly after a power cut"* (`ml/test_ppo.py`). It failed once by chance during
+  the tuning. Carrying on works exactly right: on the processor, a run that is cut and resumed ends up equal to
+  one in one go, down to the last digit. The graphics card adds numbers up in a slightly different order every time, and
+  the old limit (0.00001 per weight) was too close to that rounding. The test now compares the gap between the two
+  networks with the way they moved during the training, and allows 1%. Checked with mistakes made on purpose:
+
+  | What goes wrong | Gap, as a share of the way moved |
+  |---|---|
+  | Nothing (processor) | 0 |
+  | Only rounding-sized noise, as on the graphics card | at most 0.6% |
+  | The critic's progress is forgotten | 4% to 7% |
+  | Adam's memory is forgotten (the optimizer keeps running averages of the past steps) | 27% to 78% |
+  | The random numbers start again | 49% to 70% |
+  | The same deals are played again | 50% to 59% |
 ### 2026-12-28: Does it ever pay to pass on a win? Almost never (branch `learn-chow`)
 
 **Why.** Winning is the last claim that still follows a fixed rule (always win). Before building anything for it, I measured
