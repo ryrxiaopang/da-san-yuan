@@ -6,6 +6,16 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 
 ## Tasks by week
 
+### Learned pongs and kongs (from 2026-12-28): step 3 of the roadmap
+
+| Task | Status |
+|---|---|
+| The network can answer "pass, pong or kong?" (claim head), in self-play, PPO and at the table | Done: `ml/decisions.py`, `ml/model.py` |
+| Copy a fixed pong/kong rule first, so PPO starts from the level we have (`tools/make_claim_clone.py`) | Code done and tested on tiny data. On hold since 29 Dec: PPO is tuned on discards first (see below) |
+| Short check run of PPO on discards + claims (60 rounds) | After the copy |
+| Long runs, 3 seeds, then 10,000-deal tests against the parent and against its own fixed-rule version | After the check run |
+| Control: the same training with the fixed rule | After the long runs |
+
 ### Clone of the balanced bot (from 2026-12-23): a stronger start for RL
 
 | Task | Status |
@@ -56,6 +66,116 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 | Save the work on a branch + PR, update docs for teammates | Done: branch `week1-clone` |
 
 ## Log
+
+### 2026-12-29: Pongs and kongs wait for the tuning of PPO (branch `learn-pong-kong`)
+
+**On hold.** xiaopang decided that PPO is tuned on discards first (KL penalty, exploration, reward scaling; branch
+`ppo-tuning`). Pongs, kongs and later chows are trained after that. This order makes sense: the pong/kong training
+starts from the best discard bot and uses the same PPO settings, and the tuning may change both. The copy step had
+only just started and was stopped, so nothing is lost. It has to run again from the new best bot, with a new `--out`
+folder (the tool skips steps whose result is already in the folder).
+
+**Two small changes while waiting**
+- *The copy tool knows the temperature* (`tools/make_claim_clone.py --temperature`, default 5). The copy is meant to try
+  another answer 10% of the time during PPO, but that only works out for the temperature it was made for: used at
+  temperature 3, the same copy would try another answer only 2.5% of the time, and at temperature 8 it would be 20%.
+  So if the tuning picks another temperature, the copy step gets the same one.
+- *A calmer test for "training carries on exactly after a power cut"* (`ml/test_ppo.py`). It failed once by chance during
+  the tuning. Carrying on works exactly right: on the processor, a run that is cut and resumed ends up equal to
+  one in one go, down to the last digit. The graphics card adds numbers up in a slightly different order every time, and
+  the old limit (0.00001 per weight) was too close to that rounding. The test now compares the gap between the two
+  networks with the way they moved during the training, and allows 1%. Checked with mistakes made on purpose:
+
+  | What goes wrong | Gap, as a share of the way moved |
+  |---|---|
+  | Nothing (processor) | 0 |
+  | Only rounding-sized noise, as on the graphics card | at most 0.6% |
+  | The critic's progress is forgotten | 4% to 7% |
+  | Adam's memory is forgotten (the optimizer keeps running averages of the past steps) | 27% to 78% |
+  | The random numbers start again | 49% to 70% |
+  | The same deals are played again | 50% to 59% |
+
+### 2026-12-28: The network can decide pongs and kongs (branch `learn-pong-kong`)
+
+**Why.** Until now the network only chose which tile to throw. Pongs and kongs followed GreedyBot's fixed rule:
+take the tile if it scores tai or brings the hand closer to winning. Step 3 of the roadmap (22 Dec) hands those
+decisions to the network. Winning (always) and chow (never) stay fixed, so one thing changes at a time.
+
+**How the decision works.** Nothing changes in what the network sees. It gets a third small part (a *head*), next
+to the ones for discards and for the critic. Whenever a pong or kong is possible, it is asked one question about one
+tile: "pass, pong or kong?". The head looks at four things: what the network knows about that tile, a summary of the
+whole table, the summary the discard part uses, and who the tile comes from. It gives 3 scores, answers that aren't
+allowed are masked, and the highest score wins. Kongs on my own turn are asked first, one tile at a time, then the
+discard follows. The head has 67,000 weights; the network is now 1.92M (limit: 2M). The code is in `ml/decisions.py`,
+and self-play and the bot at the table both use it, so training and real games ask exactly the same questions.
+
+**Training in two steps**, the same idea as for the discards:
+1. *Copy a fixed rule* (`tools/make_claim_clone.py`). Only the new head is trained, the rest is frozen, so the
+   discards stay exactly those of the parent (the best discard bot). An untrained head would pong at random,
+   and PPO would first have to climb back to where we already are.
+2. *PPO* (`ml/train_ppo.py`) then improves discards and claims together. An answer to a pong question is one more
+   row in the batch, learned from in the same way: same clip, same pull to the starting network, same critic.
+
+**Choices made** (all easy to change later):
+- *Which rule to copy, GreedyBot's or the balanced bot's?* The tool lets the parent play 10,000 deals with
+  each and copies the better one. The balanced bot's own rule may well be better: the full balanced bot beats
+  GreedyBot by about 1.0, but with GreedyBot's claims only by about 0.7. The table below points the same way.
+- *The copy tries another answer about 10% of the time* during training. A copy that is always sure would never
+  see what happens after the other answer, so PPO couldn't learn anything.
+- *GAE lambda for claims* (how much of what happens later counts when a pong is judged) is measured with the
+  method used for the discards on 22 Dec, now `tools/compare_baselines.py --claims`.
+- *The new head learns 4 times faster than the rest* (`--claim-lr 2e-4`, the rest stays at 5e-5). Only about 1 row in 10
+  is a pong/kong question, so at the same rate the head would learn more slowly than the discards do.
+- *The network only plays against copies of itself.* First the plan had the balanced, high-tai and defensive bots at the
+  training table in half the games, as in round 2. The round 2 tests (next entry) then showed that they don't help: plain
+  self-play did at least as well and needs a bit over half the time. So they were left out before the first run started.
+- *The parent* is the round 2 bot with the best test scores. That will be `r2_selfplay_s0`.
+- *Fair comparison:* a trained network also plays against itself with the fixed rule (`net-rule:FILE`), which shows
+  what its own pongs and kongs bring. A control run trains the discards alone for the same number of rounds, so we
+  can tell "better pongs" from "just more training".
+- *Finished when* (rule from the roadmap): the new bot beats its parent over 10,000 deals on 3 seeds.
+
+**Checks so far** (all small, because the PC was busy with the round 2 training)
+- Without a claim head nothing changed: old and new code gave exactly the same hands, chips, critic and network
+  weights after one PPO round.
+- Self-play with almost no randomness plays exactly the same hands as 4 bots at a table.
+- When a test pays the network to pong, PPO learns to pong; when it is paid to pass, it passes, and its discards
+  hardly move.
+- A pong/kong question comes up about 5 times per hand (all 4 players together), next to about 46 discards.
+- Trained on only 6,000 hands of the round 2 bot, the new head gives the same answer as GreedyBot's rule in 96.5% of new
+  questions, and as the balanced bot's rule in 93.2%. The real run uses 80,000 hands.
+- GreedyBot's rule takes 69% of the tiles on offer, the balanced bot's rule 57%. They agree on 84% of the questions.
+- Rehearsal: every command of the training plan ran once in a tiny version on the graphics card, through
+  `tools/run_queue.py`, without errors.
+
+**Which pongs pay?** (`tools/analyze_claims.py`, the round 2 bot `r2_s0` with GreedyBot's rule, 2,500 hands, 11,817
+questions). Every question was played to the end both ways on the same wall, taking the tile and passing.
+"Worth" = my chips after taking minus my chips after passing.
+
+| Situation | Per 100 hands | GreedyBot's rule takes it | Balanced bot's rule | Worth (chips) |
+|---|---|---|---|---|
+| Pong of a dragon, my wind or the round wind | 72 | 100% | 88% | **+3.35 ± 1.32** |
+| Pong of another wind | 35 | 76% | 61% | −0.62 ± 1.80 |
+| Pong of a 1 or 9 | 84 | 71% | 60% | +0.31 ± 1.14 |
+| Pong of a 2 to 8 | 224 | 61% | 53% | −0.51 ± 0.70 |
+| Pong that brings the hand closer | 286 | 100% | 85% | **+1.77 ± 0.63** |
+| Pong that doesn't | 130 | 8% | 9% | **−2.88 ± 0.93** |
+| Pong with a hand that is still closed | 294 | 69% | 55% | **−0.91 ± 0.61** |
+| Pong with a hand that is already open | 122 | 76% | 78% | **+3.27 ± 0.99** |
+| Pong of a tile I already hold three of | 29 | 31% (pong or kong) | 11% (pong or kong) | **−2.35 ± 2.05** |
+| Kong of a tile I already hold three of | 29 | 31% (pong or kong) | 11% (pong or kong) | **−2.75 ± 2.05** |
+| My own kong, four in hand | 9 | 100% | 71% | +1.80 ± 3.06 |
+| My own kong, fourth tile of my pong | 19 | 100% | 81% | +0.39 ± 1.88 |
+
+- Compared with never taking anything, GreedyBot's rule brings +1.27 ± 0.48 chips per hand and the balanced bot's rule
+  +1.55 ± 0.44. The balanced rule is better by **+0.28 ± 0.22**. So our bots have been playing with the weaker of the two
+  rules, and switching could already help before any training. The 10,000-deal match in `make_claim_clone.py` checks this.
+- What costs chips is opening a closed hand too easily, and breaking up a set of three. What pays is a tile that scores tai,
+  and speeding up a hand that is already open. The fixed rules only see part of this, so there is something to learn.
+- An example from real self-play (found with the chip estimates of `discard-values`, PR 12): the closed hand
+  4577p 234557789s is close to a ping hu worth 5 tai. GreedyBot's rule pongs a 7p or a 5s, because then the hand is ready
+  at once. But that open hand has no tai at all, so it isn't even allowed to win. The balanced bot's rule passes. The
+  report of `tools/analyze_claims.py` now has a line for such pongs, so we'll see whether the network learns to avoid them.
 
 ### 2026-12-28: PPO round 2: a smaller gain, and style bots at the table don't help (branch `ppo-from-balanced`)
 

@@ -43,7 +43,8 @@ Safety rope (clone only): --kl-weight adds a penalty for drifting away from the 
     probabilities less extreme. Its favourite tile stays the same, and the bot
     always throws its favourite when it plays for real (NetworkBot).
 
-Wins, kongs and pongs follow GreedyBot's fixed rules; the network only decides discards.
+Wins, kongs and pongs follow GreedyBot's fixed rules; the network only decides discards. (The
+self-play below can also ask a network with a claim head about pongs and kongs: ml/train_ppo.py does.)
 """
 
 import argparse
@@ -51,15 +52,17 @@ import json
 import multiprocessing
 import os
 import sys
+import threading
 import time
 
 import torch
 import torch.nn.functional as F
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from bots.greedy_bot import GreedyBot                      # noqa: E402
-from engine.game import WIN, Action, Game                  # noqa: E402
+from engine.game import Game                               # noqa: E402
+from engine.tiles import NUM_TILE_TYPES                    # noqa: E402
 from engine.view import view_for                           # noqa: E402
+from ml.decisions import fixed_move, move, questions, rule_choice  # noqa: E402
 from ml.encode import NUM_PLANES, encode                   # noqa: E402
 from ml.model import VALUE_SCALE, build_model, load_model  # noqa: E402
 from ml.packed import pack_states, unpack_states           # noqa: E402
@@ -69,65 +72,81 @@ FIRST_TRAIN_DEAL = 10_000_000      # training walls: never used for cloning, che
 FIRST_CHECK_DEAL = 6_000_000       # walls for the checks during training (final test: 5,000,000)
 
 
+def choice_scores(network, rows):
+    """The network's scores for some rows of self-play: one per choice in rows["masks"]. That is 34 tiles,
+    or all 37 choices of ml/decisions.py if the rows also hold pong/kong questions."""
+    states = unpack_states(rows["states"])
+    if "tile" in rows:
+        return network.all_scores(states, rows["masks"], rows["tile"], rows["giver"])
+    return network(states, rows["masks"])
+
+
 # ---------------------------------------------------------------------------
 # Step 1: play. Worker processes run the games; the main process runs the network.
 # ---------------------------------------------------------------------------
-def fixed_rule_action(view, rules):
-    """The move if GreedyBot's fixed rules decide it, or None if it's a discard (network's job)."""
-    if WIN in view.legal:
-        return WIN
-    if view.phase == "turn":
-        kongs = [a for a in view.legal if a.kind == "kong"]
-        return kongs[0] if kongs else None
-    return rules.choose_action(view)
-
-
-def advance(game, rules, opponents=None):
-    """Play the fixed-rule moves until the network must discard. Returns that seat's
-    view, or None if the hand is over. opponents: {seat: bot} for seats played by a
-    rule-based bot instead of the network (that bot makes all of its seat's moves)."""
+def advance(game, rule, opponents=None, ask_claims=False):
+    """Play on until the network has to answer something. Returns (that seat's view, its
+    questions, see ml/decisions.py), or None if the hand is over.
+    ask_claims: False = the bot `rule` answers the pong/kong questions, the network only discards.
+    opponents: {seat: bot} for seats played by a rule-based bot instead of the network
+    (that bot makes all of its seat's moves)."""
     while not game.is_over():
         seat = game.to_act()
         view = view_for(game, seat)
         if opponents and seat in opponents:
             game.apply(seat, opponents[seat].choose_action(view))
             continue
-        action = fixed_rule_action(view, rules)
+        action = fixed_move(view)
+        todo = questions(view) if action is None else []
+        while action is None and todo[0].is_claim() and not ask_claims:
+            action = move(view, todo[0], rule_choice(rule, view, todo[0]))
+            todo = todo[1:]
         if action is None:
-            return view
+            return view, todo
         game.apply(seat, action)
     return None
 
 
 def play_worker(conn):
-    """One CPU core. Gets a list of (game number, deal, seats), plays those games side by side,
-    asks the main process for all the discards at once, and finally sends the chips.
-    seats: None (the network in all 4 seats) or 4 names, "net" or an opponent bot's name."""
+    """One CPU core. Gets (games to play, ask_claims, name of the bot with the fixed pong/kong rule).
+    Plays those games side by side: sends the main process one question per game, all at once, and
+    gets the answers back. When every game is over it sends the chips.
+    A game to play is (game number, deal, seats). seats: None (the network in all 4 seats) or 4 names,
+    "net" or an opponent bot's name."""
     from tools.evaluate import make_bot
-    torch.set_num_threads(1)
-    rules = GreedyBot()
-    bots = {}                                                  # one copy of each opponent bot per worker
-    while (jobs := conn.recv()) is not None:
-        games = {number: Game(**deal_setup(deal)) for number, deal, _ in jobs}
-        opponents = {}
-        for number, _, seats in jobs:
-            opponents[number] = {}
-            for seat, name in enumerate(seats or []):
-                if name != "net":
-                    bots.setdefault(name, make_bot(name, None))
-                    opponents[number][seat] = bots[name]
-        waiting = {number: advance(game, rules, opponents[number]) for number, game in games.items()}
+    if threading.current_thread() is threading.main_thread():  # its own process, not SelfPlay(workers=0)
+        torch.set_num_threads(1)
+    bots = {}                                                  # one copy of each rule-based bot per worker
+
+    def bot(name):
+        if name not in bots:
+            bots[name] = make_bot(name, None)
+        return bots[name]
+
+    while (job := conn.recv()) is not None:
+        to_play, ask_claims, rule_name = job
+        rule = bot(rule_name)
+        games = {number: Game(**deal_setup(deal)) for number, deal, _ in to_play}
+        opponents = {number: {seat: bot(name) for seat, name in enumerate(seats or []) if name != "net"}
+                     for number, _, seats in to_play}
+        waiting = {number: advance(game, rule, opponents[number], ask_claims) for number, game in games.items()}
         while True:
-            waiting = {number: view for number, view in waiting.items() if view is not None}
+            waiting = {number: w for number, w in waiting.items() if w is not None}
             if not waiting:
                 break
-            grids = [encode(view) for view in waiting.values()]
-            conn.send((pack_states(torch.stack([state for state, _ in grids])).numpy(),
-                       torch.stack([mask for _, mask in grids]).numpy(),
-                       list(waiting), [view.seat for view in waiting.values()]))
-            for (number, view), tile in zip(waiting.items(), conn.recv()):
-                games[number].apply(view.seat, Action("discard", tile))
-                waiting[number] = advance(games[number], rules, opponents[number])
+            asked = [(number, view, todo[0]) for number, (view, todo) in waiting.items()]
+            conn.send((pack_states(torch.stack([encode(view)[0] for _, view, _ in asked])).numpy(),
+                       torch.tensor([q.allowed for _, _, q in asked]).numpy(),
+                       [number for number, _, _ in asked], [view.seat for _, view, _ in asked],
+                       [q.tile for _, _, q in asked], [q.giver for _, _, q in asked],
+                       [rule_choice(rule, view, q) if q.is_claim() else -1 for _, view, q in asked]))
+            for (number, view, question), choice in zip(asked, conn.recv()):
+                action = move(view, question, choice)
+                if action is None:                             # "no kong": on to this seat's next question
+                    waiting[number] = (view, waiting[number][1][1:])
+                else:
+                    games[number].apply(view.seat, action)
+                    waiting[number] = advance(games[number], rule, opponents[number], ask_claims)
         conn.send({number: game.result.deltas for number, game in games.items()})
 
 
@@ -135,27 +154,41 @@ class SelfPlay:
     """Plays many hands at once with the current network in all 4 seats."""
 
     def __init__(self, workers):
-        self.conns, self.processes = [], []
-        for _ in range(workers):
+        """workers: CPU cores to use, one process each. 0 = play inside this process: slower, but it
+        needs only one copy of PyTorch in memory (for tests and small trials)."""
+        self.conns, self.helpers = [], []
+        for _ in range(max(workers, 1)):
             ours, theirs = multiprocessing.Pipe()
-            process = multiprocessing.Process(target=play_worker, args=(theirs,), daemon=True)
-            process.start()
+            kind = multiprocessing.Process if workers else threading.Thread
+            helper = kind(target=play_worker, args=(theirs,), daemon=True)
+            helper.start()
             self.conns.append(ours)
-            self.processes.append(process)
+            self.helpers.append(helper)
 
-    def play(self, model, deals, repeats, temperature, device, seats=None):
-        """Returns one row per discard: states (packed), masks, actions, game, seat;
+    def play(self, model, deals, repeats, temperature, device, seats=None, claims=None, claim_rule="greedy",
+             surprise=0.0):
+        """Returns one row per answer of the network: states (packed), masks, actions, game, seat;
         and chips [deals * repeats, 4]. Game number = deal index * repeats + repeat.
         seats: optional {game number: 4 names} to put opponent bots in some seats
-        (see play_worker); rows only come from the network's seats."""
+        (see play_worker); rows only come from the network's seats.
+
+        claims: who answers the pong/kong questions?
+            None       the fixed rule of the bot `claim_rule`. The network only discards, one row per discard
+            "rule"     that fixed rule too, but its questions and answers also become rows, so that
+                       a network can learn to copy them (tools/make_claim_clone.py). A share of the
+                       questions, `surprise`, gets a random answer instead, so that the rows also
+                       show what the rule says in spots it would never get into by itself
+            "network"  the network itself (it needs a claim head)
+        With "rule" and "network", masks and actions cover all 37 choices of ml/decisions.py, and the
+        rows also have tile, giver, and rule (what the fixed rule would answer; -1 for a discard)."""
         seats = seats or {}
         jobs = [(d * repeats + r, deal, seats.get(d * repeats + r))
                 for d, deal in enumerate(deals) for r in range(repeats)]
         active = []
         for i, conn in enumerate(self.conns):
-            conn.send(jobs[i::len(self.conns)])
+            conn.send((jobs[i::len(self.conns)], claims is not None, claim_rule))
             active.append(conn)
-        rows = {"states": [], "masks": [], "actions": [], "game": [], "seat": []}
+        rows = {}
         chips = torch.zeros(len(jobs), 4)
         while active:
             messages = [(conn, conn.recv()) for conn in active]
@@ -167,27 +200,40 @@ class SelfPlay:
             asks = [(conn, m) for conn, m in messages if not isinstance(m, dict)]
             if not asks:
                 continue
-            states = torch.cat([torch.from_numpy(m[0]) for _, m in asks]).to(device)
-            masks = torch.cat([torch.from_numpy(m[1]) for _, m in asks]).to(device)
+            batch = {"states": torch.cat([torch.from_numpy(m[0]) for _, m in asks]),
+                     "masks": torch.cat([torch.from_numpy(m[1]) for _, m in asks])}
+            for i, name in enumerate(("game", "seat", "tile", "giver", "rule"), start=2):
+                batch[name] = torch.tensor([x for _, m in asks for x in m[i]])
+            batch = {name: column.to(device) for name, column in batch.items()}
+            if claims is None:                                 # only discards: 34 choices are enough
+                batch["masks"] = batch["masks"][:, :NUM_TILE_TYPES]
+                del batch["tile"], batch["giver"], batch["rule"]
             with torch.no_grad():
-                probs = torch.softmax(model(unpack_states(states), masks) / temperature, dim=1)
-            actions = torch.multinomial(probs, 1)[:, 0]        # pick a tile at random, by probability
-            tiles, start = actions.tolist(), 0
+                if claims == "rule":                           # the network only throws tiles
+                    scores = model(unpack_states(batch["states"]), batch["masks"][:, :NUM_TILE_TYPES])
+                else:
+                    scores = choice_scores(model, batch)
+                probs = torch.softmax(scores / temperature, dim=1)
+            actions = torch.multinomial(probs, 1)[:, 0]        # pick an answer at random, by probability
+            if claims == "rule":
+                random_answer = torch.multinomial(batch["masks"].float(), 1)[:, 0]
+                keep = torch.rand(len(actions), device=device) >= surprise
+                answer = torch.where(keep, batch["rule"], random_answer)
+                actions = torch.where(batch["rule"] >= 0, answer, actions)
+            batch["actions"] = actions
+            answers, start = actions.tolist(), 0
             for conn, m in asks:
-                conn.send(tiles[start:start + len(m[2])])
+                conn.send(answers[start:start + len(m[2])])
                 start += len(m[2])
-            rows["states"].append(states)
-            rows["masks"].append(masks)
-            rows["actions"].append(actions)
-            rows["game"].append(torch.tensor([g for _, m in asks for g in m[2]]))
-            rows["seat"].append(torch.tensor([s for _, m in asks for s in m[3]]))
-        return {k: torch.cat(v).to(device) for k, v in rows.items()}, chips.to(device)
+            for name, column in batch.items():
+                rows.setdefault(name, []).append(column)
+        return {name: torch.cat(columns) for name, columns in rows.items()}, chips.to(device)
 
     def close(self):
         for conn in self.conns:
             conn.send(None)
-        for process in self.processes:
-            process.join()
+        for helper in self.helpers:
+            helper.join()
 
 
 # ---------------------------------------------------------------------------
@@ -239,8 +285,9 @@ def reinforce_step(model, clone, optimizer, rows, returns, advantage, temperatur
 
 
 def critic_values(clone, rows, chunk=32768):
+    """The critic's guess (chips / VALUE_SCALE) for every row."""
     with torch.no_grad():
-        return torch.cat([clone.forward_with_value(unpack_states(s), m)[1]
+        return torch.cat([clone.forward_with_value(unpack_states(s), m[:, :NUM_TILE_TYPES])[1]
                           for s, m in zip(rows["states"].split(chunk), rows["masks"].split(chunk))])
 
 
