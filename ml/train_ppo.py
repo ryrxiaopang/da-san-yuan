@@ -161,6 +161,24 @@ def ppo_update(model, clone, optimizer, rows, advantage, temperature, epochs=3, 
     return stats
 
 
+def critic_summaries(critic, rows):
+    """What the value head gets to see for every row: the frozen body's summary of the table. The body never
+    changes, so it only has to look once: the guesses and the lesson below both use these summaries."""
+    seen = []
+    hook = critic.value_head.register_forward_pre_hook(lambda head, inputs: seen.append(inputs[0]))
+    critic_values(critic, rows)
+    hook.remove()
+    return torch.cat(seen)
+
+
+def train_value_head(head, optimizer, summaries, returns, minibatch=8192):
+    """The same lesson as train_critic, but from ready-made summaries (much faster)."""
+    for pick in torch.randperm(len(returns), device=returns.device).split(minibatch):
+        optimizer.zero_grad()
+        F.mse_loss(head(summaries[pick])[:, 0], returns[pick]).backward()
+        optimizer.step()
+
+
 def train_critic(clone, optimizer, rows, returns, minibatch=8192):
     """One pass over the batch for the value head only (the clone's body stays frozen)."""
     for pick in torch.randperm(len(returns), device=returns.device).split(minibatch):
@@ -330,11 +348,13 @@ def main(argv=None):
         if args.baseline == "deal":
             advantage = returns - same_deal_baseline(chips, args.repeats)[rows["game"], rows["seat"]] / VALUE_SCALE
         else:
-            values = critic_values(critic, rows)
+            summaries = critic_summaries(critic, rows)
+            with torch.no_grad():
+                values = critic.value_head(summaries)[:, 0]
             advantage = gae(rows, values, returns, args.gae_lambda)
             if claims and args.claim_lambda != args.gae_lambda:
                 advantage = torch.where(rows["rule"] >= 0, gae(rows, values, returns, args.claim_lambda), advantage)
-            train_critic(critic, critic_optimizer, rows, returns)    # after its guesses were used
+            train_value_head(critic.value_head, critic_optimizer, summaries, returns)    # after its guesses were used
         spread = advantage.std().item()
         advantage = scale_advantage(advantage, args.normalize_advantage, args.advantage_cap)
         stats = ppo_update(model, clone, optimizer, rows, advantage, args.temperature, args.epochs,
