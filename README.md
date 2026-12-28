@@ -10,7 +10,7 @@ A bot that learns Singapore mahjong: first by copying a rule-based greedy bot (b
 
 ```bash
 pip install -r requirements.txt
-python -m pytest engine bots ml tools -q   # should print "215 passed"
+python -m pytest engine bots ml tools -q   # should print "226 passed"
 ```
 
 To train on an NVIDIA GPU, install the CUDA build of PyTorch (see "GPU setup"
@@ -34,6 +34,12 @@ while not game.is_over():
     game.apply(seat, WIN if WIN in options else rng.choice(options))
 print(game.result)
 ```
+
+## Watch the training
+
+Double-click `live_view.bat` (or run `python tools/live_view.py`) and a page opens at http://localhost:8123. It shows
+charts of how the bot learns, and a mahjong table where its newest save plays practice hands: every step, and how strongly
+it favoured each tile. It only reads the training files, so it can stay open while training runs.
 
 ## Progress
 
