@@ -25,14 +25,17 @@ Always a fixed rule: win when allowed.
 
 It also counts how often its discard matches what GreedyBot would have thrown
 in the same spot (bot.agreement()), which is a direct check of behavioural cloning.
+
+favourites() answers many questions in one go. Matches (tools/evaluate.py) use it, because the network needs
+about as long for one question as for hundreds.
 """
 
 import torch
 
 from bots.greedy_bot import GreedyBot
 from bots.plan_bot import BalancedBot, BalancedChowBot
-from ml.decisions import (NUM_CHOICES, PASS_CHOICE, WITHOUT_CHOW, FixedRules, fixed_move, move, questions,
-                          rule_choice)
+from engine.tiles import NUM_TILE_TYPES
+from ml.decisions import PASS_CHOICE, WITHOUT_CHOW, FixedRules, fixed_move, move, questions, rule_choice
 from ml.encode import encode
 from ml.model import load_model
 
@@ -86,24 +89,23 @@ class NetworkBot:
         """The network's favourite among the allowed answers (or the fixed rules', see the top of this file)."""
         if question.is_claim() and self.claims != "network":
             return rule_choice(self.rules, view, question)
-        choice = self.network_answer(view, question)
+        state, _ = encode(view)
+        batch = (state.float(), torch.tensor(question.allowed), torch.tensor(question.tile), torch.tensor(question.giver))
+        choice = int(self.favourites(*(x[None].to(self.device) for x in batch)))    # [None] = a batch of one
         if choice == PASS_CHOICE and question.can_chow() and self.chows != "network":
             return rule_choice(self.rules, view, question)         # its own pongs and kongs, but a fixed chow rule
         return choice
 
-    def network_answer(self, view, question):
-        allowed = question.allowed[:NUM_CHOICES if self.chows == "network" else WITHOUT_CHOW]
-        if allowed.count(True) == 1:                  # nothing to choose
-            return allowed.index(True)
-        state, mask = encode(view)
-        state = state[None].float()                   # [None] = a batch of one
+    def favourites(self, states, allowed, tiles, givers):
+        """The network's favourite answer (a choice, see ml/decisions.py) to each of N questions.
+        states [N, 49, 34], allowed [N, 40], tiles [N], givers [N]: tensors on the network's device."""
         with torch.no_grad():                         # we're only using the network, not training it
-            if self.claims == "network":
-                scores = self.model.all_scores(state, torch.tensor([allowed]),
-                                               torch.tensor([question.tile]), torch.tensor([question.giver]))
-            else:
-                scores = self.model(state, mask[None])
-        return int(scores.argmax(dim=1))
+            if self.claims != "network":              # only asked for discards: 34 choices are enough
+                scores = self.model(states, allowed[:, :NUM_TILE_TYPES])
+            else:                                     # without the chows if it doesn't decide those
+                allowed = allowed if self.chows == "network" else allowed[:, :WITHOUT_CHOW]
+                scores = self.model.all_scores(states, allowed, tiles, givers)
+        return scores.argmax(dim=1)
 
     def agreement(self):
         """Share of discards where the network threw the same tile GreedyBot would have."""

@@ -7,7 +7,7 @@ Run:  python -m pytest engine -q
 import random
 
 from engine.scoring import is_winning_shape
-from engine.shanten import shanten, useful_tiles
+from engine.shanten import closer_to_winning, shanten, useful_tiles
 from engine.tiles import counts_of, full_set, parse_tiles
 
 
@@ -57,6 +57,24 @@ def test_one_draw_changes_shanten_by_at_most_one():
                 c[t] += 1
                 assert before - 1 <= shanten(c) <= before
                 c[t] -= 1
+
+
+def test_closer_to_winning_finds_the_same_tiles_as_trying_them_all():
+    """closer_to_winning takes a short cut. The slow way: add every tile in turn and look at the shanten."""
+    rng = random.Random(2)
+    playing = [t for t in full_set() if t < 34]
+    ends = [t for t in playing if t >= 27 or t % 9 in (0, 8)]          # only 1s, 9s and honours: near Thirteen Orphans
+    for i in range(600):
+        n_melds = i % 5
+        c = counts_of(rng.sample(ends if i % 3 == 0 else playing, 13 - 3 * n_melds))
+        before, closer = shanten(c, n_melds), []
+        for t in range(34):
+            if c[t] < 4:
+                c[t] += 1
+                if shanten(c, n_melds) < before:
+                    closer.append(t)
+                c[t] -= 1
+        assert closer_to_winning(c, n_melds) == closer
 
 
 def test_useful_tiles():
