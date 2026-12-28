@@ -8,7 +8,7 @@ import torch
 from ml.encode import NUM_PLANES
 from ml.model import build_model
 from ml.packed import unpack_states
-from ml.train_ppo import clipped_objective, gae, ppo_update, train_critic
+from ml.train_ppo import clipped_objective, gae, ppo_update, scale_advantage, train_critic
 from ml.train_reinforce import SelfPlay, reinforce_step
 
 
@@ -144,3 +144,14 @@ def test_choose_seats_keeps_two_network_seats():
     assert 400 < len(seats) < 600                                          # about half the games
     assert all(names.count("net") == 2 for names in seats.values())
     assert choose_seats(10, [], 0.5, random.Random(0)) == {}               # no opponents: self-play only
+
+
+def test_scale_advantage():
+    raw = torch.tensor([0.0, 1.0, -1.0, 0.5, -0.5] * 20 + [30.0])
+    assert torch.equal(scale_advantage(raw), raw)                          # both options off: nothing changes
+    scaled = scale_advantage(raw, normalize=True)
+    assert abs(scaled.mean()) < 1e-5 and abs(scaled.std() - 1) < 1e-5
+    assert torch.equal(scaled.argsort(stable=True), raw.argsort(stable=True))      # same order as before
+    capped = scale_advantage(raw, cap=3.0)
+    assert torch.equal(capped[:-1], raw[:-1])                              # normal hands are untouched
+    assert torch.isclose(capped[-1], raw.mean() + 3 * raw.std())           # the freak hand is pulled in
