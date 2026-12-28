@@ -92,6 +92,8 @@ def chips_after(game, bot, view, todo, choice):
 
 def study(job):
     """Run by each worker: play some hands. Returns one record per pong/kong question."""
+    import torch
+    torch.set_num_threads(1)                               # one core per worker: together they use all cores
     first, count, network = job
     bot, greedy, balanced = make_bot("net", network), GreedyBot(), BalancedBot()
     records = []

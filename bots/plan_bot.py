@@ -26,12 +26,12 @@ The bots only use what their seat can see (PlayerView). They never chow, like al
 other bots. HighTaiBot also passes on small wins early in the hand (`pass_wins_below`).
 """
 
-from functools import lru_cache
-
 from bots.greedy_bot import GreedyBot
 from engine.game import PASS, WIN, Action
 from engine.scoring import MAX_TAI, Meld, WinContext, bonus_patterns, score_hand
-from engine.shanten import orphans_shanten, shanten, standard_shanten
+from engine.shanten import (
+    closer_tiles, closer_to_orphans, closer_to_winning, normal_groups, orphans_shanten, shanten, shape_shanten,
+)
 from engine.tiles import EAST, NUM_TILE_TYPES, counts_of, is_dragon, is_honour
 
 IMPOSSIBLE = 99               # distance of a plan the hand can no longer reach
@@ -40,78 +40,54 @@ IMPOSSIBLE = 99               # distance of a plan the hand can no longer reach
 # --------------------------------------------------------------------------
 # Distance to each plan (0 = ready, 1 = two tiles away, ... like shanten)
 # --------------------------------------------------------------------------
+def _flush_groups(counts, suit, honours_allowed):
+    """The tiles that count for a flush (groups as in engine/shanten.py): one suit, and maybe the honours."""
+    groups = normal_groups(counts)
+    return [groups[suit], groups[3]] if honours_allowed else [groups[suit]]
+
+
+def _runs_groups(counts, valued):
+    """The tiles that count for ping hu: runs only, and a pair that isn't a dragon, my wind or the round wind."""
+    plain_honours = tuple(0 if t in valued else counts[t] for t in range(27, 34))
+    return [(0, counts[0:9], False, True), (9, counts[9:18], False, True), (18, counts[18:27], False, True),
+            (27, plain_honours, False, False)]
+
+
 def flush_distance(counts, n_melds, suit, honours_allowed):
     """Shanten when only one suit (and maybe honours) may be used; other tiles don't count."""
-    honours = counts[27:34] if honours_allowed else (0,) * 7
-    return _flush_distance(counts[9 * suit:9 * suit + 9], honours, n_melds)
+    return shape_shanten(_flush_groups(counts, suit, honours_allowed), 4 - n_melds)
 
 
-@lru_cache(maxsize=200_000)
-def _flush_distance(suit_tiles, honours, n_melds):
-    # The suits are interchangeable, so put it in the first one. Remembering answers by
-    # these few tiles (not the whole hand) makes the bot about twice as fast.
-    keep = suit_tiles + (0,) * 18 + honours
-    return standard_shanten(keep, 4 - n_melds)
+def runs_distance(counts, valued):
+    """Shanten for ping hu: four runs and a pair that isn't a dragon, my wind or the round wind."""
+    return shape_shanten(_runs_groups(counts, valued), 4)
+
+
+def _pongs_and_pairs(counts, n_melds):
+    """Returns (how many pongs are still missing, how many pairs I have)."""
+    pongs = sum(1 for c in counts if c >= 3)
+    return max(4 - n_melds - pongs, 0), sum(1 for c in counts if c == 2)
 
 
 def pongs_distance(counts, n_melds):
     """Shanten when every set must be a pong."""
-    sets_needed = 4 - n_melds
-    pongs = min(sum(1 for c in counts if c >= 3), sets_needed)
-    pairs = sum(1 for c in counts if c == 2)
-    useful_pairs = min(pairs, sets_needed - pongs + 1)       # one for each missing pong, one as the pair
-    return 2 * (sets_needed - pongs) - useful_pairs
+    missing, pairs = _pongs_and_pairs(counts, n_melds)
+    return 2 * missing - min(pairs, missing + 1)             # one pair for each missing pong, one as the pair
 
 
-@lru_cache(maxsize=None)
-def _run_options(suit_counts):
-    """Ways to split one suit into runs. Returns {(pairs 0-1, runs): most partial runs}."""
-    first = next((i for i, c in enumerate(suit_counts) if c > 0), None)
-    if first is None:
-        return {(0, 0): 0}
-    best = {}
-
-    def take(tiles, pairs, runs, partials):
-        """Remove `tiles`, split what is left, and add this piece to every answer."""
-        rest = list(suit_counts)
-        for t in tiles:
-            rest[t] -= 1
-        for (p, r), part in _run_options(tuple(rest)).items():
-            key = (p + pairs, r + runs)
-            if key[0] <= 1:
-                best[key] = max(best.get(key, 0), part + partials)
-
-    def have(t):
-        return t <= 8 and suit_counts[t] > 0
-
-    take([first], 0, 0, 0)                                    # leave this tile unused
-    if suit_counts[first] >= 2:
-        take([first, first], 1, 0, 0)                         # the hand's pair
-    if have(first + 1) and have(first + 2):
-        take([first, first + 1, first + 2], 0, 1, 0)          # a finished run
-    if have(first + 1):
-        take([first, first + 1], 0, 0, 1)                     # 4-5, needs 3 or 6
-    if have(first + 2):
-        take([first, first + 2], 0, 0, 1)                     # 4-6, needs 5
-    return best
-
-
-@lru_cache(maxsize=100_000)
-def runs_distance(counts, valued):
-    """Shanten for ping hu: four runs and a pair that isn't a dragon, my wind or the round wind."""
-    plain_honour_pair = any(counts[t] >= 2 and t not in valued for t in range(27, 34))
-    options = {(0, 0): 0}
-    if plain_honour_pair:
-        options[(1, 0)] = 0
-    for s in range(3):
-        merged = {}
-        for (p1, r1), t1 in options.items():
-            for (p2, r2), t2 in _run_options(tuple(counts[9 * s:9 * s + 9])).items():
-                if p1 + p2 <= 1:
-                    key = (p1 + p2, r1 + r2)
-                    merged[key] = max(merged.get(key, 0), t1 + t2)
-        options = merged
-    return min(8 - 2 * min(r, 4) - min(t, 4 - min(r, 4)) - p for (p, r), t in options.items())
+def closer_to_plan(name, counts, n_melds, valued):
+    """The tiles that would bring the hand one step closer to this plan (a name from PlanBot.plans) if drawn."""
+    if name == "any hand":
+        return closer_to_winning(counts, n_melds)
+    if name == "thirteen orphans":
+        return closer_to_orphans(counts)
+    if name == "all pongs":                                   # a pair becomes a pong, or a single tile a pair
+        missing, pairs = _pongs_and_pairs(counts, n_melds)
+        return [t for t, c in enumerate(counts) if (c == 2 and missing > 0) or (c == 1 and pairs <= missing)]
+    if name == "ping hu":
+        return closer_tiles(_runs_groups(counts, valued), 4 - n_melds)
+    kind, _, suit = name.split()                              # "half flush 0" or "full flush 0"
+    return closer_tiles(_flush_groups(counts, int(suit), kind == "half"), 4 - n_melds)
 
 
 # --------------------------------------------------------------------------
@@ -157,7 +133,7 @@ class PlanBot:
             plans.append(("thirteen orphans", orphans_shanten(c), have + 5))
             if not bonus_scores:
                 # Worth 4, but only on a two-sided wait, which we can't promise: count 3.
-                plans.append(("ping hu", runs_distance(c, tuple(valued)), have + 3))
+                plans.append(("ping hu", runs_distance(c, valued), have + 3))
         return [(name, d, min(tai, MAX_TAI)) for name, d, tai in plans]
 
     @staticmethod
@@ -201,17 +177,31 @@ class PlanBot:
         def improving(tile):
             """How many unseen tiles would raise the value of the hand after throwing `tile`?"""
             counts[tile] -= 1
-            total = 0
-            for t in range(NUM_TILE_TYPES):
-                if unseen[t] > 0:
-                    counts[t] += 1
-                    if self.best_value(counts, melds, view) > best:
-                        total += unseen[t]
-                    counts[t] -= 1
+            total = sum(unseen[t] for t in self._better_draws(counts, melds, view))
             counts[tile] += 1
             return total
 
         return best, max(tied, key=lambda t: (improving(t), -t))
+
+    def _better_draws(self, counts, melds, view):
+        """The tiles that would make this hand worth more if drawn.
+
+        Trying all 34 tiles with every plan would be slow. But one tile brings a plan at most one step closer. So
+        first find the plans that would beat what the hand is worth now if they were one step closer. Then only
+        the tiles that bring one of those plans closer can help."""
+        plans, valued = self.plans(counts, melds, view), self._valued_tiles(view)
+        now = max(self.plan_value(distance, tai) for _, distance, tai in plans)
+        better = set()
+        for name, distance, tai in plans:
+            if self.plan_value(distance - 1, tai) > now:
+                better.update(closer_to_plan(name, tuple(counts), len(melds), valued))
+        for t in valued:                                      # a pair or pong of these also adds tai: really try them
+            if counts[t] in (1, 2) and t not in better:
+                counts[t] += 1
+                if self.best_value(counts, melds, view) > now:
+                    better.add(t)
+                counts[t] -= 1
+        return better
 
     @staticmethod
     def _unseen(view):

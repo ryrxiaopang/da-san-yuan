@@ -67,6 +67,77 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 
 ## Log
 
+### 2026-12-29: The rule-based bots think faster, with the same choices (branch `faster-matches`)
+
+**Why.** In a match against the balanced bot, that bot's own thinking took three quarters of the time, and the graphics
+card can't help with it. GreedyBot uses the same calculations, and so does the "balanced" rule for pongs and kongs, which
+is worked out for every pong/kong question during training.
+
+**What changed**
+- *A drawn tile only changes its own suit* (`engine/shanten.py`). To find the tiles that would help a hand, the old code
+  worked out the whole hand again for every tile. Now the rest of the hand is worked out once, and only the suit of the
+  drawn tile is tried again. Small patterns are remembered, because the same ones come up all the time.
+- *The balanced and high-tai bots skip what can't matter* (`_better_draws` in `bots/plan_bot.py`). One tile brings a plan
+  at most one step closer. So they only look at plans that would beat the hand's value now with one step less, and only at
+  the tiles that help one of those plans.
+- *Ping hu* (runs only) had its own copy of the shanten calculation. It now uses the normal one with pongs switched off.
+
+**Checked, on one processor core**
+- Old and new code side by side in 5,490 positions, with random players at some tables for strange hands: the same move
+  every time for all five rule-based bots, and the same value for every plan.
+- 240 whole hands between balanced, high-tai, GreedyBot and defensive: the same chips in every hand.
+- New tests compare both short cuts with the slow way, which tries every tile.
+- Time per decision: balanced from 2.9 to 0.4 milliseconds, GreedyBot from 1.4 to 0.1. A whole hand of rule-based bots:
+  from 126 to 20 milliseconds, with half the memory.
+
+**Checked on the graphics card** too: an old match against the balanced bot gives the same score again, in 95 instead of
+634 seconds (table in the next entry).
+
+### 2026-12-29: Faster test matches and lighter training games (branch `faster-matches`)
+
+**Why.** A match of 10,000 deals takes 10 to 11 minutes, and the tuning of PPO needs many of them. About two thirds
+of that time went into asking the network about one position at a time. But a network needs about as long for one
+position as for hundreds of positions at once.
+
+**What changed**
+- *Hands are played side by side* (`ml/tables.py`). Every worker (one CPU core) plays up to 500 hands at the same time.
+  When a network has to decide something, that hand waits and the worker goes on with the next one. When all its hands
+  are waiting, the worker sends the questions to the main process. That one has the networks and answers the questions
+  of all workers in one go, on the graphics card if there is one.
+- *The workers no longer load PyTorch*. With it, a worker took 0.55 GB of memory (and reserved 1.45 GB) before it had
+  played anything; now that is 0.02 GB. So 14 workers should save about 7 of the 12 GB that a training run took. For
+  that, the input grid can now also be made without PyTorch, straight in its packed form (`encode_bytes` in
+  `ml/encode.py`).
+- *Self-play during training* already asked its questions in batches. It now uses the same tables, so there is only one
+  copy of this code, and training needs less memory too.
+- *"Same tile as GreedyBot"* is now only counted where the tested bot sits in seat 0. Working out GreedyBot's tile took
+  a fifth of the time, and a quarter of the hands is still more than 100,000 discards in a big match.
+
+The commands stay the same. New: `--device cpu` if the graphics card is busy.
+
+**Checked, with small tests on the processor**
+- Matches: hand for hand the same results as the old way, with one or two networks, with learned and fixed pongs and
+  kongs, at a mixed table, and with random bots (`ml/test_tables.py`).
+- Training games: with the same seed, every row (what the network saw, what it answered) is exactly the same as with the
+  old code, for every way of deciding pongs and kongs, and with other bots at the table.
+- The two ways to make the input grid give the same bytes in every position of 16 hands.
+- A worker that makes a mistake or dies is reported. Before, the main process could wait forever.
+
+**Checked on the graphics card.** Two old matches of the best bot (`r2_selfplay_s0`) again, 10,000 deals each, 14 workers:
+
+| Match | Old way | New way |
+|---|---|---|
+| Against its parent `bppo_s0` | +0.222 ± 0.147 in 618 seconds | +0.219 ± 0.148 in 43 seconds |
+| Against the balanced bot | +0.691 ± 0.179 in 634 seconds | +0.692 ± 0.179 in 95 seconds |
+
+- The scores differ a tiny bit, as expected. The graphics card rounds a little differently, so when two answers score
+  almost exactly the same, it can pick the other one. The shares of hands won and dealt in are the same.
+- A training round takes 11.4 instead of 13.5 seconds, because playing takes 2.0 instead of 4.1. The rest is learning.
+- A training run uses 4 GB of memory instead of 12.
+
+**What this allows.** Matches that decide something can use 100,000 deals from now on (7 minutes against another network).
+Ten times as many deals make the margin about three times smaller: ±0.05 instead of ±0.15 chips per hand.
+
 ### 2026-12-29: Pongs and kongs wait for the tuning of PPO (branch `learn-pong-kong`)
 
 **On hold.** xiaopang decided that PPO is tuned on discards first (KL penalty, exploration, reward scaling; branch

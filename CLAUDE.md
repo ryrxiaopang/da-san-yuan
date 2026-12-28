@@ -81,7 +81,8 @@ The old Rust project lives on the `old` branch.
 
 - **Language:** Python for everything, including the engine. Only rewrite hot
   spots (e.g. shanten) in Rust/Numba later, if profiling shows the engine is
-  the bottleneck.
+  the bottleneck. (Dec 2026: working suit by suit made the bots' shanten questions
+  about 10 times faster in plain Python, so that isn't needed now.)
 - **Network decides discards only at first.** Claims follow fixed rules:
   always win if allowed; kong > pong; never chow. Hand claims to the network
   later, one at a time (pong/kong first, chow next, win last), as extra
@@ -132,6 +133,8 @@ The old Rust project lives on the `old` branch.
   with a 95% CI over deals. Deals start at wall number 5,000,000 (never a
   training or BC test hand). Dealer = deal % 4, round wind = (deal // 4) % 4.
   "Level with" a baseline means the CI includes 0.
+  On the PC with the graphics card 10,000 deals take 1 to 2 minutes (margin about ±0.15). Use 100,000 for close
+  calls (±0.05).
 - **No human game data.** All training data comes from bots.
 - **Rules:** RULES.md is the rulebook (min 1 tai, max 5, payment table, draw at
   15 live tiles, no instant kong/animal payments).
@@ -226,7 +229,7 @@ One row per discard, from all 4 bots, each from that bot's own point of view.
 | `engine/tiles.py` | Tile numbers, names, the 148-tile set, `parse_tiles("123m E E f1")`. |
 | `engine/scoring.py` | Win detection, every tai pattern, payments. |
 | `engine/game.py` | One hand step by step (`Game`), and the dealer rule between hands (`TableState`). |
-| `engine/shanten.py` | Shanten (tiles from ready) and useful tiles. |
+| `engine/shanten.py` | Shanten (tiles from ready), which tiles would lower it, and useful tiles. Works suit by suit and remembers its answers, so it is fast. |
 | `engine/view.py` | `PlayerView`: what one seat may see. Bots and the network only get this. |
 | `engine/test_*.py`, `bots/test_bots.py` | Tests. Run before every commit. |
 | `bots/random_bot.py` | `RandomBot`: wins when it can, otherwise random legal moves. Lowest benchmark. |
@@ -235,10 +238,10 @@ One row per discard, from all 4 bots, each from that bot's own point of view.
 | `bots/defensive_bot.py` | `DefensiveBot`: stops throwing risky tiles when someone looks close to winning. Tests in `bots/test_defensive_bot.py`. |
 | `tools/play_bots.py` | Bots play each other; prints points per hand, wins, deal-ins, tai. |
 | `tools/analyze_value.py` | How well a value head predicts chips, early/middle/late in the hand, with a 95% CI (whole hands re-drawn). |
-| `tools/evaluate.py` | Duplicate evaluation: tested bot vs 3 baseline bots on the same deals, seats rotated. Chips per hand with a 95% CI. `--vs a,b,c` plays a mixed table. `net-rule:FILE` = that network with the fixed pong/kong rule it started from. Tests in `tools/test_evaluate.py`. |
+| `tools/evaluate.py` | Duplicate evaluation: tested bot vs 3 baseline bots on the same deals, seats rotated. Chips per hand with a 95% CI. `--vs a,b,c` plays a mixed table. `net-rule:FILE` = that network with the fixed pong/kong rule it started from. The networks run on the graphics card if there is one (`--device`). Tests in `tools/test_evaluate.py` and `ml/test_tables.py`. |
 | `tools/merge_data.py` | Combine data files (renumbers game_id so the split by game stays honest). |
 | `tools/crosscheck_old_data.py` | One-off check that the engine (and shanten, with `--shanten`) matches the old Rust engine on its recorded games. |
-| `ml/encode.py` | `encode(view)`: the 49 × 34 input grid and the legal-discard mask. |
+| `ml/encode.py` | `encode(view)`: the 49 × 34 input grid and the legal-discard mask. `encode_bytes(view)`: the same grid packed into 205 bytes, faster and without PyTorch. |
 | `data/collect_data.py` | 4 copies of the teacher (`--teacher greedy` or `balanced_discards`) play hands with the real engine; every discard saved as a row. |
 | `tools/make_balanced_clone.py` | Makes the clone of the balanced bot in one command: collect, train, critic, checks, matches. Skips finished steps when run again. |
 | `ml/test_encode.py` | Checks every grid line, no hidden information, and that the data file loads in `train_bc.py`. |
@@ -249,6 +252,7 @@ One row per discard, from all 4 bots, each from that bot's own point of view.
 | `tools/compare_baselines.py` | Measures which way of scoring discards (same deal, critic with different GAE lambdas) gives a learning direction closest to the true one. `--claims`: the same for pongs and kongs. Trains nothing. |
 | `tools/run_queue.py` | Runs a list of long jobs one after another, unattended: restarts crashed ones from their last save, stops unhealthy training runs. The queue file format is at the top of the script. Tests in `tools/test_run_queue.py`. |
 | `ml/packed.py` | Packs the grid into 205 bytes (bits) so 100k+ hands fit on the GPU while training; unpacks it exactly. |
+| `ml/tables.py` | Plays hundreds of hands side by side in worker processes, so that a network answers many questions in one go. Used by the matches and by self-play. No PyTorch in here or in what it imports: every worker would need about 0.5 GB more memory (and reserve 1.4 GB). Tests in `ml/test_tables.py`. |
 | `tools/verify_bc.py` | Checks a clone's score is real: no test hands in training, baselines (random legal tile 10.0%, untrained 12.4%), 95% confidence interval. |
 | `tools/analyze_bc.py` | Sorts a clone's disagreements with GreedyBot: same quality (tie-break only), fewer useful tiles, worse shanten. |
 | `PROGRESS.md` | Dated log of what was done, results and decisions. Add to it after every step. |
@@ -265,8 +269,8 @@ engine/   tiles.py, game.py, scoring.py, shanten.py, view.py, test_*.py
 bots/     random_bot.py, greedy_bot.py, plan_bot.py, defensive_bot.py, network_bot.py,
           test_bots.py, test_plan_bot.py, test_defensive_bot.py
 data/     collect_data.py
-ml/       encode.py, model.py, decisions.py, packed.py, train_bc.py, train_reinforce.py, train_ppo.py,
-          test_encode.py, test_model.py, test_decisions.py, test_reinforce.py, test_ppo.py
+ml/       encode.py, model.py, decisions.py, packed.py, tables.py, train_bc.py, train_reinforce.py, train_ppo.py,
+          test_encode.py, test_model.py, test_decisions.py, test_tables.py, test_reinforce.py, test_ppo.py
 tools/    crosscheck_old_data.py, play_bots.py, merge_data.py, verify_bc.py, analyze_bc.py,
           evaluate.py, test_evaluate.py, analyze_value.py, compare_baselines.py, run_queue.py,
           make_balanced_clone.py, make_claim_clone.py, analyze_claims.py, test_claims.py
