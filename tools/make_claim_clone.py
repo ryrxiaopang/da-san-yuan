@@ -50,7 +50,7 @@ from tools.compare_baselines import compare                                     
 from tools.evaluate import evaluate                                                  # noqa: E402
 
 FIRST_CLONE_DEAL = 8_000_000      # walls used by nothing else
-TEMPERATURE = 5.0                 # the same as in the PPO runs
+TEMPERATURE = 5.0                 # the same as in the PPO runs so far; --temperature changes it
 LAMBDAS = (0.95, 0.8, 0.5)        # lambda 0 is left out: it would trust the critic's very next guess completely
 
 
@@ -91,13 +91,13 @@ def compare_rules(parent, deals, workers):
 # ---------------------------------------------------------------------------
 # Steps 3 and 4: play, then copy
 # ---------------------------------------------------------------------------
-def play_hands(parent, rule, batches, hands, workers, device, surprise):
+def play_hands(parent, rule, batches, hands, workers, device, surprise, temperature=TEMPERATURE):
     """The parent plays itself with the fixed rule. Returns (rows, returns, batch number of every row)."""
     selfplay = SelfPlay(workers)
     everything, returns, batch_of = {}, [], []
     for batch in range(batches):
         first = FIRST_CLONE_DEAL + batch * hands
-        rows, chips = selfplay.play(parent, range(first, first + hands), 1, TEMPERATURE, device,
+        rows, chips = selfplay.play(parent, range(first, first + hands), 1, temperature, device,
                                     claims="rule", claim_rule=rule, surprise=surprise)
         for name, column in rows.items():
             everything.setdefault(name, []).append(column)
@@ -117,7 +117,7 @@ def soft_answers(rows, doubt):
     return (1 - doubt) * rule + doubt * others / others.sum(1, keepdim=True)
 
 
-def copy_rule(model, train, test, doubt, epochs, lr=1e-3, minibatch=1024):
+def copy_rule(model, train, test, doubt, epochs, lr=1e-3, minibatch=1024, temperature=TEMPERATURE):
     """Train the claim head (nothing else) on pong/kong questions. Keeps the best epoch."""
     for name, weight in model.named_parameters():
         weight.requires_grad_(name.startswith("claim_head."))
@@ -125,22 +125,22 @@ def copy_rule(model, train, test, doubt, epochs, lr=1e-3, minibatch=1024):
     target, best, best_weights = soft_answers(train, doubt), -1.0, None
     for epoch in range(1, epochs + 1):
         for pick in torch.randperm(len(target), device=target.device).split(minibatch):
-            log_probs = torch.log_softmax(choice_scores(model, some_rows(train, pick)) / TEMPERATURE, dim=1)
+            log_probs = torch.log_softmax(choice_scores(model, some_rows(train, pick)) / temperature, dim=1)
             loss = -(target[pick] * log_probs).sum(1).mean()
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
-        agree = agreement(model, test)["all"]
+        agree = agreement(model, test, temperature)["all"]
         print(f"  epoch {epoch:2d}: same answer as the rule on {agree:.2%} of new questions", flush=True)
         if agree > best:
             best, best_weights = agree, {k: v.clone() for k, v in model.claim_head.state_dict().items()}
     model.claim_head.load_state_dict(best_weights)
 
 
-def agreement(model, rows):
+def agreement(model, rows, temperature=TEMPERATURE):
     """Share of questions where the network's favourite answer is the rule's: overall, and split by what
     the rule says and by whose tile it is."""
-    probs = all_log_probs(model, rows, TEMPERATURE).exp()
+    probs = all_log_probs(model, rows, temperature).exp()
     same = (probs.argmax(1) == rows["rule"]).float()
     mine = rows["giver"] == 0
     groups = {"all": torch.ones_like(mine), "rule passes": (rows["rule"] == PASS_CHOICE) & ~mine,
@@ -180,6 +180,8 @@ def main(argv=None):
     ap.add_argument("--hands", type=int, default=2048, help="hands per batch")
     ap.add_argument("--surprise", type=float, default=0.1, help="share of questions with a random answer")
     ap.add_argument("--doubt", type=float, default=0.1, help="how often the copy tries another answer in PPO")
+    ap.add_argument("--temperature", type=float, default=TEMPERATURE, help="use the same as for ml/train_ppo.py: the "
+                    "doubt is set for this temperature")
     ap.add_argument("--epochs", type=int, default=15)
     ap.add_argument("--deals", type=int, default=10_000, help="duplicate deals per match")
     ap.add_argument("--lambda-batches", type=int, default=80, help="batches of 2,048 hands for the reference in step 5")
@@ -235,14 +237,14 @@ def main(argv=None):
     if step("copy.json", f"3 and 4. play with {rule}'s rule, and copy it"):
         parent = load_model(out("parent.pt"), device, value_head=False)
         rows, returns, batch = play_hands(parent, rule, args.batches + args.test_batches, args.hands, args.workers,
-                                          device, args.surprise)
+                                          device, args.surprise, args.temperature)
         learn, ask = batch < args.batches, rows["rule"] >= 0       # split by batch, so by hand
         print(f"  {len(returns):,} decisions, of which {ask.sum():,} pong/kong questions "
               f"({ask.sum() / ((args.batches + args.test_batches) * args.hands):.1f} per hand)", flush=True)
 
         model = load_model(out("parent.pt"), device, value_head=False, claim_head=True)
         test = some_rows(rows, ask & ~learn)
-        copy_rule(model, some_rows(rows, ask & learn), test, args.doubt, args.epochs)
+        copy_rule(model, some_rows(rows, ask & learn), test, args.doubt, args.epochs, temperature=args.temperature)
 
         critic = load_critic(args.critic, out("parent_critic_head.pt"), device)
 
@@ -259,13 +261,14 @@ def main(argv=None):
 
         save("copy.pt", "parent.pt", state_dict=model.state_dict(), value_head=False, claim_head=True, claim_rule=rule)
         torch.save({"value_head": critic.value_head.state_dict()}, out("critic_head.pt"))
-        write("copy.json", {"questions": int(ask.sum()), "same answer as the rule": agreement(model, test),
+        write("copy.json", {"questions": int(ask.sum()),
+                            "same answer as the rule": agreement(model, test, args.temperature),
                             "critic explains, before": before, "critic explains, after": critic_report()})
 
     if step("lambda.json", "5. how much of what happens later should count for a pong?"):
         model = load_model(out("copy.pt"), device)
         critic = load_critic(args.critic, out("critic_head.pt"), device)
-        match, _ = compare(model, critic, True, args.workers, device, TEMPERATURE, args.lambda_batches,
+        match, _ = compare(model, critic, True, args.workers, device, args.temperature, args.lambda_batches,
                            test_batches=max(2, args.lambda_batches // 4), deals=args.hands // 8, repeats=8)
         match = {name: way.mean(0).tolist() for name, way in match.items()}
         best = max(LAMBDAS, key=lambda lam: match[f"critic, GAE lambda {lam}"][1])
