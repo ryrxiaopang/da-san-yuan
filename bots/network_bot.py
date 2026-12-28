@@ -16,12 +16,16 @@ allowed, never chow.
 
 It also counts how often its discard matches what GreedyBot would have thrown
 in the same spot (bot.agreement()), which is a direct check of behavioural cloning.
+
+favourites() answers many questions in one go. Matches (tools/evaluate.py) use it, because the network needs
+about as long for one question as for hundreds.
 """
 
 import torch
 
 from bots.greedy_bot import GreedyBot
 from bots.plan_bot import BalancedBot
+from engine.tiles import NUM_TILE_TYPES
 from ml.decisions import fixed_move, move, questions, rule_choice
 from ml.encode import encode
 from ml.model import load_model
@@ -65,15 +69,20 @@ class NetworkBot:
         """The network's favourite among the allowed answers (or the fixed rule's, see the top of this file)."""
         if question.is_claim() and self.claim_rule is not None:
             return rule_choice(self.claim_rule, view, question)
-        state, mask = encode(view)
-        state = state[None].float()                   # [None] = a batch of one
+        state, _ = encode(view)                       # [None] = a batch of one
+        return self.favourites(state[None].float(), torch.tensor([question.allowed]),
+                               torch.tensor([question.tile]), torch.tensor([question.giver]))[0]
+
+    def favourites(self, states, allowed, tiles, givers):
+        """The network's favourite answer to each of N questions, as a list of choices (ml/decisions.py).
+        states [N, 49, 34], allowed [N, 37], tiles [N] and givers [N]: tensors on the CPU or the graphics card."""
+        states, allowed = states.to(self.device), allowed.to(self.device)
         with torch.no_grad():                         # we're only using the network, not training it
             if self.claims == "network":
-                scores = self.model.all_scores(state, torch.tensor([question.allowed]),
-                                               torch.tensor([question.tile]), torch.tensor([question.giver]))
-            else:
-                scores = self.model(state, mask[None])
-        return int(scores.argmax(dim=1))
+                scores = self.model.all_scores(states, allowed, tiles.to(self.device), givers.to(self.device))
+            else:                                     # only asked for discards: 34 choices are enough
+                scores = self.model(states, allowed[:, :NUM_TILE_TYPES])
+        return scores.argmax(dim=1).tolist()
 
     def agreement(self):
         """Share of discards where the network threw the same tile GreedyBot would have."""

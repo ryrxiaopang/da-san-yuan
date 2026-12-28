@@ -1,0 +1,109 @@
+"""Tests for playing many hands side by side (ml/tables.py) and for the matches that use it (tools/evaluate.py).
+
+Run:  python -m pytest ml/test_tables.py -q
+
+The main question: do we get exactly the same hands as when they are played one after another?"""
+
+import subprocess
+import sys
+
+import pytest
+import torch
+
+import ml.tables
+from bots.random_bot import RandomBot
+from engine.game import Game
+from engine.view import view_for
+from ml.encode import NUM_PLANES
+from ml.model import build_model
+from ml.tables import NetSeat, Tables
+from tools.evaluate import baseline_names, deal_setup, make_bot, play_match
+
+FIRST = 7_000_000                   # practice walls
+
+
+@pytest.fixture(scope="module")
+def networks(tmp_path_factory):
+    """Two tiny untrained networks: one that only discards, and one that also decides pongs and kongs."""
+    folder, files = tmp_path_factory.mktemp("networks"), {}
+    size = {"channels": 16, "blocks": 1}
+    for seed, (name, claim_head) in enumerate((("discards", False), ("claims", True))):
+        torch.manual_seed(seed)
+        model = build_model("suitgrid", NUM_PLANES, claim_head=claim_head, **size)
+        files[name] = str(folder / f"{name}.pt")
+        torch.save({"num_planes": NUM_PLANES, "model_type": "suitgrid", "size": size, "claim_head": claim_head,
+                    "claim_rule": "balanced", "state_dict": model.state_dict()}, files[name])
+    return files
+
+
+def one_by_one(bot, vs, deals):
+    """The simple way to play a match: hand after hand, and a network answers one question at a time."""
+    tested, baseline = make_bot(bot, None), [make_bot(name, None) for name in baseline_names(vs)]
+    results = {}
+    for number in range(4 * deals):
+        d, seat = divmod(number, 4)
+        others = iter(baseline)
+        bots = [tested if s == seat else next(others) for s in range(4)]
+        for player in bots:
+            if isinstance(player, RandomBot):              # the same random choices in every rotation
+                player.rng.seed(FIRST + d)
+        game = Game(**deal_setup(FIRST + d))
+        while not game.is_over():
+            view = view_for(game, game.to_act())
+            game.apply(view.seat, bots[view.seat].choose_action(view))
+        results[number] = game.result
+    return results, tested
+
+
+@pytest.mark.parametrize("bot, vs, deals", [
+    ("net:{discards}", "greedy", 3),                       # a network without a claim head: a fixed pong/kong rule
+    ("net:{claims}", "net-rule:{claims}", 4),              # its own pongs and kongs against the fixed rule
+    ("net-greedy:{claims}", "net:{discards},random,defensive", 3),        # two networks at a mixed table
+    ("random", "random", 3),
+])
+def test_side_by_side_gives_the_same_hands_as_one_by_one(networks, bot, vs, deals):
+    bot, vs = bot.format(**networks), vs.format(**networks)
+    expected, tested = one_by_one(bot, vs, deals)
+    results, agreement = play_match(bot, vs, deals, FIRST, device="cpu")
+    assert results == expected
+    if bot != "random":
+        assert 0 < agreement[1] < tested.discards          # only compared with GreedyBot in one of the 4 seats
+
+
+def test_more_workers_or_fewer_tables_change_nothing(networks, monkeypatch):
+    match = {"bot": "net:" + networks["claims"], "vs": "net:" + networks["discards"], "deals": 5, "first_deal": FIRST}
+    expected = play_match(**match, device="cpu")
+    assert play_match(**match, device="cpu", workers=2) == expected
+    monkeypatch.setattr(ml.tables, "SIDE_BY_SIDE", 3)      # now a new hand starts whenever one is over
+    assert play_match(**match, device="cpu") == expected
+
+
+def test_a_network_against_itself_scores_zero(networks):
+    results, _ = play_match("net:" + networks["claims"], "net:" + networks["claims"], 3, FIRST, device="cpu")
+    for d in range(3):                                     # the 4 plays of a deal are the same game
+        assert results[4 * d] == results[4 * d + 1] == results[4 * d + 2] == results[4 * d + 3]
+
+
+def test_the_workers_do_not_load_pytorch():
+    """It would cost about 1 GB of memory per worker."""
+    code = "import sys, ml.tables; print('torch' in sys.modules, 'numpy' in sys.modules)"
+    assert subprocess.run([sys.executable, "-c", code], capture_output=True, text=True).stdout.split() == ["False", "False"]
+
+
+@pytest.mark.parametrize("workers", [0, 1])
+def test_a_mistake_in_a_worker_is_reported(workers):
+    """Otherwise the main process would wait forever."""
+    tables = Tables(workers)
+    try:
+        with pytest.raises(RuntimeError, match="no such bot"):
+            tables.play([(0, deal_setup(FIRST), ["greedy", "greedy", "greedy", "no such bot"])], None)
+    finally:
+        tables.close()
+
+
+def test_a_dead_worker_is_noticed():
+    tables = Tables(1)
+    tables.workers[0][1].terminate()
+    with pytest.raises((RuntimeError, EOFError, OSError)):
+        tables.play([(0, deal_setup(FIRST), [NetSeat()] * 4)], lambda batch: [0])
+    tables.close()

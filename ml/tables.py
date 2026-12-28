@@ -1,0 +1,228 @@
+"""
+Many mahjong tables side by side, with networks in some of the seats.
+
+A network needs about as long for one question as for hundreds of questions at once. So we play
+hundreds of hands at the same time, and collect the questions:
+
+  - Worker processes play the hands: the rules of the game, the rule-based bots and the input grid are
+    ordinary Python. When a network has to decide something, that hand waits, and the worker goes on with
+    the next one. When all its hands are waiting, it sends their questions to the main process.
+  - The main process has the networks. It puts the questions of all workers together, lets the networks
+    answer them (on the graphics card, if there is one), and sends the answers back.
+
+    tables = Tables(workers=14)
+    results = tables.play(hands, answer)        # answer(questions) returns one choice per question
+    tables.close()
+
+Don't import PyTorch in this file, or in a file it imports. Every worker would load it too, and that takes
+about 1 GB of memory per worker.
+"""
+
+import multiprocessing
+import sys
+import threading
+import traceback
+import types
+from typing import NamedTuple
+
+from bots.defensive_bot import DefensiveBot
+from bots.greedy_bot import GreedyBot
+from bots.plan_bot import BalancedBot, BalancedDiscardBot, HighTaiBot
+from bots.random_bot import RandomBot
+from engine.game import Game
+from engine.view import view_for
+from ml.decisions import fixed_move, move, questions, rule_choice
+from ml.encode import encode_bytes
+
+SIDE_BY_SIDE = 500        # hands one worker plays at the same time (more = bigger batches, but more memory)
+STYLE_BOTS = {b.name: b for b in (BalancedBot, BalancedDiscardBot, HighTaiBot, DefensiveBot)}
+
+
+class NetSeat(NamedTuple):
+    """A player that is a network. The workers don't have the network, they only know its number."""
+    network: int = 0             # which network: the main process can have several
+    rule: str = None             # a rule-based bot whose fixed rule could decide this player's pongs and kongs
+    asked: bool = True           # who does decide them: True = the network, False = that rule
+    compare: bool = False        # also tell the main process which tile GreedyBot would throw
+
+
+# ---------------------------------------------------------------------------
+# In the workers
+# ---------------------------------------------------------------------------
+class Table:
+    """One hand. It plays on by itself until a network has to answer something: `todo` then has the questions
+    for that player (`view` is what the player sees), and answer() goes on from there."""
+
+    def __init__(self, setup, players, bots):
+        """setup: what Game() needs. players: 4 x a NetSeat or the name of a rule-based bot.
+        bots: function that turns a name into a bot."""
+        self.game = Game(**setup)
+        self.players = [p if isinstance(p, NetSeat) else bots(p, setup["seed"]) for p in players]
+        self.rules = [p.rule and bots(p.rule, None) if isinstance(p, NetSeat) else None for p in players]
+        self.view, self.todo = None, []
+        self.play_on()
+
+    def play_on(self):
+        self.todo = []
+        while not self.game.is_over():
+            seat = self.game.to_act()
+            player, view = self.players[seat], view_for(self.game, seat)
+            if not isinstance(player, NetSeat):
+                self.game.apply(seat, player.choose_action(view))
+                continue
+            action = fixed_move(view)
+            todo = questions(view) if action is None else []
+            while action is None and todo[0].is_claim() and not player.asked:
+                action = move(view, todo[0], rule_choice(self.rules[seat], view, todo[0]))
+                todo = todo[1:]
+            if action is None:
+                self.view, self.todo = view, todo
+                return
+            self.game.apply(seat, action)
+
+    def answer(self, choice):
+        action = move(self.view, self.todo[0], choice)
+        if action is None:                                 # "no kong": on to this player's next question
+            self.todo = self.todo[1:]
+        else:
+            self.game.apply(self.view.seat, action)
+            self.play_on()
+
+    def rule_answer(self):
+        """What a rule-based bot would answer to the question, or -1 if nobody wants to know."""
+        seat, question = self.view.seat, self.todo[0]
+        if question.is_claim():
+            return rule_choice(self.rules[seat], self.view, question) if self.rules[seat] else -1
+        return GreedyBot().choose_discard(self.view) if self.players[seat].compare else -1
+
+
+def play_hands(hands, conn):
+    """Play all these hands, SIDE_BY_SIDE at a time. Returns {number of the hand: its HandResult}."""
+    ready_made = {}
+
+    def bots(name, seed):
+        """Rule-based bots remember nothing between two moves, so one copy can sit at all tables.
+        Only RandomBot needs its own dice for each hand."""
+        if name == "random":
+            return RandomBot(seed)
+        if name not in ready_made:
+            ready_made[name] = GreedyBot() if name == "greedy" else STYLE_BOTS[name]()
+        return ready_made[name]
+
+    hands, tables, results = iter(hands), {}, {}
+    while True:
+        # Clear the tables where the hand is over, and start new hands there.
+        for number in [n for n, table in tables.items() if not table.todo]:
+            results[number] = tables.pop(number).game.result
+        while len(tables) < SIDE_BY_SIDE and (hand := next(hands, None)) is not None:
+            number, setup, players = hand
+            table = Table(setup, players, bots)
+            if table.todo:
+                tables[number] = table
+            else:                                          # over already, without asking a network
+                results[number] = table.game.result
+        if not tables:
+            return results
+        # Now every hand waits for a network. Ask everything in one go: one column per kind of information.
+        waiting = [(number, table, table.view, table.todo[0]) for number, table in tables.items()]
+        conn.send({"states": b"".join(encode_bytes(view) for _, _, view, _ in waiting),
+                   "allowed": b"".join(bytes(question.allowed) for _, _, _, question in waiting),
+                   "network": [table.players[view.seat].network for _, table, view, _ in waiting],
+                   "hand": [number for number, _, _, _ in waiting],
+                   "seat": [view.seat for _, _, view, _ in waiting],
+                   "tile": [question.tile for _, _, _, question in waiting],
+                   "giver": [question.giver for _, _, _, question in waiting],
+                   "rule": [table.rule_answer() for _, table, _, _ in waiting]})
+        for (_, table, _, _), choice in zip(waiting, conn.recv()):
+            table.answer(choice)
+
+
+def worker(conn):
+    """One CPU core. Gets a list of hands, sends questions while it plays them, and the results at the end.
+    It stops when the main process closes its end of the connection."""
+    try:
+        while True:
+            hands = conn.recv()
+            try:
+                conn.send({"results": play_hands(hands, conn)})
+            except (EOFError, OSError):
+                raise                                      # the main process is gone, see below
+            except Exception:                              # tell the main process, so that it doesn't wait forever
+                conn.send({"error": traceback.format_exc()})
+    except (EOFError, OSError):
+        pass                                               # nobody at the other end any more: done
+
+
+# ---------------------------------------------------------------------------
+# In the main process
+# ---------------------------------------------------------------------------
+class Tables:
+    """The workers, and the exchange of questions and answers with them."""
+
+    def __init__(self, workers):
+        """workers: CPU cores to use, one process each. 0 = play inside this process: slower, but it needs the
+        least memory (for tests and small trials)."""
+        self.workers = []                                  # one (connection, process) each
+        kind = multiprocessing.Process if workers else threading.Thread
+        # On Windows a new process first loads the main script again. The scripts that train load PyTorch,
+        # and the workers don't need that. So hide the main script for a moment.
+        main_script = sys.modules["__main__"]
+        sys.modules["__main__"] = types.ModuleType("__main__")
+        try:
+            for _ in range(max(workers, 1)):
+                ours, theirs = multiprocessing.Pipe()
+                helper = kind(target=worker, args=(theirs,), daemon=True)
+                helper.start()
+                if workers:
+                    theirs.close()                         # the worker has its own copy
+                self.workers.append((ours, helper))
+        finally:
+            sys.modules["__main__"] = main_script
+
+    def play(self, hands, answer, together=1):
+        """Play these hands. Returns {number of the hand: its HandResult}.
+        hands: list of (number, setup for Game(), 4 players), numbered 0, 1, 2, ... A player is a NetSeat or the
+            name of a rule-based bot.
+        answer: a function that gets a batch of questions, the columns of play_hands() put together, and returns a
+            list with one choice (ml/decisions.py) for each.
+        together: this many hands in a row go to the same worker. (Useful if they start with the same tiles:
+            the bots remember some of their calculations.)"""
+        for i, (conn, _) in enumerate(self.workers):
+            conn.send([hand for hand in hands if hand[0] // together % len(self.workers) == i])
+        playing, results = list(self.workers), {}
+        while playing:
+            asking = []
+            for conn, helper in list(playing):
+                message = self.receive(conn, helper)
+                if "results" in message:                   # this worker has played all its hands
+                    results.update(message["results"])
+                    playing.remove((conn, helper))
+                else:
+                    asking.append((conn, message))
+            if not asking:
+                continue
+            batch = {name: b"".join(m[name] for _, m in asking) for name in ("states", "allowed")}
+            for name in ("network", "hand", "seat", "tile", "giver", "rule"):
+                batch[name] = [value for _, m in asking for value in m[name]]
+            choices, start = answer(batch), 0
+            for conn, message in asking:
+                conn.send(choices[start:start + len(message["hand"])])
+                start += len(message["hand"])
+        return results
+
+    @staticmethod
+    def receive(conn, helper):
+        """The next message of this worker. Stops with an error if the worker is gone, instead of waiting forever."""
+        while not conn.poll(1):                            # True as soon as there is a message
+            if not helper.is_alive():
+                raise RuntimeError("a worker process has died (is the memory full?)")
+        message = conn.recv()
+        if "error" in message:
+            raise RuntimeError("a worker stopped:\n" + message["error"])
+        return message
+
+    def close(self):
+        for conn, _ in self.workers:
+            conn.close()
+        for _, helper in self.workers:
+            helper.join()
