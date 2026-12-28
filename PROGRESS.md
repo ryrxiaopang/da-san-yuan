@@ -75,11 +75,10 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 
 ## Log
 
-### 2026-12-29: The faster matches work with chows too (branch `learn-chow-faster`)
+### 2026-12-29: The faster matches work with chows too (branch `learn-chow`)
 
-This branch joins `faster-matches` (the two entries below) and the chow code. New: a network player at the tables also
-says whether it may chow, and which fixed rule could decide that (`NetSeat` in `ml/tables.py`). It is merged into
-`learn-chow` once the faster matches have been checked on the graphics card.
+The chow code now has `faster-matches` in it (the two entries below). New: a network player at the tables also says whether
+it may chow, and which fixed rule could decide that (`NetSeat` in `ml/tables.py`).
 
 **Checked, with small tests on the processor.** The old and the new chow code give exactly the same
 - training games: 40,303 rows, for every way to decide about chows, with and without worker processes;
