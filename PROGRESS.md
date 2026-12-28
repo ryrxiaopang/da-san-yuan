@@ -44,6 +44,7 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 | PPO with a weaker pull toward the clone (KL weight 0.005) | Done: +0.39 to +0.47 vs GreedyBot, beats the first PPO bots (see below) |
 | PPO from the balanced-bot clone, new scoring | Done: beats the balanced bot by +0.43 to +0.47 over 3 seeds (see below) |
 | PPO training resumes after a power cut | Done: `--resume` |
+| PPO round 2: carry on from the round 1 bots, with style bots at the table or self-play only | Done: a small gain (+0.09 to +0.22 vs round 1); self-play only is the best bot (see below) |
 
 ### Winter Week 2 (from 2026-12-14): fair evaluation, and a critic for RL
 
@@ -97,8 +98,10 @@ and self-play and the bot at the table both use it, so training and real games a
   method used for the discards on 22 Dec, now `tools/compare_baselines.py --claims`.
 - *The new head learns 4 times faster than the rest* (`--claim-lr 2e-4`, the rest stays at 5e-5). Only about 1 row in 10
   is a pong/kong question, so at the same rate the head would learn more slowly than the discards do.
-- *The same training table as in round 2:* in half the games, two of the seats go to the balanced, high-tai and
-  defensive bots. If the 10,000-deal tests say that plain self-play was better, leave out `--opponents`.
+- *The network only plays against copies of itself.* First the plan had the balanced, high-tai and defensive bots at the
+  training table in half the games, as in round 2. The round 2 tests (next entry) then showed that they don't help: plain
+  self-play did at least as well and needs a bit over half the time. So they were left out before the first run started.
+- *The parent* is the round 2 bot with the best test scores. That will be `r2_selfplay_s0`.
 - *Fair comparison:* a trained network also plays against itself with the fixed rule (`net-rule:FILE`), which shows
   what its own pongs and kongs bring. A control run trains the discards alone for the same number of rounds, so we
   can tell "better pongs" from "just more training".
@@ -145,6 +148,41 @@ questions). Every question was played to the end both ways on the same wall, tak
   4577p 234557789s is close to a ping hu worth 5 tai. GreedyBot's rule pongs a 7p or a 5s, because then the hand is ready
   at once. But that open hand has no tai at all, so it isn't even allowed to win. The balanced bot's rule passes. The
   report of `tools/analyze_claims.py` now has a line for such pongs, so we'll see whether the network learns to avoid them.
+
+### 2026-12-28: PPO round 2: a smaller gain, and style bots at the table don't help (branch `ppo-from-balanced`)
+
+**The question.** Round 1 (`bppo_s0` to `bppo_s2`) beat every playstyle. Does training on make it better, and
+does it help to train against the style bots instead of only against itself?
+
+**Runs.** 300 more rounds from each round 1 bot, on new deals. The safety rope now pulls to the round 1 bot,
+and the critic is the one that bot trained. Three runs had style bots in 2 seats of half of the games
+(`--opponents balanced,hightai,defensive`); one control run, from `bppo_s0`, had self-play only.
+Everything else is the same as in round 1. All runs were healthy: KL 0.14 to 0.15, about 11% of favourite tiles changed.
+
+**Final scores** (chips per hand, 10,000 duplicate deals each; round 1 score in brackets):
+
+| Network | 3 balanced | balanced + hightai + defensive | 3 of its round 1 bot | 95% CI of that | Training time |
+|---|---|---|---|---|---|
+| Style bots, seed 0 | +0.477 (+0.469) | +1.525 (+1.442) | +0.089 | −0.057 to +0.235 | 118 min |
+| Style bots, seed 1 | +0.592 (+0.429) | +1.629 (+1.343) | +0.182 | +0.036 to +0.328 | 107 min |
+| Style bots, seed 2 | +0.598 (+0.434) | +1.606 (+1.412) | +0.173 | +0.024 to +0.321 | 109 min |
+| **Self-play only** (from `bppo_s0`) | **+0.691** (+0.469) | **+1.666** (+1.442) | +0.222 | +0.075 to +0.369 | 64 min |
+
+The CIs are about ±0.18 against balanced and ±0.20 at the mixed table. Self-play against style bots seed 0,
+head to head (both started from `bppo_s0`): +0.136 (CI +0.004 to +0.267).
+
+**What this shows**
+- **Round 2 still improves, but much less than round 1.** Three of the four bots beat the bot they started from;
+  seed 0 is level with its own. The gain is 0.09 to 0.22 chips per hand. Round 1 gained 0.73 to 0.82 on its clone.
+- **Style bots at the table did not help.** The self-play run did best in every test and trained in a bit over half
+  the time. It is only one seed and its lead over seed 0 is barely outside luck, so this says "not worse", not "better".
+- **The short checks were too kind.** Seed 0 scored +0.96 in its last 2,000-deal check and +0.48 over 10,000 deals.
+  The checks use other deals and have a margin of about ±0.4. They are for spotting broken runs, not for scores.
+- Best bot now: `runs/r2_selfplay_s0.pt`. It won all three tests, but it was also picked as the best of four, so its true
+  lead is probably a bit smaller than it looks.
+
+**Next:** discards alone are close to levelling off, so the next step is letting the network decide pongs and kongs
+(PR 10). That starts from the best bot above.
 
 ### 2026-12-28: Long runs look after themselves (branch `ppo-from-balanced`)
 
