@@ -84,6 +84,16 @@ def test_a_network_against_itself_scores_zero(networks):
         assert results[4 * d] == results[4 * d + 1] == results[4 * d + 2] == results[4 * d + 3]
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a graphics card")
+def test_the_graphics_card_plays_the_same_hands(networks):
+    """Not always every hand: the graphics card rounds a little differently, so when two answers score almost
+    exactly the same, it can pick the other one."""
+    match = {"bot": "net:" + networks["claims"], "vs": "net:" + networks["discards"], "deals": 50, "first_deal": FIRST}
+    on_cpu, _ = play_match(**match, device="cpu")
+    on_card, _ = play_match(**match, device="cuda", workers=4)
+    assert sum(on_cpu[number] == on_card[number] for number in on_cpu) >= 196      # of 200
+
+
 def test_the_workers_do_not_load_pytorch():
     """It would cost about 1 GB of memory per worker."""
     code = "import sys, ml.tables; print('torch' in sys.modules, 'numpy' in sys.modules)"

@@ -67,6 +67,39 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 
 ## Log
 
+### 2026-12-29: Faster test matches and lighter training games (branch `faster-matches`)
+
+**Why.** A match of 10,000 deals takes 10 to 11 minutes, and the tuning of PPO needs many of them. About two thirds
+of that time went into asking the network about one position at a time. But a network needs about as long for one
+position as for hundreds of positions at once.
+
+**What changed**
+- *Hands are played side by side* (`ml/tables.py`). Every worker (one CPU core) plays up to 500 hands at the same time.
+  When a network has to decide something, that hand waits and the worker goes on with the next one. When all its hands
+  are waiting, the worker sends the questions to the main process. That one has the networks and answers the questions
+  of all workers in one go, on the graphics card if there is one.
+- *The workers no longer load PyTorch*, which takes about 1 GB of memory each, so about 14 GB with 14 workers. For that,
+  the input grid can now also be made without PyTorch, straight in its packed form (`encode_bytes` in `ml/encode.py`).
+- *Self-play during training* already asked its questions in batches. It now uses the same tables, so there is only one
+  copy of this code, and training needs less memory too.
+- *"Same tile as GreedyBot"* is now only counted where the tested bot sits in seat 0. Working out GreedyBot's tile took
+  a fifth of the time, and a quarter of the hands is still more than 100,000 discards in a big match.
+
+The commands stay the same. New: `--device cpu` if the graphics card is busy.
+
+**Checked, with small tests on the processor**
+- Matches: hand for hand the same results as the old way, with one or two networks, with learned and fixed pongs and
+  kongs, at a mixed table, and with random bots (`ml/test_tables.py`).
+- Training games: with the same seed, every row (what the network saw, what it answered) is exactly the same as with the
+  old code, for every way of deciding pongs and kongs, and with other bots at the table.
+- The two ways to make the input grid give the same bytes in every position of 16 hands.
+- A worker that makes a mistake or dies is reported. Before, the main process could wait forever.
+
+**Still to check on the graphics card**, once training may run again: the speed, the memory, and whether an old match gives the
+same numbers again. A good one is the best bot against its parent (+0.222, 618 seconds the old way). A few hands may
+differ: the graphics card rounds a little differently, so when two answers score almost exactly the same, it can pick the
+other one.
+
 ### 2026-12-29: Pongs and kongs wait for the tuning of PPO (branch `learn-pong-kong`)
 
 **On hold.** xiaopang decided that PPO is tuned on discards first (KL penalty, exploration, reward scaling; branch
