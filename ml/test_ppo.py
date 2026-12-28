@@ -122,6 +122,17 @@ def test_critic_training_only_moves_the_value_head(played):
     assert moved and all(k.startswith("value_head.") for k in moved)
 
 
+def apart(one, other, start):
+    """How far apart are two networks that were trained from the same `start`? 0 = equal. 0.5 = the gap between them is half
+    as big as the way they moved. Measured for each part of the network (its body, each head); returns the largest."""
+    gap, way = {}, {}
+    for name in one:
+        part = name.split(".")[0]
+        gap[part] = gap.get(part, 0) + (one[name] - other[name]).pow(2).sum().item()
+        way[part] = way.get(part, 0) + (one[name] - start[name]).pow(2).sum().item()
+    return max((gap[part] / way[part]) ** 0.5 for part in gap)
+
+
 @pytest.mark.parametrize("claim_head, chow_head", [(False, False), (True, False), (True, True)])
 def test_resume_carries_on_exactly(tmp_path, claim_head, chow_head):
     """3 iterations in one go must give the same network as 2 iterations, a 'power cut', and a
@@ -136,10 +147,10 @@ def test_resume_carries_on_exactly(tmp_path, claim_head, chow_head):
     straight = torch.load(tmp_path / "straight.pt", map_location="cpu")["state_dict"]
     resumed = torch.load(tmp_path / "cut.pt", map_location="cpu")["state_dict"]
     start = small_network(claim_head, chow_head).state_dict()
-    # The GPU adds numbers up in a slightly different order from run to run, so allow a tiny
-    # difference (1e-5). Training itself moved the weights about 100 times further than that.
-    for name in straight:
-        assert torch.allclose(straight[name], resumed[name], atol=1e-5), name
+    # On the CPU the two are exactly equal. The GPU adds numbers up in a slightly different order from run to run, so allow
+    # a small gap: 1% of the way they moved. Tried out with mistakes made on purpose: rounding-sized noise gives up to 0.6%,
+    # forgetting the critic's progress 4% or more, forgetting Adam's memory, the random numbers or the next deals 27% or more.
+    assert apart(straight, resumed, start) < 0.01
     assert max((straight[k] - start[k]).abs().max().item() for k in straight) > 1e-3
     lines = [json.loads(line) for line in open(tmp_path / "cut.jsonl")]
     assert [line["iteration"] for line in lines] == [1, 2, 3]
