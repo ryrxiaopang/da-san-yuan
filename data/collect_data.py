@@ -1,6 +1,7 @@
 """
-Collect training data: 4 GreedyBots play hands of Singapore mahjong, and every
-discard is saved as one row in the format ml/train_bc.py expects.
+Collect training data: 4 copies of a rule-based teacher bot (GreedyBot unless you say
+otherwise) play hands of Singapore mahjong, and every discard is saved as one row in the
+format ml/train_bc.py expects.
 
 Run it with:   python data/collect_data.py --games 5000 --out greedy_games.pt
 Faster:        python data/collect_data.py --games 20000 --workers 14 --out datasets/greedy_20k.pt
@@ -9,6 +10,7 @@ Faster:        python data/collect_data.py --games 20000 --workers 14 --out data
 More data:     python data/collect_data.py --games 20000 --workers 14 --first-game-id 20000 --out datasets/greedy_20k_part1.pt
                (each hand's wall is shuffled from its number, so a new range of
                numbers gives new hands, and the files can be trained on together)
+Other teacher: python data/collect_data.py --teacher balanced_discards --games 20000 --workers 14 --out datasets/balanced_20k.pt
 Then:          python ml/train_bc.py greedy_games.pt
 Needs:         pip install -r requirements.txt
 
@@ -20,7 +22,7 @@ What is saved (one row per discard, from the discarding bot's own point of view)
     game_id  (N,)          which hand the row came from (train/test are split by this)
     states   (N, 49, 34)   the input grid, float16 (see ml/encode.py)
     masks    (N, 34)       True where that tile was legal to discard
-    labels   (N,)          the tile GreedyBot discarded, 0-33
+    labels   (N,)          the tile the teacher discarded, 0-33
     seat     (N,)          extras for debugging and RL; train_bc.py ignores them
     turn     (N,)
     won      (N,)          True if this seat won the hand
@@ -39,19 +41,22 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from bots.greedy_bot import GreedyBot          # noqa: E402
+from bots.plan_bot import BalancedDiscardBot   # noqa: E402
 from engine.game import Game, TableState       # noqa: E402
 from engine.view import view_for               # noqa: E402
 from ml.encode import encode                   # noqa: E402
+
+TEACHERS = {b.name: b for b in (GreedyBot, BalancedDiscardBot)}
 
 
 CHUNK = 20_000   # pack grids into blocks this size as we go, to keep memory use down
 
 
-def collect(num_games, seed=0, progress_every=500, first_game_id=0):
+def collect(num_games, seed=0, progress_every=500, first_game_id=0, teacher="greedy"):
     """Play `num_games` hands and return the rows as a dict of tensors.
     Hands are numbered first_game_id, first_game_id + 1, ... so that several
     workers can each play their own block of hands without clashing ids."""
-    bots = [GreedyBot() for _ in range(4)]
+    bots = [TEACHERS[teacher]() for _ in range(4)]
     rows = {"game_id": [], "seat": [], "turn": [], "states": [], "masks": [], "labels": []}
     packed_states, packed_masks = [], []     # finished blocks of CHUNK rows
     won, points = [], []
@@ -121,17 +126,17 @@ def collect(num_games, seed=0, progress_every=500, first_game_id=0):
 
 def _worker(job):
     """Run by each worker process: play one block of hands."""
-    num_games, seed, first_game_id = job
-    return collect(num_games, seed, first_game_id=first_game_id)
+    num_games, seed, first_game_id, teacher = job
+    return collect(num_games, seed, first_game_id=first_game_id, teacher=teacher)
 
 
-def collect_parallel(num_games, seed, workers, first_game_id=0):
+def collect_parallel(num_games, seed, workers, first_game_id=0, teacher="greedy"):
     """Split the hands into equal blocks, play the blocks at the same time on
     separate CPU cores, then join the rows back together in order."""
     if workers <= 1:
-        return collect(num_games, seed, first_game_id=first_game_id)
+        return collect(num_games, seed, first_game_id=first_game_id, teacher=teacher)
     block = -(-num_games // workers)          # hands per worker, rounded up
-    jobs = [(min(block, num_games - start), seed, first_game_id + start)
+    jobs = [(min(block, num_games - start), seed, first_game_id + start, teacher)
             for start in range(0, num_games, block)]
     with multiprocessing.Pool(len(jobs)) as pool:
         results = pool.map(_worker, jobs)
@@ -149,10 +154,13 @@ def main():
     parser.add_argument("--first-game-id", type=int, default=0,
                         help="number of the first hand; give each new file its own range "
                              "(e.g. 20000 after a 20,000-hand file) so files can be combined")
+    parser.add_argument("--teacher", default="greedy", choices=sorted(TEACHERS),
+                        help="the bot that plays all 4 seats, and whose discards the network will copy")
     args = parser.parse_args()
 
     start = time.time()
-    data, hands_won = collect_parallel(args.games, args.seed, args.workers, args.first_game_id)
+    data, hands_won = collect_parallel(args.games, args.seed, args.workers, args.first_game_id,
+                                       args.teacher)
     torch.save(data, args.out)
     size_mb = os.path.getsize(args.out) / 1e6
     print(f"Saved {len(data['labels']):,} discards from {args.games:,} hands to {args.out} "

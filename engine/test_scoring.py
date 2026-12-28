@@ -149,6 +149,52 @@ def test_four_concealed_pongs_needs_self_draw_or_pair_wait():
     assert "Four concealed pongs" in names(s)
 
 
+# ------------------------------------------------------------ hands added from the Seedly guide (Dec 2026)
+def test_mixed_terminals_and_honours_is_two_on_top_of_all_pongs():
+    # Seat South, round East: the West pong scores nothing. 2 all pongs + 2 mixed terminals = 4.
+    s = score("999p W W W 11s", "1s", [pong("1m"), pong("9m")], seat=1)
+    assert sorted(names(s)) == ["All pongs (pong pong hu)", "Mixed terminals and honours"] and s.tai == 4
+    s = score("888p W W W 11s", "1s", [pong("1m"), pong("9m")], seat=1)   # one pong of 8s spoils it
+    assert "Mixed terminals and honours" not in names(s)
+
+
+def test_all_terminals_is_five():
+    s = score("999p 111p 11s", "1s", [pong("1m"), pong("9m")], seat=1)
+    assert "All terminals" in names(s) and "Mixed terminals and honours" not in names(s) and s.tai == 5
+    s = score("123p 999p 11s", "1s", [pong("1m"), pong("9m")], seat=1)    # a 1-2-3 run is not a terminal set
+    assert "All terminals" not in names(s) and s.tai == 0
+
+
+def test_all_honours_is_not_mixed_terminals():
+    s = score("E E E W W W Rd Rd", "Rd", [pong("S"), pong("Gr")], seat=1)
+    assert "All honours" in names(s) and "Mixed terminals and honours" not in names(s)
+
+
+def test_pure_green():
+    s = score("234s 666s 88s", "8s", [pong("Gr"), chow("2s")], seat=1)
+    assert "Pure green" in names(s) and s.tai == 5
+    s = score("234s 666s Gr Gr", "Gr", [pong("8s"), chow("2s")], seat=1)  # the dragon may be the pair
+    assert "Pure green" in names(s) and s.tai == 5
+    # 5, 7 and 9 bamboo have red on them: this is an ordinary half flush + dragon pong.
+    s = score("456s 666s 88s", "8s", [pong("Gr"), chow("2s")], seat=1)
+    assert "Pure green" not in names(s) and s.tai == 3
+
+
+def test_animals():
+    s = score("456p 789s 234s 99m a1 a2 a3", "3s", [chow("1m")], seat=1)
+    assert s.raw_tai == 3                                               # 1 each, no set yet
+    s = score("456p 789s 234s 99m a1 a2 a3 a4", "3s", [chow("1m")], seat=1)
+    assert "Complete animal set" in names(s) and s.raw_tai == 5         # 4 animals + 1 for the set
+
+
+def test_replacement_tile_wins():
+    s = score("456p 789s 234s 99m", "3s", [chow("1m")], seat=1, self_draw=True, bonus_replacement=True)
+    assert names(s) == ["Win on flower/animal replacement"] and s.tai == 1
+    s = score("456p 789s 234s 99m", "3s", [chow("1m")], seat=1, self_draw=True,
+              kong_replacement=True, kong_on_kong=True)
+    assert names(s) == ["Kong on kong"] and s.tai == 5                  # replaces the 1 tai for one kong
+
+
 # ------------------------------------------------------------ bonus tiles and context
 def test_bonus_tiles():
     # Seat East: f1 and g1 match (1 each), a1 is an animal (1), f3 doesn't match.

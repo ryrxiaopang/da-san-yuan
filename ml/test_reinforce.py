@@ -85,3 +85,14 @@ def test_entropy_bonus_without_a_clone_keeps_choices_open():
     entropy = [reinforce_step(model, None, optimizer, rows, nothing, nothing, 0.2, 0.0, False,
                               entropy_weight=1.0)["entropy"] for _ in range(20)]
     assert entropy[-1] > entropy[0]
+
+
+def test_opponent_bots_play_their_own_seats():
+    """With opponent bots in seats 1 and 3, rows must only come from seats 0 and 2,
+    and the chips must still add up to zero."""
+    play = SelfPlay(workers=1)
+    seats = {0: ("net", "defensive", "net", "balanced"), 1: ("net", "hightai", "net", "greedy")}
+    rows, chips = play.play(small_network(), range(10_000_000, 10_000_002), 1, 3.0, "cpu", seats)
+    play.close()
+    assert set(rows["seat"].tolist()) <= {0, 2} and len(rows["seat"]) > 0
+    assert (chips.sum(dim=1) == 0).all()

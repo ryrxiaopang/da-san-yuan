@@ -120,6 +120,16 @@ def test_collected_data(tmp_path):
     assert states.shape[1] == NUM_PLANES
 
 
+def test_other_teacher_labels_are_that_bots_discards():
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "data"))
+    from collect_data import collect
+
+    greedy, _ = collect(num_games=3, seed=7, progress_every=10**9)
+    balanced, _ = collect(num_games=3, seed=7, progress_every=10**9, teacher="balanced_discards")
+    assert balanced["masks"][torch.arange(len(balanced["labels"])), balanced["labels"]].all()
+    assert balanced["labels"].tolist() != greedy["labels"].tolist()
+
+
 def test_packing_in_blocks_changes_nothing():
     sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "data"))
     import collect_data

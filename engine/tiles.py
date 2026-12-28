@@ -33,6 +33,8 @@ ANIMALS = range(42, 46)      # a1-a4
 
 # The 13 tiles of Thirteen Orphans: every 1 and 9, every wind, every dragon.
 ORPHANS = (0, 8, 9, 17, 18, 26, 27, 28, 29, 30, 31, 32, 33)
+TERMINALS = (0, 8, 9, 17, 18, 26)             # every 1 and 9
+GREENS = (19, 20, 21, 23, 25, GREEN)          # tiles with only green on them: 2s 3s 4s 6s 8s, green dragon
 
 HONOUR_NAMES = ["E", "S", "W", "N", "Rd", "Gr", "Wh"]
 ANIMAL_NAMES = ["cat", "rat", "rooster", "centipede"]
@@ -48,6 +50,11 @@ def is_bonus(tile):
 def is_suited(tile):
     """Characters, dots or bamboo (the tiles that can form runs)."""
     return tile < 27
+
+
+def is_flower(tile):
+    """One of the 8 flowers (seasons f1-f4 and plants g1-g4). Animals are not flowers."""
+    return tile in SEASONS or tile in PLANTS
 
 
 def is_honour(tile):

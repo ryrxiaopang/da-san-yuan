@@ -82,12 +82,16 @@ def fixed_rule_action(view, rules):
     return rules.choose_action(view)
 
 
-def advance(game, rules):
+def advance(game, rules, opponents=None):
     """Play the fixed-rule moves until the network must discard. Returns that seat's
-    view, or None if the hand is over."""
+    view, or None if the hand is over. opponents: {seat: bot} for seats played by a
+    rule-based bot instead of the network (that bot makes all of its seat's moves)."""
     while not game.is_over():
         seat = game.to_act()
         view = view_for(game, seat)
+        if opponents and seat in opponents:
+            game.apply(seat, opponents[seat].choose_action(view))
+            continue
         action = fixed_rule_action(view, rules)
         if action is None:
             return view
@@ -96,13 +100,23 @@ def advance(game, rules):
 
 
 def play_worker(conn):
-    """One CPU core. Gets a list of (game number, deal), plays those games side by side,
-    asks the main process for all the discards at once, and finally sends the chips."""
+    """One CPU core. Gets a list of (game number, deal, seats), plays those games side by side,
+    asks the main process for all the discards at once, and finally sends the chips.
+    seats: None (the network in all 4 seats) or 4 names, "net" or an opponent bot's name."""
+    from tools.evaluate import make_bot
     torch.set_num_threads(1)
     rules = GreedyBot()
+    bots = {}                                                  # one copy of each opponent bot per worker
     while (jobs := conn.recv()) is not None:
-        games = {number: Game(**deal_setup(deal)) for number, deal in jobs}
-        waiting = {number: advance(game, rules) for number, game in games.items()}
+        games = {number: Game(**deal_setup(deal)) for number, deal, _ in jobs}
+        opponents = {}
+        for number, _, seats in jobs:
+            opponents[number] = {}
+            for seat, name in enumerate(seats or []):
+                if name != "net":
+                    bots.setdefault(name, make_bot(name, None))
+                    opponents[number][seat] = bots[name]
+        waiting = {number: advance(game, rules, opponents[number]) for number, game in games.items()}
         while True:
             waiting = {number: view for number, view in waiting.items() if view is not None}
             if not waiting:
@@ -113,7 +127,7 @@ def play_worker(conn):
                        list(waiting), [view.seat for view in waiting.values()]))
             for (number, view), tile in zip(waiting.items(), conn.recv()):
                 games[number].apply(view.seat, Action("discard", tile))
-                waiting[number] = advance(games[number], rules)
+                waiting[number] = advance(games[number], rules, opponents[number])
         conn.send({number: game.result.deltas for number, game in games.items()})
 
 
@@ -129,10 +143,14 @@ class SelfPlay:
             self.conns.append(ours)
             self.processes.append(process)
 
-    def play(self, model, deals, repeats, temperature, device):
+    def play(self, model, deals, repeats, temperature, device, seats=None):
         """Returns one row per discard: states (packed), masks, actions, game, seat;
-        and chips [deals * repeats, 4]. Game number = deal index * repeats + repeat."""
-        jobs = [(d * repeats + r, deal) for d, deal in enumerate(deals) for r in range(repeats)]
+        and chips [deals * repeats, 4]. Game number = deal index * repeats + repeat.
+        seats: optional {game number: 4 names} to put opponent bots in some seats
+        (see play_worker); rows only come from the network's seats."""
+        seats = seats or {}
+        jobs = [(d * repeats + r, deal, seats.get(d * repeats + r))
+                for d, deal in enumerate(deals) for r in range(repeats)]
         active = []
         for i, conn in enumerate(self.conns):
             conn.send(jobs[i::len(self.conns)])

@@ -37,6 +37,7 @@ command again with --resume and it carries on from there.
 import argparse
 import json
 import os
+import random
 import sys
 import time
 
@@ -131,6 +132,19 @@ def train_critic(clone, optimizer, rows, returns, minibatch=8192):
         optimizer.step()
 
 
+def choose_seats(game_count, opponents, share, rng):
+    """Which games get opponent bots, and where. In a share of the games the network keeps 2
+    random seats and the other 2 go to random bots from `opponents`; the rest is plain self-play.
+    Returns {game number: 4 seat names} for the games with bots."""
+    seats = {}
+    for number in range(game_count):
+        if opponents and rng.random() < share:
+            names = ["net", "net"] + [rng.choice(opponents) for _ in range(2)]
+            rng.shuffle(names)
+            seats[number] = tuple(names)
+    return seats
+
+
 def save_resume(path, state):
     """Write to a temporary file first, then swap it in: a power cut while writing can't
     leave a half-written resume file behind."""
@@ -140,7 +154,10 @@ def save_resume(path, state):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="PPO self-play training (see the top of this file)")
-    ap.add_argument("--init", default="bc_model.pt", help="clone to start from (with a value head)")
+    ap.add_argument("--init", default="bc_model.pt", help="network to start from; also the anchor of the KL rope")
+    ap.add_argument("--critic", help="network whose frozen body + value head is the critic (default: --init). "
+                    "Needed when --init has no value head, e.g. when carrying on from an earlier PPO bot")
+    ap.add_argument("--critic-head", help="resume file of an earlier PPO run: start from the value head it trained")
     ap.add_argument("--out", default="runs/ppo.pt")
     ap.add_argument("--iterations", type=int, default=300)
     ap.add_argument("--deals", type=int, default=256, help="different deals per iteration")
@@ -155,16 +172,22 @@ def main(argv=None):
     ap.add_argument("--target-kl", type=float, default=0.01)
     ap.add_argument("--entropy-weight", type=float, default=0.0)
     ap.add_argument("--kl-weight", type=float, default=0.02, help="safety rope to the clone")
+    ap.add_argument("--opponents", default="", help="rule-based bots that also sit at the training "
+                    "table, e.g. balanced,hightai,defensive (default: only self-play)")
+    ap.add_argument("--opponent-share", type=float, default=0.5, help="share of games with opponent bots")
     ap.add_argument("--workers", type=int, default=1)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--check-every", type=int, default=0,
-                    help="every N iterations, save and play duplicate deals vs GreedyBot (0 = never)")
+                    help="every N iterations, save and play duplicate deals (0 = never)")
     ap.add_argument("--check-deals", type=int, default=2000)
+    ap.add_argument("--check-vs", default="greedy", help="opponents in the checks, as in tools/evaluate.py --vs")
     ap.add_argument("--resume-every", type=int, default=10, help="save everything needed to resume every N iterations")
     ap.add_argument("--resume", action="store_true", help="carry on from runs/NAME_resume.pt if it exists")
     args = ap.parse_args(argv)
     if args.baseline == "deal" and args.repeats < 2:
         ap.error("--baseline deal needs --repeats of at least 2")
+    if args.baseline == "deal" and args.opponents:
+        ap.error("--baseline deal compares plays of the same deal, which differ once bots sit in different seats")
 
     torch.manual_seed(args.seed)
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -172,11 +195,19 @@ def main(argv=None):
     # exactly the network that played.
     model = load_model(args.init, device)
     model.value_head = None                                    # the player is just the discard part
-    clone = load_model(args.init, device, value_head=True)     # frozen, except its value head
-    for name, weight in clone.named_parameters():
+    # Two frozen helpers. The anchor: the starting network, which the KL rope pulls towards.
+    # The critic: a network's body (frozen) with a value head that keeps learning.
+    clone = load_model(args.init, device)
+    critic = load_model(args.critic or args.init, device, value_head=True)
+    if args.critic_head:
+        critic.value_head.load_state_dict(torch.load(args.critic_head, map_location=device,
+                                                     weights_only=False)["value_head"])
+    for weight in clone.parameters():
+        weight.requires_grad_(False)
+    for name, weight in critic.named_parameters():
         weight.requires_grad_(name.startswith("value_head."))
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
-    critic_optimizer = torch.optim.Adam(clone.value_head.parameters(), lr=1e-4)
+    critic_optimizer = torch.optim.Adam(critic.value_head.parameters(), lr=1e-4)
     checkpoint = torch.load(args.init, map_location="cpu")
     history = args.out.replace(".pt", ".jsonl")
 
@@ -189,14 +220,14 @@ def main(argv=None):
             f.write(json.dumps(record) + "\n")
 
     def check(iteration):
-        """Save the network, then play duplicate deals with it against 3 GreedyBots."""
+        """Save the network, then play duplicate deals with it (against 3 GreedyBots by default)."""
         path = args.out.replace(".pt", f"_{iteration}.pt")
         save(path, iteration)
-        result = evaluate("net", "greedy", args.check_deals, FIRST_CHECK_DEAL, args.workers, path)
+        result = evaluate("net", args.check_vs, args.check_deals, FIRST_CHECK_DEAL, args.workers, path)
         mean, low, high = result["chips"]
         note(iteration=iteration, chips=mean, low=low, high=high, win_rate=result["win_rate"],
              deal_in_rate=result["deal_in_rate"], agreement=result["agreement"][0])
-        print(f"  check after {iteration} iterations: {mean:+.3f} chips per hand vs GreedyBot "
+        print(f"  check after {iteration} iterations: {mean:+.3f} chips per hand vs {args.check_vs} "
               f"(95% CI {low:+.3f} to {high:+.3f}), won {result['win_rate']:.1%}, "
               f"same discard as GreedyBot {result['agreement'][0]:.1%}", flush=True)
 
@@ -208,7 +239,7 @@ def main(argv=None):
     if args.resume and os.path.exists(resume_path):
         state = torch.load(resume_path, map_location=device, weights_only=False)
         model.load_state_dict(state["model"])
-        clone.value_head.load_state_dict(state["value_head"])
+        critic.value_head.load_state_dict(state["value_head"])
         optimizer.load_state_dict(state["optimizer"])
         critic_optimizer.load_state_dict(state["critic_optimizer"])
         torch.set_rng_state(state["rng"].cpu())
@@ -228,15 +259,18 @@ def main(argv=None):
         start = time.time()
         deals = range(next_deal, next_deal + args.deals)
         next_deal += args.deals
-        rows, chips = selfplay.play(model, deals, args.repeats, args.temperature, device)
+        # The same seats for the same iteration after a resume: the choice only depends on seed + iteration.
+        seats = choose_seats(args.deals * args.repeats, [o for o in args.opponents.split(",") if o],
+                             args.opponent_share, random.Random(args.seed * 1_000_003 + iteration))
+        rows, chips = selfplay.play(model, deals, args.repeats, args.temperature, device, seats)
         play_time = time.time() - start
 
         returns = chips[rows["game"], rows["seat"]] / VALUE_SCALE
         if args.baseline == "deal":
             advantage = returns - same_deal_baseline(chips, args.repeats)[rows["game"], rows["seat"]] / VALUE_SCALE
         else:
-            advantage = gae(rows, critic_values(clone, rows), returns, args.gae_lambda)
-            train_critic(clone, critic_optimizer, rows, returns)    # after its guesses were used
+            advantage = gae(rows, critic_values(critic, rows), returns, args.gae_lambda)
+            train_critic(critic, critic_optimizer, rows, returns)    # after its guesses were used
         stats = ppo_update(model, clone, optimizer, rows, advantage, args.temperature, args.epochs,
                            args.minibatch, args.clip, args.target_kl, args.kl_weight, args.entropy_weight)
         note(iteration=iteration, seconds=time.time() - start, **stats)
@@ -250,7 +284,7 @@ def main(argv=None):
         if args.resume_every and (iteration % args.resume_every == 0 or iteration == args.iterations):
             save_resume(resume_path, {
                 "iteration": iteration, "next_deal": next_deal, "model": model.state_dict(),
-                "value_head": clone.value_head.state_dict(), "optimizer": optimizer.state_dict(),
+                "value_head": critic.value_head.state_dict(), "optimizer": optimizer.state_dict(),
                 "critic_optimizer": critic_optimizer.state_dict(), "rng": torch.get_rng_state(),
                 "cuda_rng": torch.cuda.get_rng_state() if device == "cuda" else None})
     save(args.out, args.iterations)
