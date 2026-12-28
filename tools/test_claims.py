@@ -1,4 +1,4 @@
-"""Tests for the pong/kong tools: make_claim_clone.py, analyze_claims.py, compare_baselines.py --claims.
+"""Tests for the pong/kong tools: make_claim_clone.py, learn_both_ways.py, analyze_claims.py, compare_baselines.py --claims.
 
 Run:  python -m pytest tools/test_claims.py -q
 Everything runs inside the test process with a tiny network, so these tests need little memory."""
@@ -18,7 +18,7 @@ from ml.decisions import NUM_CHOICES, PASS_CHOICE, PONG_CHOICE  # noqa: E402
 from ml.encode import NUM_PLANES                               # noqa: E402
 from ml.model import build_model, load_model                   # noqa: E402
 from ml.train_reinforce import SelfPlay                        # noqa: E402
-from tools import analyze_claims, make_claim_clone             # noqa: E402
+from tools import analyze_claims, learn_both_ways, make_claim_clone             # noqa: E402
 from tools.compare_baselines import compare                    # noqa: E402
 from tools.evaluate import deal_setup, make_bot                # noqa: E402
 
@@ -109,6 +109,34 @@ def test_make_claim_clone_end_to_end_and_ppo_can_start_from_it(tmp_path):
     trained = torch.load(tmp_path / "ppo.pt", map_location="cpu")
     assert trained["claim_head"] and trained["claim_rule"] == rule
     assert trained["ppo"]["claim_lambda"] == best                                # train_ppo.py took it from clone.pt
+
+
+# ------------------------------------------------------------ learn_both_ways.py
+def test_learn_both_ways_end_to_end(tmp_path, monkeypatch):
+    old, out = save_network(tmp_path / "old.pt", claim_head=True), tmp_path / "both"
+    command = ["--network", old, "--out", str(out), "--workers", "0", "--tiny"]
+    chips = {"chips": (0.3, 0.2, 0.4)}                                           # clearly better: 0.3, at least 0.2
+    monkeypatch.setattr(learn_both_ways, "evaluate", lambda bot, vs, deals, workers: chips)
+    learn_both_ways.main(command)
+    first = learn_both_ways.FIRST_DEAL
+    for number in (1, 2):                                                        # every round has its own walls
+        rows = torch.load(out / f"hands{number}.pt")
+        assert set(rows["game"].tolist()) <= set(range(first + 32 * (number - 1), first + 32 * number))
+        assert rows["masks"][:, PASS_CHOICE].all()                               # only pong/kong questions
+    new = load_model(out / "start.pt")
+    state, mask = torch.rand(5, NUM_PLANES, 34), torch.rand(5, 34) > 0.5
+    assert torch.equal(new(state, mask), load_model(old)(state, mask))           # exactly the same discards
+    same = [torch.equal(a, b) for a, b in zip(new.state_dict().values(), load_model(out / "round2.pt").state_dict().values())]
+    assert all(same) and not torch.equal(new.claim_head[0].weight, load_model(old).claim_head[0].weight)
+
+    # Run again: only the step without a result is done. This time the test isn't clear, so the old network stays.
+    times = {f.name: f.stat().st_mtime_ns for f in out.iterdir() if f.name not in ("start.pt", "result.json")}
+    os.remove(out / "result.json")
+    chips["chips"] = (0.3, -0.1, 0.7)
+    learn_both_ways.main(command)
+    assert times == {name: (out / name).stat().st_mtime_ns for name in times}
+    assert (out / "start.pt").read_bytes() == open(old, "rb").read()
+    assert json.load(open(out / "result.json"))["start.pt is"] == "old"
 
 
 # ------------------------------------------------------------ analyze_claims.py
