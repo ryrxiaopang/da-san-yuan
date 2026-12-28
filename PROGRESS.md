@@ -11,8 +11,8 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 | Task | Status |
 |---|---|
 | The network can answer "pass, pong or kong?" (claim head), in self-play, PPO and at the table | Done: `ml/decisions.py`, `ml/model.py` |
-| Copy a fixed pong/kong rule first, so PPO starts from the level we have (`tools/make_claim_clone.py`) | Code done and tested on tiny data; the real run is next |
-| Short check run of PPO on discards + claims (60 rounds) | Waiting for the PC |
+| Copy a fixed pong/kong rule first, so PPO starts from the level we have (`tools/make_claim_clone.py`) | Code done and tested on tiny data. On hold since 29 Dec: PPO is tuned on discards first (see below) |
+| Short check run of PPO on discards + claims (60 rounds) | After the copy |
 | Long runs, 3 seeds, then 10,000-deal tests against the parent and against its own fixed-rule version | After the check run |
 | Control: the same training with the fixed rule | After the long runs |
 
@@ -66,6 +66,95 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 | Save the work on a branch + PR, update docs for teammates | Done: branch `week1-clone` |
 
 ## Log
+
+### 2026-12-29: The rule-based bots think faster, with the same choices (branch `faster-matches`)
+
+**Why.** In a match against the balanced bot, that bot's own thinking took three quarters of the time, and the graphics
+card can't help with it. GreedyBot uses the same calculations, and so does the "balanced" rule for pongs and kongs, which
+is worked out for every pong/kong question during training.
+
+**What changed**
+- *A drawn tile only changes its own suit* (`engine/shanten.py`). To find the tiles that would help a hand, the old code
+  worked out the whole hand again for every tile. Now the rest of the hand is worked out once, and only the suit of the
+  drawn tile is tried again. Small patterns are remembered, because the same ones come up all the time.
+- *The balanced and high-tai bots skip what can't matter* (`_better_draws` in `bots/plan_bot.py`). One tile brings a plan
+  at most one step closer. So they only look at plans that would beat the hand's value now with one step less, and only at
+  the tiles that help one of those plans.
+- *Ping hu* (runs only) had its own copy of the shanten calculation. It now uses the normal one with pongs switched off.
+
+**Checked, on one processor core**
+- Old and new code side by side in 5,490 positions, with random players at some tables for strange hands: the same move
+  every time for all five rule-based bots, and the same value for every plan.
+- 240 whole hands between balanced, high-tai, GreedyBot and defensive: the same chips in every hand.
+- New tests compare both short cuts with the slow way, which tries every tile.
+- Time per decision: balanced from 2.9 to 0.4 milliseconds, GreedyBot from 1.4 to 0.1. A whole hand of rule-based bots:
+  from 126 to 20 milliseconds, with half the memory.
+
+**Still to check**, once training may run again: an old match against the balanced bot must give the same numbers again
+(best bot: +0.691, 634 seconds the old way).
+
+### 2026-12-29: Faster test matches and lighter training games (branch `faster-matches`)
+
+**Why.** A match of 10,000 deals takes 10 to 11 minutes, and the tuning of PPO needs many of them. About two thirds
+of that time went into asking the network about one position at a time. But a network needs about as long for one
+position as for hundreds of positions at once.
+
+**What changed**
+- *Hands are played side by side* (`ml/tables.py`). Every worker (one CPU core) plays up to 500 hands at the same time.
+  When a network has to decide something, that hand waits and the worker goes on with the next one. When all its hands
+  are waiting, the worker sends the questions to the main process. That one has the networks and answers the questions
+  of all workers in one go, on the graphics card if there is one.
+- *The workers no longer load PyTorch*. With it, a worker took 0.55 GB of memory (and reserved 1.45 GB) before it had
+  played anything; now that is 0.02 GB. So 14 workers should save about 7 of the 12 GB that a training run took. For
+  that, the input grid can now also be made without PyTorch, straight in its packed form (`encode_bytes` in
+  `ml/encode.py`).
+- *Self-play during training* already asked its questions in batches. It now uses the same tables, so there is only one
+  copy of this code, and training needs less memory too.
+- *"Same tile as GreedyBot"* is now only counted where the tested bot sits in seat 0. Working out GreedyBot's tile took
+  a fifth of the time, and a quarter of the hands is still more than 100,000 discards in a big match.
+
+The commands stay the same. New: `--device cpu` if the graphics card is busy.
+
+**Checked, with small tests on the processor**
+- Matches: hand for hand the same results as the old way, with one or two networks, with learned and fixed pongs and
+  kongs, at a mixed table, and with random bots (`ml/test_tables.py`).
+- Training games: with the same seed, every row (what the network saw, what it answered) is exactly the same as with the
+  old code, for every way of deciding pongs and kongs, and with other bots at the table.
+- The two ways to make the input grid give the same bytes in every position of 16 hands.
+- A worker that makes a mistake or dies is reported. Before, the main process could wait forever.
+
+**Still to check on the graphics card**, once training may run again: the speed, the memory, and whether an old match gives the
+same numbers again. A good one is the best bot against its parent (+0.222, 618 seconds the old way). A few hands may
+differ: the graphics card rounds a little differently, so when two answers score almost exactly the same, it can pick the
+other one.
+
+### 2026-12-29: Pongs and kongs wait for the tuning of PPO (branch `learn-pong-kong`)
+
+**On hold.** xiaopang decided that PPO is tuned on discards first (KL penalty, exploration, reward scaling; branch
+`ppo-tuning`). Pongs, kongs and later chows are trained after that. This order makes sense: the pong/kong training
+starts from the best discard bot and uses the same PPO settings, and the tuning may change both. The copy step had
+only just started and was stopped, so nothing is lost. It has to run again from the new best bot, with a new `--out`
+folder (the tool skips steps whose result is already in the folder).
+
+**Two small changes while waiting**
+- *The copy tool knows the temperature* (`tools/make_claim_clone.py --temperature`, default 5). The copy is meant to try
+  another answer 10% of the time during PPO, but that only works out for the temperature it was made for: used at
+  temperature 3, the same copy would try another answer only 2.5% of the time, and at temperature 8 it would be 20%.
+  So if the tuning picks another temperature, the copy step gets the same one.
+- *A calmer test for "training carries on exactly after a power cut"* (`ml/test_ppo.py`). It failed once by chance during
+  the tuning. Carrying on works exactly right: on the processor, a run that is cut and resumed ends up equal to
+  one in one go, down to the last digit. The graphics card adds numbers up in a slightly different order every time, and
+  the old limit (0.00001 per weight) was too close to that rounding. The test now compares the gap between the two
+  networks with the way they moved during the training, and allows 1%. Checked with mistakes made on purpose:
+
+  | What goes wrong | Gap, as a share of the way moved |
+  |---|---|
+  | Nothing (processor) | 0 |
+  | Only rounding-sized noise, as on the graphics card | at most 0.6% |
+  | The critic's progress is forgotten | 4% to 7% |
+  | Adam's memory is forgotten (the optimizer keeps running averages of the past steps) | 27% to 78% |
+  | The random numbers start again | 49% to 70% |
+  | The same deals are played again | 50% to 59% |
 
 ### 2026-12-28: The network can decide pongs and kongs (branch `learn-pong-kong`)
 
