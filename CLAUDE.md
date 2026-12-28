@@ -68,7 +68,10 @@ Against 3 GreedyBots over 10,000 deals: balanced +0.986, defensive +0.035 (level
 to balanced (−1.108, CI −1.380 to −0.836), so beating GreedyBot alone is no longer enough.
 The balanced bot was cloned (`tools/make_balanced_clone.py`: 98.3% same discard, level with its teacher).
 **PPO from that clone (new scoring, KL weight 0.005, 300 rounds, 3 seeds) beats the balanced bot by +0.43
-to +0.47 chips per hand and GreedyBot by +1.27 to +1.35** (10,000 deals each). It is our best bot.
+to +0.47 chips per hand and GreedyBot by +1.27 to +1.35** (10,000 deals each).
+Round 2 (300 more rounds from those bots, 2026-12-28) gained only +0.09 to +0.22 on them. Style bots at the training
+table did not help: self-play only was at least as good and faster. **Best bot: `runs/r2_selfplay_s0.pt`, +0.69 vs the
+balanced bot.** Checks during training (2,000 deals) are only for spotting broken runs; quote 10,000-deal scores.
 Pong and kong (2026-12-28, step 3 of the roadmap): the code for letting the network decide them is ready and
 tested (`ml/decisions.py`, `tools/make_claim_clone.py`); the training runs come next. Details in PROGRESS.md.
 Chow (2026-12-28, step 4): the code is ready and tested too. Its training waits until the pong/kong bots have been
@@ -331,10 +334,14 @@ PPO from the balanced-bot clone (about 70 minutes per seed):
 python ml/train_ppo.py --resume --init runs/balanced_clone/clone_with_critic.pt --baseline critic --gae-lambda 0.5 --kl-weight 0.005 --iterations 300 --seed 0 --workers 14 --check-every 100 --check-vs balanced --out runs/bppo_s0.pt
 python tools/evaluate.py --bot net --model runs/bppo_s0.pt --vs balanced --deals 10000 --workers 14
 ```
-Pong and kong (first the copy of a fixed rule, about 70 minutes; then PPO on discards and claims, about 2 hours per seed):
+PPO round 2, carrying on from an earlier PPO bot with the critic it trained (about 65 minutes; the best bot so far):
 ```bash
-python tools/make_claim_clone.py --parent runs/r2_s0.pt --critic runs/balanced_clone/clone_with_critic.pt --out runs/claims --workers 14
-python ml/train_ppo.py --resume --init runs/claims/clone.pt --critic runs/balanced_clone/clone_with_critic.pt --critic-head runs/claims/critic_head.pt --baseline critic --gae-lambda 0.5 --kl-weight 0.005 --claim-lr 2e-4 --iterations 300 --seed 21 --workers 14 --check-every 100 --check-vs net:runs/claims/parent_rule.pt --opponents balanced,hightai,defensive --opponent-share 0.5 --out runs/claims_s0.pt
+python ml/train_ppo.py --resume --init runs/bppo_s0.pt --critic runs/balanced_clone/clone_with_critic.pt --critic-head runs/bppo_s0_resume.pt --baseline critic --gae-lambda 0.5 --kl-weight 0.005 --iterations 300 --seed 13 --workers 14 --check-every 100 --check-vs balanced --out runs/r2_selfplay_s0.pt
+```
+Pong and kong (first the copy of a fixed rule, about 70 minutes; then PPO on discards and claims, about 80 minutes per seed):
+```bash
+python tools/make_claim_clone.py --parent runs/r2_selfplay_s0.pt --critic runs/balanced_clone/clone_with_critic.pt --out runs/claims --workers 14
+python ml/train_ppo.py --resume --init runs/claims/clone.pt --critic runs/balanced_clone/clone_with_critic.pt --critic-head runs/claims/critic_head.pt --baseline critic --gae-lambda 0.5 --kl-weight 0.005 --claim-lr 2e-4 --iterations 300 --seed 21 --workers 14 --check-every 100 --check-vs net:runs/claims/parent_rule.pt --out runs/claims_s0.pt
 python tools/evaluate.py --bot net:runs/claims_s0.pt --vs net:runs/claims/parent.pt --deals 10000 --workers 14      # better than the bot it started from?
 python tools/evaluate.py --bot net:runs/claims_s0.pt --vs net-rule:runs/claims_s0.pt --deals 10000 --workers 14      # what do its own pongs and kongs bring?
 python tools/analyze_claims.py runs/claims_s0.pt --hands 10000 --workers 14      # which pongs and kongs does it take, and do they pay?
@@ -342,7 +349,7 @@ python tools/analyze_claims.py runs/claims_s0.pt --hands 10000 --workers 14     
 Chow (the same steps, starting from the best network that has learned pongs and kongs):
 ```bash
 python tools/make_claim_clone.py --chow --parent runs/claims_s0.pt runs/claims_s1.pt runs/claims_s2.pt --critic runs/balanced_clone/clone_with_critic.pt --out runs/chow --workers 14
-python ml/train_ppo.py --resume --init runs/chow/clone.pt --critic runs/balanced_clone/clone_with_critic.pt --critic-head runs/chow/critic_head.pt --baseline critic --gae-lambda 0.5 --kl-weight 0.005 --claim-lr 2e-4 --iterations 300 --seed 31 --workers 14 --check-every 100 --check-vs net:runs/chow/parent_rule.pt --opponents balanced,hightai,defensive --opponent-share 0.5 --out runs/chow_s0.pt
+python ml/train_ppo.py --resume --init runs/chow/clone.pt --critic runs/balanced_clone/clone_with_critic.pt --critic-head runs/chow/critic_head.pt --baseline critic --gae-lambda 0.5 --kl-weight 0.005 --claim-lr 2e-4 --iterations 300 --seed 31 --workers 14 --check-every 100 --check-vs net:runs/chow/parent_rule.pt --out runs/chow_s0.pt
 python tools/evaluate.py --bot net:runs/chow_s0.pt --vs net:runs/chow/parent.pt --deals 10000 --workers 14      # better than the bot it started from?
 python tools/evaluate.py --bot net:runs/chow_s0.pt --vs net-nochow:runs/chow_s0.pt --deals 10000 --workers 14      # what do its chows bring?
 python tools/analyze_claims.py runs/chow_s0.pt --chows --hands 5000 --workers 14      # which chows does it take, and do they pay?
