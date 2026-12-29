@@ -267,6 +267,8 @@ One row per discard, from all 4 bots, each from that bot's own point of view.
 | `ml/train_ppo.py` | PPO self-play from the clone: same self-play as REINFORCE, but each batch is learned from in several passes, with the clip and a `--target-kl` brake. `--baseline critic` (GAE, `--gae-lambda`, default 0.95; 0.5 was used) or `deal`. `--normalize-advantage` and `--advantage-cap` scale the rewards (tried, no gain). Also learns pongs and kongs if `--init` has a claim head, and chows if it has a chow head; otherwise the fixed rules in its file decide those (`--claim-lambda`, `--chow-lambda`, `--claim-lr`, `--only-claims`). Tests in `ml/test_ppo.py`. |
 | `tools/compare_baselines.py` | Measures which way of scoring discards (same deal, critic with different GAE lambdas) gives a learning direction closest to the true one. `--claims`: the same for pongs and kongs, `--chows`: for chows. Trains nothing. |
 | `tools/run_queue.py` | Runs a list of long jobs one after another, unattended: restarts crashed ones from their last save, stops unhealthy training runs. The queue file format is at the top of the script. Tests in `tools/test_run_queue.py`. |
+| `tools/live_view.py` (`live_view.bat`) | Live view of the training in the browser: a small web server that only reads learning curves, queue files and match logs. The page is `tools/live_view.html`. Tests in `tools/test_live_view.py`. |
+| `tools/live_table.py` | The live view's mahjong table: finds the newest save, plays a practice hand with it (walls from 9,500,000) and notes how strongly it favoured each tile, next to the bot it started from. |
 | `ml/packed.py` | Packs the grid into 205 bytes (bits) so 100k+ hands fit on the GPU while training; unpacks it exactly. |
 | `ml/tables.py` | Plays hundreds of hands side by side in worker processes, so that a network answers many questions in one go. Used by the matches and by self-play. No PyTorch in here or in what it imports: every worker would need about 0.5 GB more memory (and reserve 1.4 GB). Tests in `ml/test_tables.py`. |
 | `tools/verify_bc.py` | Checks a clone's score is real: no test hands in training, baselines (random legal tile 10.0%, untrained 12.4%), 95% confidence interval. |
@@ -290,7 +292,8 @@ ml/       encode.py, model.py, decisions.py, packed.py, tables.py, train_bc.py, 
           test_ppo.py
 tools/    crosscheck_old_data.py, play_bots.py, merge_data.py, verify_bc.py, analyze_bc.py,
           evaluate.py, test_evaluate.py, analyze_value.py, compare_baselines.py, run_queue.py,
-          make_balanced_clone.py, make_claim_clone.py, analyze_claims.py, test_claims.py
+          make_balanced_clone.py, make_claim_clone.py, analyze_claims.py, test_claims.py,
+          live_view.py, live_table.py, live_view.html, test_live_view.py
 ```
 
 ## Commands
@@ -373,6 +376,13 @@ Many long runs in a row, unattended (the queue file format is explained at the t
 ```bash
 python tools/run_queue.py runs/queue.jsonl      # what it is doing now: runs/queue_status.txt; everything it did: runs/queue.log
 ```
+Watch the training (charts and a mahjong table in the browser, http://localhost:8123):
+```bash
+python tools/live_view.py      # or double-click live_view.bat; --runs FOLDER ... to look in other runs folders
+```
+**Never keep a run's `NAME_resume.pt` open while it trains.** Training swaps in a new one every 10 rounds, and on Windows
+that swap fails, and the run crashes, while any program has the old one open. `tools/live_table.py` shows how to read it safely.
+
 Opponent bots:
 ```bash
 python tools/evaluate.py --bot balanced --vs greedy --deals 10000 --workers 14      # also: hightai, defensive

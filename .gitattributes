@@ -1,0 +1,2 @@
+# Windows start files need Windows line endings
+*.bat text eol=crlf

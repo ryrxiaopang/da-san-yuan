@@ -1,0 +1,489 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mahjong bot, live</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='85' font-size='90'>🀄</text></svg>">
+<style>
+:root {
+  color-scheme: light dark;
+  --page: #f9f9f9; --surface: #ffffff; --ink: #191919; --ink-2: #666666; --grid: #e7e7e7; --axis: #c2c2c2;
+  --border: rgba(11,11,11,.10); --s1: #257de0; --s1-track: #cce3fd; --s2: #f47230;
+  --felt: #dfe9e2; --felt-line: rgba(11,60,30,.14); --back: #5f8f76;
+  --tile: #fffdf6; --tile-edge: #cfc8b4; --tile-ink: #20211f; --wan: #b3261e; --tong: #1b5fae; --suo: #16703a;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink-2: #9c9c9c; --grid: #303030; --axis: #474747;
+    --border: rgba(255,255,255,.10); --s1: #338ced; --s1-track: #0e3d7e; --s2: #e76624;
+    --felt: #16291f; --felt-line: rgba(255,255,255,.10); --back: #3f6b55;
+    --tile: #ece7d8; --tile-edge: #a39c87;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--ink); font: 14px/1.45 system-ui, "Segoe UI", sans-serif; }
+main { max-width: 1500px; margin: 0 auto; padding: 16px 20px 40px; }
+h1 { font-size: 20px; margin: 0; } h2 { font-size: 15px; margin: 0; } p { margin: 0; }
+.quiet { color: var(--ink-2); } .small { font-size: 12.5px; }
+header { display: flex; flex-wrap: wrap; gap: 8px 24px; align-items: center; margin-bottom: 14px; }
+#now { flex: 1 1 320px; }
+#now .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: var(--axis); margin-right: 7px; }
+#now.busy .dot { background: #0aac23; }
+label { color: var(--ink-2); display: inline-flex; gap: 6px; align-items: center; }
+select, button { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--axis);
+  border-radius: 6px; padding: 5px 9px; }
+button { cursor: pointer; } button:hover { border-color: var(--ink-2); }
+select:focus-visible, button:focus-visible, input:focus-visible, svg:focus-visible { outline: 2px solid var(--s1); outline-offset: 2px; }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; min-width: 0; }
+#tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 12px; }
+#tiles .value { font-size: 26px; font-weight: 600; line-height: 1.25; }
+.meter { height: 6px; border-radius: 3px; background: var(--s1-track); margin-top: 6px; overflow: hidden; }
+.meter div { height: 100%; background: var(--s1); border-radius: 3px; }
+#columns { display: grid; grid-template-columns: minmax(0, 1.75fr) minmax(340px, 1fr); gap: 12px; align-items: start; }
+#charts { display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr); }
+
+/* ---- the mahjong table ---- */
+.tile { display: inline-flex; flex-direction: column; align-items: center; justify-content: center; position: relative;
+  width: 1.5em; height: 2em; font-size: var(--t, 17px); line-height: 1; border-radius: .2em; background: var(--tile);
+  color: var(--tile-ink); box-shadow: inset 0 0 0 1px var(--tile-edge), 0 1px 1px rgba(0,0,0,.25); flex: none; }
+.tile b { font-size: .95em; font-weight: 700; } .tile i { font-size: .72em; font-style: normal; font-weight: 600; margin-top: .06em; }
+.tile.one b { font-size: 1.15em; }
+.wan { color: var(--wan); } .tong { color: var(--tong); } .suo { color: var(--suo); }
+.tile.back { background: var(--back); box-shadow: inset 0 0 0 1px rgba(0,0,0,.2); }
+.tile.last { outline: 2.5px solid var(--s2); outline-offset: 1px; z-index: 1; }
+.tile.pick { outline: 2.5px solid var(--s1); outline-offset: 1px; z-index: 1; transform: translateY(-.3em); }
+.tile.drawn { margin-left: .5em; }
+#felt { background: var(--felt); border-radius: 10px; padding: 8px; margin-top: 10px; display: grid; gap: 6px;
+  grid-template: "top top top" auto "left piles right" minmax(200px, auto) "me me me" auto / 142px minmax(0, 1fr) 142px; }
+.seat { border-radius: 8px; padding: 7px 8px; border: 1px solid transparent; --t: 13px; min-width: 0; }
+.seat.turn { border-color: var(--s2); background: color-mix(in srgb, var(--surface) 45%, transparent); }
+.seat .who { display: flex; flex-wrap: wrap; gap: 0 8px; margin-bottom: 5px; font-weight: 600; font-size: 13px; }
+.seat .who span { font-weight: 400; color: var(--ink-2); }
+.row { display: flex; flex-wrap: wrap; gap: 3px; }
+.meld { display: inline-flex; gap: 1px; padding: 2px; border-radius: 4px; background: var(--felt-line); }
+.line { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: flex-end; }
+#seat2 { grid-area: top; min-height: 66px; } #seat3 { grid-area: left; } #seat1 { grid-area: right; } #seat0 { grid-area: me; }
+#seat0 { --t: 24px; min-height: 100px; } #seat0 .side { --t: 17px; }
+#piles { grid-area: piles; display: grid; --t: 14px; gap: 8px; border: 1px solid var(--felt-line); border-radius: 8px; padding: 8px;
+  grid-template: ". p2 ." auto "p3 mid p1" 1fr ". p0 ." auto / 1fr minmax(118px, auto) 1fr; }
+.pile { display: flex; flex-wrap: wrap; gap: 3px; align-content: flex-start; }
+#pile2 { grid-area: p2; align-content: flex-end; } #pile3 { grid-area: p3; justify-content: flex-end; } #pile1 { grid-area: p1; } #pile0 { grid-area: p0; }
+#pile0, #pile2 { width: 216px; min-height: 60px; justify-self: center; }
+#pile1, #pile3 { align-content: center; }
+#middle { grid-area: mid; align-self: center; justify-self: center; text-align: center; }
+#middle b { font-size: 20px; display: block; }
+#say { min-height: 22px; margin-top: 6px; font-weight: 600; }
+#controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 8px; }
+#controls input[type=range] { flex: 1 1 140px; accent-color: var(--s1); }
+#think { margin-top: 12px; border-top: 1px solid var(--grid); padding-top: 12px; min-height: 214px; }
+.option { display: grid; grid-template-columns: 92px 1fr 48px; gap: 10px; align-items: center; margin-top: 2px; --t: 13px; }
+.option .name { display: flex; justify-content: flex-end; align-items: center; min-height: 27px; }
+.option .track { position: relative; height: 14px; }
+.option .fill { height: 100%; background: var(--s1); border-radius: 0 4px 4px 0; min-width: 2px; }
+.option .before { position: absolute; top: -3px; width: 2px; height: 20px; background: var(--ink-2); }
+.option .number { font-variant-numeric: tabular-nums; }
+.key { display: inline-block; width: 2px; height: 12px; background: var(--ink-2); vertical-align: -2px; margin: 0 5px 0 2px; }
+
+/* ---- charts ---- */
+.chart { position: relative; } .chart svg { display: block; width: 100%; height: auto; margin-top: 8px; }
+.chart text { fill: var(--ink-2); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.chart text.value { fill: var(--ink); font-weight: 600; }
+.tip { position: absolute; pointer-events: none; background: var(--surface); border: 1px solid var(--axis); border-radius: 6px;
+  padding: 6px 9px; font-size: 12.5px; box-shadow: 0 2px 8px rgba(0,0,0,.15); white-space: nowrap; z-index: 3; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 16px; }
+.swatch { display: inline-block; width: 14px; height: 3px; border-radius: 2px; vertical-align: 3px; margin-right: 6px; }
+table { border-collapse: collapse; width: 100%; margin-top: 8px; font-variant-numeric: tabular-nums; }
+th, td { text-align: right; padding: 4px 6px; border-top: 1px solid var(--grid); } th { font-weight: 400; color: var(--ink-2); border: 0; }
+th:first-child, td:first-child { text-align: left; } summary { cursor: pointer; color: var(--ink-2); }
+#numbers { max-height: 420px; overflow: auto; }
+@media (max-width: 1080px) { #columns { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 720px) {
+  main { padding: 12px 10px 30px; } #tiles { grid-template-columns: 1fr 1fr; } #seat0 { --t: 19px; }
+  #felt { padding: 8px; grid-template: "top top" auto "left right" auto "piles piles" auto "me me" auto / 1fr 1fr; }
+  #piles { grid-template: "p2 p2" auto "p3 p1" auto "mid mid" auto "p0 p0" auto / 1fr 1fr; --t: 13px; }
+}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <h1>Mahjong bot, live</h1>
+  <p id="now"><span class="dot"></span><span>Connecting…</span></p>
+  <label>Training run <select id="run"></select></label>
+  <label>Compare with <select id="compare"></select></label>
+</header>
+
+<section id="tiles" aria-label="Key numbers">
+  <div class="card"><p class="quiet">Training rounds done</p><p class="value" id="round">–</p><div class="meter"><div id="roundbar" style="width:0"></div></div></div>
+  <div class="card"><p class="quiet">Time left in this run</p><p class="value" id="left">–</p><p class="quiet small" id="pace"></p></div>
+  <div class="card"><p class="quiet" id="scorename">Latest quick check</p><p class="value" id="score">–</p><p class="quiet small" id="scorerange"></p></div>
+  <div class="card"><p class="quiet">Favourite tile changed</p><p class="value" id="changed">–</p><p class="quiet small" id="changednote"></p></div>
+</section>
+
+<div id="columns">
+  <section class="card" aria-label="How it plays">
+    <h2>How it plays</h2>
+    <p id="say">Dealing the first hand. This can take up to a minute, because training goes first.</p>
+    <div id="controls">
+      <button id="back" title="One step back" aria-label="One step back">◀</button>
+      <button id="play">Pause</button>
+      <button id="forward" title="One step forward" aria-label="One step forward">▶</button>
+      <input type="range" id="place" min="0" max="0" value="0" aria-label="Place in the hand">
+      <label>Speed <select id="speed"><option value="2200">Slow</option><option value="1100" selected>Normal</option><option value="350">Fast</option></select></label>
+      <label>Opponents <select id="vs"><option value="balanced">3 balanced bots</option><option value="mixed">Mixed styles</option><option value="start">Its starting bot</option></select></label>
+      <label><input type="checkbox" id="open"> Show all hands</label>
+      <button id="next">Next hand</button>
+    </div>
+    <div id="felt">
+      <div class="seat" id="seat2"></div><div class="seat" id="seat3"></div>
+      <div id="piles"><div class="pile" id="pile2"></div><div class="pile" id="pile3"></div><div id="middle"></div><div class="pile" id="pile1"></div><div class="pile" id="pile0"></div></div>
+      <div class="seat" id="seat1"></div><div class="seat" id="seat0"></div>
+    </div>
+    <div id="think"></div>
+    <p class="quiet small" id="about">Practice hands by the newest saved bot.</p>
+  </section>
+
+  <section id="charts" aria-label="How it learns">
+    <div class="card"><h2 id="scoretitle">Score</h2>
+      <p class="quiet small">Chips won per hand in quick checks during training. The upright lines show where the true score very likely is, so small ups and downs mean nothing.</p>
+      <div class="chart" id="scorechart"></div>
+      <div id="tests"></div></div>
+    <div class="card"><h2>How often its favourite tile changed</h2>
+      <p class="quiet small">Share of moments where it now prefers a different tile than the bot it started from.</p>
+      <div class="chart" id="changechart"></div></div>
+    <div class="card"><h2>How unsure it is</h2>
+      <p class="quiet small">0 means it always throws the same tile in the same spot. It should sink slowly. A sudden drop means it stopped trying things.</p>
+      <div class="chart" id="entropychart"></div></div>
+    <div class="card"><details><summary>Show the numbers</summary><div id="numbers"></div></details></div>
+  </section>
+</div>
+</main>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+
+/* ------------------------------------------------------------------ small helpers */
+// h("div", {class: "x"}, "text", childElement) makes an element. Text is never read as HTML.
+const SVG = new Set(["svg", "line", "path", "circle", "text"]);
+function h(name, attributes = {}, ...children) {
+  const element = SVG.has(name) ? document.createElementNS("http://www.w3.org/2000/svg", name) : document.createElement(name);
+  for (const [key, value] of Object.entries(attributes)) element.setAttribute(key, value);
+  element.append(...children);
+  return element;
+}
+const signed = (x, digits = 2) => (x < 0 ? "−" : x === 0 && !digits ? "" : "+") + Math.abs(x).toFixed(digits);
+const percent = (x, digits = 0) => (100 * x).toFixed(digits) + "%";
+function duration(seconds) {
+  const minutes = Math.round(seconds / 60), hours = Math.floor(minutes / 60);
+  if (minutes < 1) return "under a minute";
+  if (hours >= 48) return `${Math.floor(hours / 24)} days`;
+  return hours ? `${hours} h ${minutes % 60} min` : `${minutes} min`;
+}
+async function ask(path, options) {
+  const answer = await fetch(path + "?" + new URLSearchParams(options));
+  const data = await answer.json();
+  if (data.error) throw new Error(data.error);
+  return data;
+}
+
+/* ------------------------------------------------------------------ tiles */
+const HONOURS = [["東", "East wind"], ["南", "South wind"], ["西", "West wind"], ["北", "North wind"],
+                 ["中", "red dragon"], ["發", "green dragon"], ["白", "white dragon"]];
+const BONUS = [["春", "spring"], ["夏", "summer"], ["秋", "autumn"], ["冬", "winter"], ["梅", "plum"], ["蘭", "orchid"],
+               ["菊", "chrysanthemum"], ["竹", "bamboo flower"], ["貓", "cat"], ["鼠", "rat"], ["雞", "rooster"], ["蜈", "centipede"]];
+const SUITS = [["萬", "wan", "characters"], ["筒", "tong", "dots"], ["索", "suo", "bamboo"]];
+const WINDS = ["East", "South", "West", "North"];
+function tileName(t) {
+  if (t < 27) return `${t % 9 + 1} ${SUITS[Math.floor(t / 9)][2]}`;
+  return t < 34 ? HONOURS[t - 27][1] : BONUS[t - 34][1];
+}
+function tile(t, extra = "") {                                  // t = null: a tile lying face down
+  if (t === null) return h("span", {class: `tile back ${extra}`});
+  const label = {title: tileName(t), role: "img", "aria-label": tileName(t)};
+  if (t < 27) {
+    const [sign, colour] = SUITS[Math.floor(t / 9)];
+    return h("span", {class: `tile ${colour} ${extra}`, ...label}, h("b", {}, String(t % 9 + 1)), h("i", {}, sign));
+  }
+  const colour = {31: "wan", 32: "suo"}[t] || (t >= 34 ? "tong" : "");
+  return h("span", {class: `tile one ${colour} ${extra}`, ...label}, h("b", {}, (t < 34 ? HONOURS[t - 27] : BONUS[t - 34])[0]));
+}
+
+/* ------------------------------------------------------------------ the mahjong table */
+const PLACES = ["Our bot", "Right", "Opposite", "Left"];
+const CLAIMS = ["Pass", "Pong", "Kong", "Chow (low end)", "Chow (middle)", "Chow (high end)"];      // choices 34 to 39
+let hand = null, step = 0, playing = true, timer = null, loading = false;
+let number = Math.floor(Date.now() / 1000) % 400000;            // different hands every time the page opens
+let shownRun = null;
+
+function sayStep(s) {
+  if (step === hand.steps.length - 1) return sayResult();
+  if (step === 0) return `A new hand. ${PLACES[hand.dealer]} deals, ${WINDS[hand.wind]} round.`;
+  if (s.thoughts) {
+    const thought = s.thoughts.at(-1);
+    return thought.claim ? `Our bot may take the ${tileName(thought.tile)}…` : "Our bot is choosing a tile…";
+  }
+  const {seat, kind, tile: t} = s.did, who = PLACES[seat], melds = s.players[seat].melds;
+  if (kind === "discard") return `${who} throws ${tileName(t)}.`;
+  if (kind === "kong") return `${who} declares a kong of ${tileName(t)}.`;
+  const taken = melds.at(-1)[1];
+  if (kind === "chow") return `${who} chows: ${taken.map(tileName).join(", ")}.`;
+  return `${who} ${kind === "pong" ? "pongs" : "kongs"} ${tileName(taken[0])}.`;
+}
+function sayResult() {
+  const r = hand.result;
+  if (r.winner === null) return "Nobody won: the wall ran out.";
+  const how = r.self_draw ? "on its own draw" : `on a tile from ${r.discarder === 0 ? "our bot" : PLACES[r.discarder]}`;
+  return `${PLACES[r.winner]} wins ${how} with ${r.tai} tai (${r.patterns.map(p => p[0]).join(", ")}). Our bot: ${signed(r.chips[0], 0)} chips.`;
+}
+function drawSeat(seat, s, over) {
+  const p = s.players[seat], faceUp = seat === 0 || over || $("open").checked;
+  const thought = seat === 0 && s.thoughts ? s.thoughts.at(-1) : null;
+  const pick = thought && !thought.claim ? thought.pick : null;
+  const tiles = [...p.hand], drawn = s.turn === seat ? s.drawn : null;
+  if (drawn !== null) tiles.splice(tiles.indexOf(drawn), 1);     // the tile just drawn lies apart
+  // Mark one copy of its favourite: the drawn tile if that is it, otherwise the first one in the hand.
+  const marked = pick === null || pick === drawn ? -1 : tiles.indexOf(pick);
+  const row = h("div", {class: "row"}, ...tiles.map((t, i) => tile(faceUp ? t : null, i === marked ? "pick" : "")));
+  if (drawn !== null) row.append(tile(faceUp ? drawn : null, "drawn" + (pick === drawn ? " pick" : "")));
+  const side = h("div", {class: "row side"},
+    ...p.melds.map(([kind, m]) => h("span", {class: "meld", title: kind.replace("_", " ")}, ...m.map(t => tile(t)))), ...p.bonus.map(t => tile(t)));
+  const wind = WINDS[(seat - hand.dealer + 4) % 4] + (seat === hand.dealer ? ", dealer" : "");
+  const who = h("div", {class: "who"}, PLACES[seat], h("span", {}, wind));
+  if (over) who.append(h("span", {}, `${signed(hand.result.chips[seat], 0)} chips`));
+  $("seat" + seat).replaceChildren(who, h("div", {class: "line"}, row, side));
+  $("seat" + seat).classList.toggle("turn", s.turn === seat);
+  $("pile" + seat).replaceChildren(...p.discards.map(([t, last]) => tile(t, last ? "last" : "")));
+}
+function drawTable() {
+  const s = hand.steps[step], over = step === hand.steps.length - 1;
+  for (let seat = 0; seat < 4; seat++) drawSeat(seat, s, over);
+  $("middle").replaceChildren(h("b", {}, String(s.wall)), h("span", {class: "quiet small"}, "tiles left"));
+  $("say").textContent = sayStep(s);
+  $("place").max = hand.steps.length - 1;
+  $("place").value = step;
+  drawThoughts();
+}
+function drawThoughts() {
+  let at = step;                                                // keep its last thought while the others play
+  while (at > 0 && !hand.steps[at].thoughts) at--;
+  const thoughts = hand.steps[at].thoughts, box = $("think");
+  if (!thoughts) return box.replaceChildren(h("h2", {}, "What it is thinking"), h("p", {class: "quiet"}, "It has not had a turn yet."));
+  const thought = thoughts.at(-1), known = thought.start_pick !== null;
+  const parts = [h("h2", {}, thought.claim ? `Take the ${tileName(thought.tile)}?` : "Which tile to throw?")];
+  if (known) {
+    const before = thought.start_pick < 34 ? `thrown ${tileName(thought.start_pick)}` : `said ${CLAIMS[thought.start_pick - 34].toLowerCase()}`;
+    parts.push(h("p", {}, thought.start_pick === thought.pick ? "The bot it started from would do the same."
+                                                              : `Training changed this one: the bot it started from would have ${before}.`));
+  }
+  for (const [choice, share, before] of thought.options.slice(0, 4)) {
+    const track = h("div", {class: "track", title: `${percent(share, 1)} now` + (known ? `, ${percent(before, 1)} for the starting bot` : "")},
+                    h("div", {class: "fill", style: `width:${100 * share}%`}));
+    if (known) track.append(h("div", {class: "before", style: `left:calc(${100 * before}% - 1px)`}));
+    parts.push(h("div", {class: "option"}, h("div", {class: "name"}, choice < 34 ? tile(choice) : CLAIMS[choice - 34]), track,
+                 h("div", {class: "number"}, share < .005 ? "<1%" : percent(share))));
+  }
+  const note = h("p", {class: "quiet small", style: "margin-top:8px"}, "How likely each choice is while it trains. In a real game it always takes the top one. ");
+  if (known) note.append(h("span", {class: "key"}), "the bot it started from");
+  box.replaceChildren(...parts, note);
+}
+function schedule() {
+  clearTimeout(timer);
+  if (!hand || !playing) return;
+  const atEnd = step === hand.steps.length - 1, pace = Number($("speed").value);
+  timer = setTimeout(() => {
+    if (document.hidden) return schedule();                     // nobody is watching: don't use the PC
+    if (atEnd) return nextHand();
+    step++; drawTable(); schedule();
+  }, atEnd ? 7000 : hand.steps[step].thoughts ? pace * 1.6 : pace);
+}
+function setPlaying(on) { playing = on; $("play").textContent = on ? "Pause" : "Play"; schedule(); }
+async function nextHand() {
+  if (loading || !shownRun) return;
+  loading = true;
+  clearTimeout(timer);
+  const run = shownRun, name = run.split("/").at(-1);
+  $("about").textContent = `Dealing the next hand to the newest save of ${name}…`;
+  let problem = null;
+  try {
+    const dealt = await ask("/api/hand", {run, number: number++, vs: $("vs").value});
+    if (run === shownRun) {
+      hand = dealt; step = 0;
+      const against = {balanced: "3 balanced bots", mixed: "a balanced, a high tai and a defensive bot", start: "3 copies of the bot it started from"}[hand.vs];
+      $("about").textContent = `Practice hand by ${name} ${hand.round ? `as it was after round ${hand.round}` : "before its first save, so still the bot it started from"}, against ${against}. One hand is mostly luck: the real score is in the charts.`;
+      drawTable();
+    }
+  } catch (error) { problem = error; }
+  loading = false;
+  if (run !== shownRun) return nextHand();                      // another run was chosen in the meantime
+  if (!problem) return schedule();
+  $("about").textContent = `No hand to show right now (${problem.message}). Trying again in 20 seconds.`;
+  timer = setTimeout(nextHand, 20000);
+}
+const jump = to => { if (hand) { step = Math.max(0, Math.min(hand.steps.length - 1, to)); drawTable(); } };
+$("back").onclick = () => { setPlaying(false); jump(step - 1); };
+$("forward").onclick = () => { setPlaying(false); jump(step + 1); };
+$("play").onclick = () => setPlaying(!playing);
+$("place").oninput = () => { setPlaying(false); jump(Number($("place").value)); };
+$("next").onclick = $("vs").onchange = () => { setPlaying(true); nextHand(); };
+$("speed").onchange = schedule;
+$("open").onchange = () => hand && drawTable();
+
+/* ------------------------------------------------------------------ charts */
+function niceTicks(low, high, count = 4) {
+  const raw = (high - low || 1) / count, power = 10 ** Math.floor(Math.log10(raw));
+  const size = [1, 2, 5, 10].map(m => m * power).find(s => s >= raw * .999);
+  const ticks = [];
+  for (let i = Math.ceil(low / size - 1e-9); i * size <= high + size * 1e-6; i++) ticks.push(i * size);
+  return ticks;
+}
+// series: [{name, colour, points: [{x, y, low, high}]}], the chosen run first. lines: [{y, name}] = dashed reference lines.
+function chart(box, series, {format, xmax, marks = false, lines = [], empty}) {
+  series = series.map(s => ({...s, points: s.points.filter(p => p.y !== null)}));
+  const all = series.flatMap(s => s.points);
+  if (!all.length) return box.replaceChildren(h("p", {class: "quiet", style: "padding:14px 0"}, empty));
+  const W = 460, H = 200, L = 46, R = 50, T = 14, B = 34;
+  const values = [0, ...all.flatMap(p => [p.y, p.low ?? p.y, p.high ?? p.y]), ...lines.map(l => l.y)];
+  const low = Math.min(...values), top = Math.max(...values), high = top + (top - low || 1) * .06;
+  const X = x => L + (W - L - R) * x / xmax, Y = y => H - B - (H - T - B) * (y - low) / (high - low);
+  const svg = h("svg", {viewBox: `0 0 ${W} ${H}`, role: "img", tabindex: 0,
+    "aria-label": series.map(s => `${s.name}: latest ${s.points.length ? format(s.points.at(-1).y) : "none"}`).join("; ")});
+  for (const t of niceTicks(low, high))
+    svg.append(h("line", {x1: L, x2: W - R, y1: Y(t), y2: Y(t), stroke: t === 0 ? "var(--axis)" : "var(--grid)"}),
+               h("text", {x: L - 7, y: Y(t) + 4, "text-anchor": "end"}, format(t)));
+  for (const t of niceTicks(0, xmax, 5))
+    if (Number.isInteger(t)) svg.append(h("text", {x: X(t), y: H - B + 16, "text-anchor": "middle"}, String(t)));
+  svg.append(h("text", {x: (L + W - R) / 2, y: H - 3, "text-anchor": "middle"}, "training round"));
+  for (const l of lines)
+    svg.append(h("line", {x1: L, x2: W - R, y1: Y(l.y), y2: Y(l.y), stroke: "var(--ink-2)", "stroke-width": 1.5, "stroke-dasharray": "6 4"}),
+               h("text", {x: L + 4, y: Y(l.y) - 5}, `${l.name} ${format(l.y)}`));
+  for (const s of [...series].reverse()) {                      // the chosen run is drawn last, on top
+    if (!s.points.length) continue;
+    const aside = marks && s !== series[0] ? 5 : 0;             // the other run's points stand a little to the right
+    if (marks) for (const p of s.points)
+      svg.append(h("line", {x1: X(p.x) + aside, x2: X(p.x) + aside, y1: Y(p.low), y2: Y(p.high), stroke: s.colour, "stroke-width": 2, "stroke-opacity": .5}));
+    const path = s.points.map((p, i) => `${i ? "L" : "M"}${(X(p.x) + aside).toFixed(1)} ${Y(p.y).toFixed(1)}`).join("");
+    svg.append(h("path", {d: path, fill: "none", stroke: s.colour, "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round"}));
+    for (const p of marks ? s.points : s.points.slice(-1))
+      svg.append(h("circle", {cx: X(p.x) + aside, cy: Y(p.y), r: 4.5, fill: s.colour, stroke: "var(--surface)", "stroke-width": 2}));
+    // The latest value next to the line. Skipped for the other run if the two would overlap.
+    const end = s.points.at(-1), main = series[0].points.at(-1);
+    if (s === series[0] || !main || Math.abs(Y(main.y) - Y(end.y)) > 14 || Math.abs(X(main.x) - X(end.x)) > 45)
+      svg.append(h("text", {class: "value", x: X(end.x) + aside + 9, y: Y(end.y) + 4}, format(end.y)));
+  }
+  const cross = h("line", {y1: T, y2: H - B, stroke: "var(--ink-2)", visibility: "hidden"});
+  svg.append(cross);
+  const tip = h("div", {class: "tip", hidden: ""});
+  const xs = [...new Set(all.map(p => p.x))].sort((a, b) => a - b);
+  let place = xs.length - 1;
+  const point = x => {
+    cross.setAttribute("x1", X(x)); cross.setAttribute("x2", X(x)); cross.setAttribute("visibility", "visible");
+    tip.replaceChildren(h("div", {class: "quiet"}, `Round ${x}`));
+    for (const s of series) {
+      const p = s.points.find(q => q.x === x);
+      if (!p) continue;
+      const line = h("div", {}, h("b", {}, format(p.y)));
+      if (series.length > 1) { line.prepend(h("span", {class: "swatch", style: `background:${s.colour}`})); line.append(` ${s.name}`); }
+      if (marks) line.append(` (likely ${format(p.low)} to ${format(p.high)})`);
+      tip.append(line);
+    }
+    for (const l of lines) tip.append(h("div", {class: "quiet"}, `${l.name} ${format(l.y)}`));
+    tip.hidden = false;
+    const at = svg.getBoundingClientRect().width * X(x) / W, right = at > box.clientWidth / 2;
+    tip.style.top = "0";
+    tip.style.left = right ? "auto" : at + 12 + "px";
+    tip.style.right = right ? box.clientWidth - at + 12 + "px" : "auto";
+  };
+  const hide = () => { tip.hidden = true; cross.setAttribute("visibility", "hidden"); };
+  svg.addEventListener("pointermove", event => {
+    const area = svg.getBoundingClientRect(), x = ((event.clientX - area.left) / area.width * W - L) / (W - L - R) * xmax;
+    place = xs.reduce((best, v, i) => Math.abs(v - x) < Math.abs(xs[best] - x) ? i : best, 0);
+    point(xs[place]);
+  });
+  svg.addEventListener("pointerleave", hide);
+  svg.addEventListener("blur", hide);
+  svg.addEventListener("keydown", event => {
+    const move = {ArrowLeft: -1, ArrowRight: 1}[event.key];
+    if (!move) return;
+    place = Math.max(0, Math.min(xs.length - 1, place + move));
+    point(xs[place]);
+    event.preventDefault();
+  });
+  const legend = h("div", {class: "legend small", style: "margin-top:6px"},
+    ...series.map(s => h("span", {}, h("span", {class: "swatch", style: `background:${s.colour}`}), s.name)));
+  box.replaceChildren(...(series.length > 1 ? [legend] : []), svg, tip);
+}
+
+/* ------------------------------------------------------------------ learning */
+let drawnCharts = "";
+function table(headings, rows) {
+  return h("table", {}, h("tr", {}, ...headings.map(t => h("th", {}, t))), ...rows.map(r => h("tr", {}, ...r.map(t => h("td", {}, t)))));
+}
+function showLearning(run, compare) {
+  const last = run.curve.at(-1), check = run.checks.at(-1), done = run.finished || (run.rounds_known && run.round >= run.rounds);
+  $("round").textContent = run.rounds_known || run.finished ? `${run.round} of ${run.rounds}` : String(run.round);
+  $("roundbar").style.width = (run.rounds_known || run.finished ? 100 * run.round / run.rounds : 0) + "%";
+  $("left").textContent = done ? "Finished" : !run.running ? "Not running" : run.rounds_known && run.seconds ? duration((run.rounds - run.round) * run.seconds) : "Unknown";
+  $("pace").textContent = run.running && run.seconds ? `${Math.round(run.seconds)} seconds per round` : `last news ${duration(run.quiet_for)} ago`;
+  const versus = run.vs ? `the ${run.vs} bot` : "the test bots";
+  $("scorename").textContent = `Quick check against ${versus}`;
+  $("score").textContent = check ? `${signed(check.chips)} chips` : "Not yet";
+  $("scorerange").textContent = check ? `per hand, likely ${signed(check.low)} to ${signed(check.high)}, after round ${check.iteration}` : "the first check comes later in the run";
+  $("changed").textContent = percent(last[1], 1);
+  $("changednote").textContent = `of moments, compared with ${run.start || "the bot it started from"}`;
+
+  const stamp = JSON.stringify([run.id, run.round, run.checks.length, run.tests.length, compare && [compare.id, compare.round, compare.checks.length]]);
+  if (stamp === drawnCharts) return;                            // nothing new: leave the charts (and your mouse) alone
+  drawnCharts = stamp;
+  const both = [{run, colour: "var(--s1)"}, ...(compare ? [{run: compare, colour: "var(--s2)"}] : [])];
+  const xmax = Math.max(...both.map(b => b.run.rounds));
+  const curves = column => both.map(b => ({name: b.run.name, colour: b.colour, points: b.run.curve.map(r => ({x: r[0], y: r[column]}))}));
+  const sameTest = both.filter(b => b.run === run || (run.vs && b.run.vs === run.vs));
+  $("scoretitle").textContent = `Score against ${versus}`;
+  chart($("scorechart"), sameTest.map(b => ({name: b.run.name, colour: b.colour, points: b.run.checks.map(c => ({x: c.iteration, y: c.chips, low: c.low, high: c.high}))})),
+        {format: x => x === 0 ? "0" : signed(x), xmax, marks: true, lines: run.floor === null ? [] : [{y: run.floor, name: "it started at"}],
+         empty: "No check yet. The first point usually appears at round 100."});
+  if (compare && sameTest.length < 2) $("scorechart").prepend(h("p", {class: "quiet small", style: "margin-top:6px"}, `${compare.name} was checked against other bots, so its score is not drawn here.`));
+  chart($("changechart"), curves(1), {format: x => percent(x, x > 0 && x < .1 ? 1 : 0), xmax, empty: "No rounds yet."});
+  chart($("entropychart"), curves(2), {format: x => x.toFixed(2), xmax, empty: "No rounds yet."});
+  $("tests").replaceChildren(...(run.tests.length ? [h("p", {style: "margin-top:10px"}, "Final tests of the finished bot. These are the scores to trust."),
+    table(["Against", "Deals", "Chips per hand", "Likely between"], run.tests.map(t => [t.vs, t.deals.toLocaleString("en"), signed(t.chips), `${signed(t.low)} and ${signed(t.high)}`]))] : []));
+  const every = Math.max(1, Math.ceil(run.curve.length / 30)), share = x => x === null ? "–" : percent(x, 1);
+  $("numbers").replaceChildren(
+    table(["Check after round", "Chips per hand", "Likely between", "Hands won", "Dealt in"],
+          run.checks.map(c => [String(c.iteration), signed(c.chips), `${signed(c.low)} and ${signed(c.high)}`, share(c.win_rate), share(c.deal_in_rate)])),
+    table(["Round", "Favourite changed", "Unsure"], run.curve.filter((r, i) => (i + 1) % every === 0 || i === run.curve.length - 1).map(r => [String(r[0]), percent(r[1], 1), r[2].toFixed(3)])));
+}
+function fillRuns(select, runs, chosen, first) {
+  const twice = r => runs.filter(o => o.name === r.name).length > 1;
+  const options = [first, ...runs.map(r => [r.id, r.name + (r.running ? " (training now)" : "") + (twice(r) ? `, ${r.folder}` : "")])];
+  const key = JSON.stringify(options);
+  if (select.dataset.key !== key) { select.replaceChildren(...options.map(([v, t]) => h("option", {value: v}, t))); select.dataset.key = key; }
+  select.value = chosen;
+}
+let follow = "";                                                 // "" = always the newest run
+async function refresh() {
+  if (document.hidden) return;
+  try {
+    const s = await ask("/api/state", {run: follow, compare: $("compare").value || ""});
+    $("now").classList.toggle("busy", s.now.busy);
+    $("now").lastElementChild.textContent = s.now.text;
+    fillRuns($("run"), s.runs, follow, ["", "Newest" + (s.run && !follow ? ` (${s.run.name})` : "")]);
+    fillRuns($("compare"), s.runs.filter(r => !s.run || r.id !== s.run.id), s.compare ? s.compare.id : "", ["", "nothing"]);
+    if (!s.run) { $("say").textContent = "No training run found yet."; return; }
+    showLearning(s.run, s.compare);
+    if (s.run.id !== shownRun) { shownRun = s.run.id; nextHand(); }
+  } catch (error) {
+    $("now").classList.remove("busy");
+    $("now").lastElementChild.textContent = `No answer from the display (${error.message}). If this stays, start live_view.bat again.`;
+  }
+}
+$("run").onchange = () => { follow = $("run").value; refresh(); };
+$("compare").onchange = refresh;
+document.addEventListener("visibilitychange", refresh);
+refresh();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>

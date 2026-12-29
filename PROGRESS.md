@@ -6,6 +6,12 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 
 ## Tasks by week
 
+### Watching the training (from 2026-12-29)
+
+| Task | Status |
+|---|---|
+| A page that shows live how the bot learns and plays | Done: `live_view.bat`, `tools/live_view.py` |
+
 ### Learned chows (from 2026-12-28): step 4 of the roadmap
 
 | Task | Status |
@@ -321,6 +327,37 @@ folder (the tool skips steps whose result is already in the folder).
   | Adam's memory is forgotten (the optimizer keeps running averages of the past steps) | 27% to 78% |
   | The random numbers start again | 49% to 70% |
   | The same deals are played again | 50% to 59% |
+
+### 2026-12-29: A live view of the training (branch `live-display`)
+
+**Why.** Until now the only way to follow a run was reading its log. xiaopang asked for a display that shows, while training
+runs, how the bot learns and plays.
+
+**What it is.** Double-click `live_view.bat` and a page opens (http://localhost:8123, only reachable from this PC):
+
+- **How it learns:** rounds done and time left, the score of the quick checks with their 95% range, how often its favourite
+  tile differs from the starting bot's, and how unsure it is (entropy). A second run can be drawn next to it. The 10,000-deal tests
+  of finished bots are listed too, because the quick checks overstate.
+- **How it plays:** a table where the newest save plays practice hands against the balanced bot, step by step. For every
+  decision it shows how likely each tile was, and what the bot it started from would have done.
+
+**Decisions.**
+
+- **Practice hands, not the training hands.** Training plays about 2,000 hands in 4 seconds, which nobody can watch. The table
+  uses its own walls (from 9,500,000), so nothing in training or testing is touched.
+- **It must not get in the way.** One process without the GPU, at the lowest priority, that plays only when a page is open:
+  about 260 MB, and mostly under 6 seconds per hand next to a 14-worker job.
+- **Reading a save can crash a run.** Training replaces `NAME_resume.pt` every 10 rounds. I tested it: on Windows that fails if any
+  program has the file open at that moment. So the display reads it only in the first 5 rounds after a save, and only for runs
+  from the training queue, where it knows how often they save. Other runs show their `NAME_100.pt`-style saves.
+- Based on `learn-chow`, so that it can also show networks that decide pongs, kongs and chows.
+
+**Later the same day:** the pong/kong runs keep their learning curve in one project folder and their queue and match logs in
+another. The display now looks in all of them, otherwise it would show those runs without their settings, newest saves and tests.
+
+**Checked:** 12 tests (the watched bot plays exactly like the real one, no tile gets lost, saves are never read near a
+swap), and the page itself next to a running test match and a short training run.
+
 ### 2026-12-28: Does it ever pay to pass on a win? Almost never (branch `learn-chow`)
 
 **Why.** Winning is the last claim that still follows a fixed rule (always win). Before building anything for it, I measured
