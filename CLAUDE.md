@@ -72,6 +72,9 @@ to +0.47 chips per hand and GreedyBot by +1.27 to +1.35** (10,000 deals each).
 Round 2 (300 more rounds from those bots, 2026-12-28) gained only +0.09 to +0.22 on them. Style bots at the training
 table did not help: self-play only was at least as good and faster. **Best bot: `runs/r2_selfplay_s0.pt`, +0.69 vs the
 balanced bot.** Checks during training (2,000 deals) are only for spotting broken runs; quote 10,000-deal scores.
+Explaining discards (2026-12-28, for the learning platform): `tools/explain_discards.py` gives every possible discard a
+value in chips, with a margin of error and the reason. Checked against the real hidden hands on 2,000 positions: the gaps between
+discards have the right size (slope 0.99 ± 0.12), the values themselves are a little too high (+0.31 ± 0.28 chips).
 The old Rust project lives on the `old` branch.
 
 ## Decisions already made
@@ -152,6 +155,25 @@ The old Rust project lives on the `old` branch.
     the balanced clone, because our networks also only decide discards.
   - Tune them on walls from 7,000,000, never on the evaluation walls (5,000,000 up).
 
+- **What a discard is worth (Dec 2026, `ml/discard_values.py`):** playouts, not a new network output.
+  Imagine the hidden tiles many times, throw every discard in each of those "worlds", let the bot play
+  on in all 4 seats, average the chips. All discards share the same worlds (fairer comparison).
+  - Input is a `PlayerView` only. The hidden hands come from the **hand reader** (`ml/read_hands.py`), a
+    second network trained on self-play. Don't deal them at random: random hands are much further from
+    winning than real ones, which made the estimates about 5 chips too optimistic.
+  - The value assumes everybody plays like the bot from here on, and that the opponents' discards mean
+    what they mean when the bot throws them. **Train a new reader when the bot changes a lot.**
+  - "Clearly worse" = the gap is more than 1.5 times its 95% margin, so it isn't luck (it can still be small).
+    Otherwise say "too close to call". **At least 1,000 worlds for advice:** with fewer, the gaps that look big are partly luck.
+  - Compare discards by their gaps. The value itself can be off by about half a chip (late in a hand 1 chip) on top of its margin,
+    about the same for every discard of the hand.
+  - All of this plays hands with `ml/playouts.py`, which must play exactly like `NetworkBot`. **When the bot learns to decide
+    more than discards (pong/kong, chow), change it there too.** Its test compares the two.
+  - `Game.log` / `PlayerView.history` = everything the table has seen, in order (absolute seats). It must
+    only ever hold public information.
+  - Walls: the reader trains on 700,000,000 up (tests from 750,000,000), example positions and checks use
+    800,000,000 up.
+
 ## Conventions
 
 ### Tile numbering (0–33)
@@ -218,6 +240,7 @@ One row per discard, from all 4 bots, each from that bot's own point of view.
 | `engine/game.py` | One hand step by step (`Game`), and the dealer rule between hands (`TableState`). |
 | `engine/shanten.py` | Shanten (tiles from ready) and useful tiles. |
 | `engine/view.py` | `PlayerView`: what one seat may see. Bots and the network only get this. |
+| `engine/imagine.py` | Rebuild a full `Game` from what one player can see, with made-up hidden tiles. `Table` replays the history. |
 | `engine/test_*.py`, `bots/test_bots.py` | Tests. Run before every commit. |
 | `bots/random_bot.py` | `RandomBot`: wins when it can, otherwise random legal moves. Lowest benchmark. |
 | `bots/greedy_bot.py` | `GreedyBot`: the teacher, rules under "GreedyBot details" above. |
@@ -236,6 +259,12 @@ One row per discard, from all 4 bots, each from that bot's own point of view.
 | `ml/train_bc.py` | Behavioral cloning. Loads one or more data files (packed onto the GPU), splits by game or uses a separate `--test-data` file, trains `--model mlp/resnet/suitgrid`, saves the best model by test accuracy. Also `--seed` and `--shuffle-labels` (sanity check). Value head: `--value-weight` (both heads together) or `--init clone.pt --value-only` (frozen clone, critic only). |
 | `ml/train_reinforce.py` | REINFORCE self-play. `--init bc_model.pt` starts from the clone, `--init scratch` from random weights. Writes a learning-curve file (`runs/NAME.jsonl`) and, with `--check-every`, plays duplicate deals during training. Tests in `ml/test_reinforce.py`. |
 | `ml/train_ppo.py` | PPO self-play from the clone: same self-play as REINFORCE, but each batch is learned from in several passes, with the clip and a `--target-kl` brake. `--baseline critic` (GAE, `--gae-lambda`, default 0.95; 0.5 was used) or `deal`. Tests in `ml/test_ppo.py`. |
+| `ml/playouts.py` | Plays many hands to the end, side by side, with one network in all 4 seats, exactly like `NetworkBot` plays. The hand reader and the discard values all play through this file, so it is the one place to change when the bot learns to decide more than discards. Tests in `ml/test_playouts.py`. |
+| `ml/discard_values.py` | What every discard is worth in chips, with a margin of error and where the chips come from (won / dealt in / others' self-draws). Tests in `ml/test_discard_values.py`. |
+| `ml/read_hands.py` | The hand reader at work: guesses the three hidden hands, one tile at a time, from a `PlayerView`. Tests in `ml/test_read_hands.py`. |
+| `ml/train_reader.py` | Trains the hand reader on self-play of a bot. Can be stopped and started again. |
+| `tools/explain_discards.py` | Shows one position with the value of every discard and says in words why. `--json` for the learning platform. Tests in `tools/test_explain_discards.py`. |
+| `tools/check_discard_values.py` | Are the values honest? Compares them with playouts that use the real hidden hands, over many positions. |
 | `tools/compare_baselines.py` | Measures which way of scoring discards (same deal, critic with different GAE lambdas) gives a learning direction closest to the true one. Trains nothing. |
 | `tools/run_queue.py` | Runs a list of long jobs one after another, unattended: restarts crashed ones from their last save, stops unhealthy training runs. The queue file format is at the top of the script. Tests in `tools/test_run_queue.py`. |
 | `ml/packed.py` | Packs the grid into 205 bytes (bits) so 100k+ hands fit on the GPU while training; unpacks it exactly. |
@@ -248,14 +277,16 @@ One row per discard, from all 4 bots, each from that bot's own point of view.
 
 Layout (planned parts marked *):
 ```
-engine/   tiles.py, game.py, scoring.py, shanten.py, view.py, test_*.py
+engine/   tiles.py, game.py, scoring.py, shanten.py, view.py, imagine.py, test_*.py
 bots/     random_bot.py, greedy_bot.py, plan_bot.py, defensive_bot.py, network_bot.py,
           test_bots.py, test_plan_bot.py, test_defensive_bot.py
 data/     collect_data.py
 ml/       encode.py, model.py, packed.py, train_bc.py, train_reinforce.py, train_ppo.py*,
-          test_encode.py, test_model.py, test_reinforce.py
+          playouts.py, read_hands.py, train_reader.py, discard_values.py,
+          test_encode.py, test_model.py, test_reinforce.py, test_playouts.py, test_read_hands.py, test_discard_values.py
 tools/    crosscheck_old_data.py, play_bots.py, merge_data.py, verify_bc.py, analyze_bc.py,
-          evaluate.py, test_evaluate.py, analyze_value.py
+          evaluate.py, test_evaluate.py, analyze_value.py, explain_discards.py,
+          check_discard_values.py, test_explain_discards.py
 ```
 
 ## Commands
@@ -323,6 +354,13 @@ python tools/evaluate.py --bot balanced --vs greedy --deals 10000 --workers 14  
 python tools/evaluate.py --bot net --model runs/ppo_s0.pt --vs balanced --deals 3000 --workers 14
 python tools/evaluate.py --bot net --model runs/ppo_s0.pt --vs balanced,hightai,defensive --deals 3000 --workers 14      # mixed table
 ```
+What is each discard worth? (needs a hand reader once per bot, then works for any position)
+```bash
+python ml/train_reader.py --bot runs/bppo_s0.pt --hands 100000 --test-hands 2000 --workers 14 --passes 10 --out runs/reader.pt      # on the GPU
+python ml/train_reader.py --bot runs/bppo_s0.pt --hands 10000 --channels 64 --blocks 4 --passes 8 --out runs/reader_small.pt      # small one, 25 minutes on one CPU core
+python tools/explain_discards.py --model runs/bppo_s0.pt --reader runs/reader.pt --deal 800000029 --seat 1 --turn 12 --worlds 1000 --workers 14
+python tools/check_discard_values.py --model runs/bppo_s0.pt --reader runs/reader.pt --positions 2000 --worlds 64 --workers 14      # are the values honest?
+```
 Don't edit the training or evaluation scripts while a run is going: the checks start new
 processes, which would load the edited code.
 
@@ -363,3 +401,8 @@ take about 4 minutes and make a 2.9 GB file (850,343 discards). While training,
 - **Temperature:** divides the scores before picking a tile; above 1 = more random choices during training.
 - **Actor / critic:** the discard head (picks moves) / the value head (guesses how many chips the hand will bring). RL uses the critic's guess as a baseline: a move is good if things went better than the critic expected.
 - **Explained variance:** how much of the spread in results the critic predicts. 0% = no better than always guessing the average; 100% = perfect.
+- **Playout (rollout):** play the hand to the end from here, to see how it goes. One playout is mostly luck; the average of many is a good estimate.
+- **World:** one made-up set of hidden tiles (three hands and the order of the wall) that fits everything a player can see.
+- **Hand reader:** a network that guesses what the other players hold from what they threw away. Trained on self-play, where the true hands are known.
+- **Margin of error (95%):** how far an estimate can be off because we only tried a limited number of worlds. In 95 out of 100 cases the true value is within "estimate ± margin".
+- **Surprise (cross-entropy):** the loss of the hand reader. High when the real tile had been given a small chance, low when it had been given a big one.

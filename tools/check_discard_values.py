@@ -1,0 +1,171 @@
+"""
+Are the discard values honest? Compare them with the truth, on many real positions.
+
+    python tools/check_discard_values.py --model runs/bppo_s0.pt --reader runs/reader.pt --positions 400 --workers 14
+
+For every deal the bot plays itself, and we stop at one random discard. There we compare:
+  estimate   what ml/discard_values.py does: the player only knows what they can see
+  truth      the same playouts, but with the REAL hands of the other three players (and the unseen
+             wall shuffled again each time). Only this check may look at them.
+
+For a single position the two may differ: the truth knows who is waiting for which tile, the player
+can't. But the player shouldn't be wrong in the same direction every time. So three questions:
+
+  1. Right on average?   Over many positions, estimate minus truth should be 0 (within its margin).
+  2. Right about gaps?   When the estimate says "discard B brings 1 chip less than A", it should
+                         really be 1 chip less on average. The slope should be about 1: 0 means the
+                         estimated gaps are worthless, 0.5 means they are twice too big.
+  3. Honest margins?     Estimate everything twice with different luck. In 95% of the cases the
+                         two answers should be closer together than their margin says.
+"""
+
+import argparse
+import multiprocessing
+import os
+import sys
+import time
+from contextlib import nullcontext
+from functools import lru_cache
+
+import numpy as np
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from engine.game import Game                               # noqa: E402
+from engine.imagine import wall_for                        # noqa: E402
+from ml.discard_values import DEALT_IN, WON, average_and_margin, imagine_worlds, try_discards  # noqa: E402
+from ml.model import load_model                            # noqa: E402
+from ml.playouts import encode_many, network_scores, play_to_the_end  # noqa: E402
+from tools.evaluate import deal_setup                      # noqa: E402
+
+FIRST_DEAL = 800_100_000           # walls for this check: never used for training
+STAGES = [("early", 76), ("middle", 51), ("late", 0)]       # by tiles left in the wall
+
+load_once = lru_cache(load_model)                            # every CPU core loads the networks once
+
+
+def random_position(network, deal, rng):
+    """Play a deal with the bot in all seats. Returns (view, true hidden hands) of one random discard,
+    or None if the hand ends before anyone discards."""
+    positions = []
+
+    def remember(game, view):
+        positions.append((view, [list(game.players[(view.seat + k) % 4].hand) for k in (1, 2, 3)]))
+
+    play_to_the_end([Game(**deal_setup(deal))], network, at_discard=remember)
+    return positions[rng.integers(len(positions))] if positions else None
+
+
+def check_position(job):
+    """Returns (tiles left in the wall, {method: chips and endings [worlds, discards, 5]}) for one position."""
+    deal, worlds, model_path, reader_path, with_random = job
+    torch.set_num_threads(1)
+    network, reader = load_once(model_path), load_once(reader_path)
+    rng = np.random.default_rng(deal)
+    found = random_position(network, deal, rng)
+    if found is None:
+        return None
+    view, true_hands = found
+    scores = network_scores(network, *encode_many([view]))[0].tolist()
+    # The bot's three favourite discards and one random other one.
+    tiles = sorted(set(view.hand), key=lambda tile: -scores[tile])
+    tiles = tiles[:3] + ([int(rng.choice(tiles[3:]))] if len(tiles) > 3 else [])
+    truth = [(true_hands, wall_for(view, true_hands, rng)) for _ in range(worlds)]
+    results = {"estimate": try_discards(view, tiles, imagine_worlds(view, reader, worlds, rng), network),
+               "truth": try_discards(view, tiles, truth, network)}
+    if with_random:
+        results["random"] = try_discards(view, tiles, imagine_worlds(view, None, worlds, rng), network)
+    return view.wall_left, results
+
+
+def report_values(rows, methods):
+    """Question 1: is the value of the bot's own discard right on average?"""
+    truth = np.array([r["truth"][:, 0, 0].mean() for r in rows])         # discard 0 = the bot's favourite
+    for method in ["truth"] + methods:
+        chips = np.array([r[method][:, 0, 0].mean() for r in rows])
+        wins = np.mean([(r[method][:, 0, 1] == WON).mean() for r in rows])
+        deal_ins = np.mean([(r[method][:, 0, 1] == DEALT_IN).mean() for r in rows])
+        line = f"  {method:9s} {chips.mean():+6.2f} chips, wins {wins:5.1%}, throws a winning tile {deal_ins:5.1%}"
+        if method != "truth":
+            off, margin = average_and_margin(chips - truth)
+            line += f"   estimate - truth: {off:+.2f} +/- {margin:.2f}" + ("" if abs(off) <= margin else "  <- off")
+        print(line)
+
+
+def slope(gaps):
+    """
+    How big the true gap is for every estimated chip of gap, with its 95% margin.
+    gaps: for each position (first, second, truth), three arrays with one number per discard. `first`
+    and `second` are two separate estimates: one is used to line up the discards and the other to
+    measure with. Using the same one twice would make the slope look too small, because part of a
+    big estimated gap is luck.
+    """
+    top = np.array([((first + second) / 2 * truth).sum() for first, second, truth in gaps])
+    bottom = np.array([(first * second).sum() for first, second, _ in gaps])
+    result = top.sum() / bottom.sum()
+    return result, 1.96 * np.sqrt(((top - result * bottom) ** 2).sum()) / abs(bottom.sum())
+
+
+def report_gaps(rows, methods):
+    """Questions 2 and 3: the gaps between the bot's favourite and the other discards."""
+    for method in methods:
+        gaps, agree = [], []
+        for r in rows:
+            # In every world: the chips of the favourite minus the chips of the others.
+            estimate = r[method][:, :1, 0] - r[method][:, 1:, 0]
+            truth = r["truth"][:, :1, 0] - r["truth"][:, 1:, 0]
+            # Two separate estimates: the first half of the worlds, and the second half.
+            half = len(estimate) // 2
+            first = [average_and_margin(gap) for gap in estimate[:half].T]
+            second = [average_and_margin(gap) for gap in estimate[half:].T]
+            for (gap1, margin1), (gap2, margin2) in zip(first, second):
+                agree.append(abs(gap1 - gap2) <= (margin1 ** 2 + margin2 ** 2) ** 0.5)
+            gaps.append((np.array([gap for gap, _ in first]), np.array([gap for gap, _ in second]), truth.mean(axis=0)))
+        estimated = np.mean([gap for first, second, _ in gaps for gap in (*first, *second)])
+        true = np.mean([gap for *_, truth in gaps for gap in truth])
+        steepness, margin = slope(gaps)
+        steepness = f"{steepness:.2f} +/- {margin:.2f}" if margin < 1 else "unknown (too few positions)"
+        print(f"  {method:9s} average gap {estimated:.2f} (truth {true:.2f}), slope {steepness}, "
+              f"two estimates agree within their margin {np.mean(agree):.0%} of the time")
+
+
+def report(positions, methods):
+    for stage, wall in STAGES + [("all", 0)]:
+        above = min([w for s, w in STAGES if w > wall], default=1000) if stage != "all" else 1000
+        rows = [results for wall_left, results in positions if wall <= wall_left < above]
+        if len(rows) >= 2:
+            print(f"\n{stage}: {len(rows)} positions. What the bot's own discard brings:")
+            report_values(rows, methods)
+            print("  Gaps between that discard and the others:")
+            report_gaps(rows, methods)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--model", default="runs/bppo_s0.pt")
+    ap.add_argument("--reader", default="runs/reader.pt")
+    ap.add_argument("--positions", type=int, default=400)
+    ap.add_argument("--worlds", type=int, default=64, help="worlds per position (many positions matter more)")
+    ap.add_argument("--first-deal", type=int, default=FIRST_DEAL)
+    ap.add_argument("--with-random", action="store_true", help="also try hidden tiles dealt at random")
+    ap.add_argument("--workers", type=int, default=1)
+    ap.add_argument("--out", help="also keep all results in this file")
+    args = ap.parse_args()
+
+    start, found = time.time(), []
+    jobs = [(deal, args.worlds, args.model, args.reader, args.with_random)
+            for deal in range(args.first_deal, args.first_deal + args.positions)]
+    with multiprocessing.Pool(args.workers) if args.workers > 1 else nullcontext() as pool:
+        for result in (pool.imap if pool else map)(check_position, jobs):
+            found.append(result)
+            if len(found) % 50 == 0:
+                print(f"{len(found)} of {args.positions} positions, {time.time() - start:.0f}s", flush=True)
+    print(f"{args.positions} positions, {args.worlds} worlds each, {time.time() - start:.0f}s")
+    found = [f for f in found if f]
+    report(found, ["estimate"] + (["random"] if args.with_random else []))
+    if args.out:
+        torch.save(found, args.out)
+
+
+if __name__ == "__main__":
+    main()

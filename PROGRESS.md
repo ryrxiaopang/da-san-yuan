@@ -6,6 +6,16 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 
 ## Tasks by week
 
+### What is each discard worth? (from 2026-12-28): estimates for the learning platform
+
+| Task | Status |
+|---|---|
+| Chips for every possible discard, with a margin of error and the reasons | Done: `ml/discard_values.py` |
+| Imagine the hidden tiles realistically (the "hand reader" network) | Done: a small one (10,000 hands, CPU) and a bigger one (100,000 hands, GPU) |
+| Check against real hands: are the values right, are the margins honest? | Done on 2,000 positions: the gaps between discards are right, the values are about 0.3 chips too high (see below) |
+| Show a position with every discard's value and the reasons in words, also as JSON | Done: `tools/explain_discards.py` |
+| Live hints: one fast network that learned from these playouts | Not started |
+
 ### Clone of the balanced bot (from 2026-12-23): a stronger start for RL
 
 | Task | Status |
@@ -57,6 +67,87 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 
 ## Log
 
+### 2026-12-29: The bigger hand reader, and a check that can see small errors (branch `discard-values`)
+
+**Goal.** The check of 2026-12-28 had 400 positions, so its own margin was ±0.7 chips: an error smaller than that
+could hide in it. This time: a better hand reader, 5 times as many positions and twice as many worlds.
+
+**The bigger reader** (`runs/reader.pt`) learned from 100,000 hands instead of 10,000 and has a bigger network (128
+channels × 6 blocks). It took 15 minutes on the GPU. Its "surprise" (lower = better guesses) on new hands is 2.922. The
+small reader has 2.987, and dealing at random 3.341.
+
+**The check:** 2,000 random positions from self-play, 64 worlds each, compared with the REAL hidden hands.
+
+| What the bot's own discard brings | Positions | Truth | Estimate | **Estimate minus truth** | Size of the gaps (slope, 1 = right) |
+|---|---|---|---|---|---|
+| Early in the hand | 771 | +0.04 | +0.51 | **+0.48 ± 0.37** | 0.88 ± 0.17 |
+| Middle | 919 | −0.83 | −0.21 | **+0.62 ± 0.43** | 0.91 ± 0.17 |
+| Late | 310 | +1.12 | +0.11 | **−1.01 ± 0.85** | 1.08 ± 0.20 |
+| **All** | 2,000 | −0.19 | +0.12 | **+0.31 ± 0.28** | 0.99 ± 0.12 |
+
+Two separate estimates agree within their margin 95% of the time, exactly as they should.
+
+**What this means**
+- **Correction:** on 2026-12-28 we wrote "right on average". That was too kind. The values are about 0.3 chips too high
+  on average: about half a chip too high early and in the middle, and probably about 1 chip too low late in a hand (there the
+  tool expects bigger losses than really happen). The first check was too small to see this.
+- **The comparison between discards is fine.** An error like this moves all discards of a hand up or down together. The gaps
+  between them have the right size (0.99 ± 0.12, and 1 is perfect). So trust the gaps, and read a value
+  like "+2.6 chips" as "about 2 to 3", even when the margin of error is smaller.
+- The bigger reader helps: on the same 400 positions the small one is off by +0.47 ± 0.64 and the bigger one by −0.11 ± 0.59.
+  The bigger one gives values that are 0.58 ± 0.41 lower, so less rosy.
+
+**Do the verdicts hold?** The discard with the best average is partly the best and partly lucky, and a gap that looks big is
+partly luck as well. This is called the "winner's curse". To measure it, the verdict came from 32 worlds, and then the same
+gap was measured again in 32 new worlds and with the real hidden hands:
+
+| Verdict from the first 32 worlds | It said (chips worse) | In new worlds | In reality |
+|---|---|---|---|
+| Clearly worse | 14.5 ± 1.5 | 10.5 ± 1.7 | 10.3 ± 2.0 |
+| Too close to call | 3.7 | 1.1 ± 0.2 | 1.1 ± 0.2 |
+
+- "Clearly worse" is right about the direction, but with so few worlds the gap looks about 40% too big. New worlds and
+  reality agree, so it is only the luck of the draw and not a mistake in the imagined hands. More worlds shrink it.
+- A second check with 200 worlds (228 positions, small reader): of 443 discards called "clearly worse", 90% were
+  really worse, by 6.4 chips on average (the tool said 8.2). Those that were "too close to call" were 1.1 chips worse.
+- Always throwing the best-looking discard instead of the bot's own brought +0.25 ± 0.36 chips per decision there: no
+  clear gain. So 200 worlds are not enough for advice.
+- **Decision:** no correction formula. **Use at least 1,000 worlds for advice**, and keep saying "too close to call".
+
+**The example hands again** (4,000 worlds each). The advice stays the same: the best discard is the same in all four hands, and of the
+other 37 discards only one verdict changed.
+
+| Position | Discard | Small reader | **Bigger reader** | Wins | Winning tiles thrown |
+|---|---|---|---|---|---|
+| Which wait? `--deal 800000015 --seat 3 --turn 12` | 3m: ready, 8 tiles finish the hand | +5.8 | **+6.1** | 70% | 6% |
+| | 6m: ready, 4 tiles finish the hand | +3.6 | +4.1 | 56% | 10% |
+| Quick or big? `--deal 800000024 --seat 0 --turn 9` | 9m: stay ready for a small hand (1.4 tai) | +2.6 | +2.3 | 44% | 16% |
+| | 1p: give that up for a big hand (3.1 tai) | +3.1 | +2.8 (too close to call) | 15% | 18% |
+| Push or give up? `--deal 800000029 --seat 1 --turn 12` | 6s: stay close to ready | −4.0 | −5.5 | 12% | 40% |
+| | 3m: break the hand with a safe tile | −2.7 | **−3.0** | 2% | 6% |
+| Keep the pairs? `--deal 800000017 --seat 1 --turn 3` | 4m: what the bot throws | +10.8 | +11.9 | 46% | 13% |
+| | 5s: go for runs only (ping hu) | +16.3 | **+16.0** | 51% | 11% |
+
+In "Push or give up?" the bigger reader sees the danger more clearly: 6s is somebody's winning tile in 33% of the worlds (small
+reader: 24%).
+
+**One file for "how the bot plays".** `ml/playouts.py` now holds everything that depends on that: play a hand to the end with
+the network's favourite tiles and the fixed rules for wins, kongs and pongs. All the other files only call `play_to_the_end()`, so
+if the bot learns something new there is one place to change. The reason: this code used parts of `ml/train_reinforce.py` and
+`ml/encode.py` that have changed a lot on the branches for pong/kong, faster matches and PPO tuning, so it would have stopped
+working after merging. It uses neither of those parts any more, and `ml/encode.py` is back to the shared version.
+- New test: the same deals played this way and by 4 `NetworkBot`s at an ordinary table. Every event is the same.
+- The new code gives exactly the old numbers: 8 positions of the big check calculated again (4,096 hands), all the same.
+
+**Tried together with the newer branches** (in a throwaway copy, nothing pushed): this branch plus `ppo-tuning`, which contains the
+pong/kong and the faster-matches branches. Only CLAUDE.md, PROGRESS.md and README.md clash, no code, and the tests of this part
+pass there too. One thing has to be added when a bot decides pongs and kongs itself: the playouts must ask it. Until then
+`fixed_rules()` in `ml/playouts.py` stops with a clear message, because playing such a bot by GreedyBot's rules would give wrong
+numbers without anybody noticing.
+
+**Next:** when the pong/kong bot is settled, train a new reader on its hands (more of them, as the small error may come from the
+reader) and repeat the check. After that live hints: one fast network that learned from these playouts.
+
 ### 2026-12-28: PPO round 2: a smaller gain, and style bots at the table don't help (branch `ppo-from-balanced`)
 
 **The question.** Round 1 (`bppo_s0` to `bppo_s2`) beat every playstyle. Does training on make it better, and
@@ -91,6 +182,110 @@ head to head (both started from `bppo_s0`): +0.136 (CI +0.004 to +0.267).
 
 **Next:** discards alone are close to levelling off, so the next step is letting the network decide pongs and kongs
 (PR 10). That starts from the best bot above.
+
+### 2026-12-28: What is each discard worth, in chips? (branch `discard-values`)
+
+**Goal.** The learning platform should be able to explain why one discard is better than another. Our
+network gives every tile a score, but a score isn't a number of chips and it doesn't explain anything.
+`ml/discard_values.py` gives for every possible discard: the average chips, a margin of error, and where
+the chips come from (hands I win, winning tiles I throw, others' self-draws).
+
+**How it works ("playouts").**
+1. *Imagine* the tiles I can't see: three hidden hands and the wall. One made-up set is called a "world".
+2. *Play:* in that world, throw tile A, and let the bot play the rest of the hand for all 4 players. Write
+   down my chips. Go back, throw tile B in the same world, and so on.
+3. *Repeat* in many worlds (1,000 is a good start) and take the averages.
+
+The only input is a `PlayerView`, so the real hidden tiles can't get in. Tests check this: swap the hidden
+tiles of a real game for others and the answer stays exactly the same.
+
+**The hard part is step 1.** Dealing the unseen tiles at random looks fair, but it isn't: a real opponent has been
+collecting for ten turns, while a random hand is a mess. Compared with the real hands:
+
+| How the hidden hands are filled in (120 positions) | Tiles away from ready | Already ready |
+|---|---|---|
+| The real hands | 2.14 | 10.0% |
+| Dealt at random | 3.45 | 0.1% |
+| By the hand reader (small version) | 2.28 | 7.3% |
+
+**The hand reader** (`ml/read_hands.py`, `ml/train_reader.py`) fixes that. It is a second network that learned from
+self-play what players hold after certain discards. It fills in a hidden hand one tile at a time, each time
+looking at the tiles it already filled in, so the hand fits together. The real hands are only used as the
+right answers during training. Its input is the usual grid seen from that opponent's chair (with an empty
+hand), plus when each tile was thrown.
+
+**Tried and dropped:** working out the opponents' hands from the bot's own scores, without a new network. Make up
+hundreds of hands, replay all discards, and keep the hands with which the bot would have made these
+discards (a "particle filter"). Hardly any made-up hand explains ten discards in a row, so after a few turns
+all guesses were copies of the same few hands: very sure, and wrong. Slow too (5 to 15 seconds per opponent).
+Also tried: giving every imagined player their own row of tiles to draw, so that one pong doesn't change the luck of
+the whole table. That made the margins only 8% smaller, so the simpler version stayed.
+
+**Is it honest?** `tools/check_discard_values.py` compares the estimates with playouts that use the REAL hidden hands.
+(Correction: a bigger check on 2026-12-29 found that the values are about 0.3 chips too high. This one was too small to see that.)
+
+400 random positions from self-play, 4 discards each, 32 worlds per discard:
+
+| | Truth | Hand reader | Dealt at random |
+|---|---|---|---|
+| Chips of the bot's own discard | −0.10 | +0.31 | +5.42 |
+| **Estimate minus truth** | | **+0.41 ± 0.68** | +5.52 ± 0.82 |
+| Hands won | 23.2% | 24.2% | 36.4% |
+| Winning tiles thrown | 19.3% | 17.8% | 12.7% |
+| Size of the gaps between discards (slope, 1 = right) | | 1.01 ± 0.34 | 0.85 ± 0.31 |
+| Two separate estimates agree within their margin (should be about 95%) | | 93% | 94% |
+
+- With the hand reader the estimates are right on average (0 is inside the margin), the gaps have the right size,
+  and the margins are honest. Without it, every position looks more than 5 chips better than it is.
+- Weak spot: it still finds the table a little too safe, most of all late in a hand (17.0% winning tiles thrown,
+  the truth is 21.6%). A bigger reader should help.
+- Choosing the discard with the best average of only 32 worlds was 0.5 ± 0.4 chips per decision *worse* than what
+  the bot throws. So few worlds are fine for this check but not for advice, and when it's too close to call, the
+  bot's own choice (marked with *) is the safest answer.
+
+**Margin of error.** One hand can be +96 or −64 chips, so averages are noisy. All discards are tried in the same
+worlds, so a lucky wall is lucky for all of them, and the gap between two discards is what we look at. With 1,000
+worlds a gap is known to about ±1.3 chips (±0.6 late in a small hand, ±2.2 early in a big one). 4 times as many
+worlds = half the margin. A discard is only called "clearly worse" when the gap is more than 1.5 times its margin
+(with ten discards to compare, one easily looks bad by luck). Everything else is "too close to call", and we say so.
+
+**Speed.** One CPU core plays about 80 hands per second. Discards that are clearly worse after a quarter or half of
+the worlds sit out the rest, so the time goes to the close calls. One position with 400 worlds takes about 50
+seconds on one core; `--workers 14` shares it over 14 cores.
+
+**Three example hands** (4,000 worlds each; `tools/explain_discards.py --worlds 4000` with these numbers shows everything):
+
+| Position | Discard | Chips | Wins | Winning tiles thrown |
+|---|---|---|---|---|
+| **Which wait?** `--deal 800000015 --seat 3 --turn 12` | 3m: ready, 8 tiles finish the hand | **+5.8** | 69% | 7% |
+| | 6m: ready, 4 tiles finish the hand | +3.6 | 56% | 10% |
+| **Quick or big?** `--deal 800000024 --seat 0 --turn 9` | 9m: stay ready for a small hand (1.4 tai) | +2.6 | 46% | 14% |
+| | 1p: give that up for a big hand (3.0 tai) | +3.1 (too close to call) | 18% | 18% |
+| **Push or give up?** `--deal 800000029 --seat 1 --turn 12` | 6s: stay close to ready | −4.0 | 14% | 34% |
+| | 3m: break the hand with a safe tile | **−2.7** | 2% | 6% |
+
+In the last one the next player shows three sets, and 6s is somebody's winning tile in 24% of the worlds. All four
+3m are visible (three in that player's set), so nobody can win with it.
+
+**What it says about our bot.** 27 positions, 400 worlds each: the bot's own discard was the best one in 6, too
+close to call in 20, and clearly worse in 1 (`--deal 800000017 --seat 1 --turn 3`: it throws 4m, but 5s brings
+5.5 ± 2.0 chips more, checked with 1,000 new worlds). In that hand the bot could make a hidden "ping hu" (5 tai), but
+it keeps three pairs and then pongs one of them, because GreedyBot's fixed rule pongs whenever that brings the hand
+closer to ready. With pongs forbidden, 4m brings 2.1 ± 1.0 chips more. So the fixed pong rule costs real chips, one more
+reason to let the network decide pongs.
+
+**Good to know**
+- The value means "if everybody plays on like the bot". It is not the value against a human or another style.
+- The margin only covers luck. What the reader gets wrong about the hidden hands comes on top; the check above
+  shows how much that is on average.
+- The best discard is picked because its average is the highest, so its lead is on average a bit too big
+  when the race is close. Another reason to say "too close to call".
+- Train a new reader when the bot changes a lot (about 25 minutes): it reads the discards of one bot.
+- New in the engine: `Game.log`, everything the whole table has seen, in order, and `PlayerView.history`, a copy
+  of it. No hidden tiles in there (tested). `encode()` and the network's input did not change.
+
+**Next:** train the bigger reader on the GPU and repeat the check. Then live hints: a network that learns the
+chips of every discard from many playouts, so the platform gets an answer at once instead of after a minute.
 
 ### 2026-12-28: Long runs look after themselves (branch `ppo-from-balanced`)
 
