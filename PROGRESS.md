@@ -78,6 +78,18 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 
 ## Log
 
+### 2026-12-29: The test of the side-by-side hands now covers kongs (branch `learn-chow`)
+
+`ml/test_tables.py` checks that hands played side by side are exactly the hands played one after another. It uses tiny
+untrained networks. The thread that works on the chip estimates found a gap: the network with pong/kong answers never took a kong in
+those hands, so a mistake with a thrown fourth tile would have gone unnoticed. Now its random seed is chosen so that it takes
+pongs and all three kinds of kong, the network with chows takes pongs and chows, and the test itself asks for that.
+
+**Checked.** With the real code the test passes, so matches and training were right all along. With two mistakes made on purpose
+(own kongs forgotten, a kong of a thrown tile turned into a pong) the new test fails. The old one missed the second mistake.
+
+**How to check:** `python -m pytest ml/test_tables.py -q`
+
 ### 2026-12-29: Training can keep the fixed chow rule (branch `learn-chow`)
 
 **Why.** The chow plan ends with a control run: the same training without the new thing, to see what the new thing brings.

@@ -6,6 +6,7 @@ The main question: do we get exactly the same hands as when they are played one 
 
 import subprocess
 import sys
+from collections import Counter
 
 import pytest
 import torch
@@ -25,11 +26,12 @@ FIRST = 7_000_000                   # practice walls
 @pytest.fixture(scope="module")
 def networks(tmp_path_factory):
     """Three tiny untrained networks: one that only discards, one that also decides pongs and kongs, and one that
-    decides chows too."""
+    decides chows too. The numbers are the random seeds. Many untrained networks never take a tile, or never a kong.
+    With these seeds the second one takes pongs and all three kinds of kong, and the third one pongs and chows."""
     folder, files = tmp_path_factory.mktemp("networks"), {}
     size = {"channels": 16, "blocks": 1}
-    kinds = {"discards": {}, "claims": {"claim_head": True}, "chows": {"claim_head": True, "chow_head": True}}
-    for seed, (name, heads) in enumerate(kinds.items()):
+    kinds = {"discards": (0, {}), "claims": (6, {"claim_head": True}), "chows": (9, {"claim_head": True, "chow_head": True})}
+    for name, (seed, heads) in kinds.items():
         torch.manual_seed(seed)
         model = build_model("suitgrid", NUM_PLANES, **heads, **size)
         files[name] = str(folder / f"{name}.pt")
@@ -41,9 +43,9 @@ def networks(tmp_path_factory):
 
 def one_by_one(bot, vs, deals):
     """The simple way to play a match: hand after hand, and a network answers one question at a time.
-    Returns (results, the tested bot, how many chows it made)."""
+    Returns (results, the tested bot, how often it did what: discard, pong, chow, ...)."""
     tested, baseline = make_bot(bot, None), [make_bot(name, None) for name in baseline_names(vs)]
-    results, chows = {}, 0
+    results, did = {}, Counter()
     for number in range(4 * deals):
         d, seat = divmod(number, 4)
         others = iter(baseline)
@@ -55,29 +57,31 @@ def one_by_one(bot, vs, deals):
         while not game.is_over():
             view = view_for(game, game.to_act())
             action = bots[view.seat].choose_action(view)
-            chows += action.kind == "chow" and view.seat == seat
+            if view.seat == seat:
+                onto_a_pong = action.kind == "kong" and any(m.kind == "pong" and m.tile == action.tile for m in view.my_melds)
+                did["kong onto its own pong" if onto_a_pong else action.kind] += 1
             game.apply(view.seat, action)
         results[number] = game.result
-    return results, tested, chows
+    return results, tested, did
 
 
-@pytest.mark.parametrize("bot, vs, deals", [
-    ("net:{discards}", "greedy", 3),                       # a network without a claim head: a fixed pong/kong rule
-    ("net:{claims}", "net-rule:{claims}", 4),              # its own pongs and kongs against the fixed rule
-    ("net-greedy:{claims}", "net:{discards},random,defensive", 3),        # two networks at a mixed table
-    ("random", "random", 3),
+@pytest.mark.parametrize("bot, vs, deals, must_happen", [
+    ("net:{discards}", "greedy", 3, []),                   # a network without a claim head: a fixed pong/kong rule
+    # Its own pongs and kongs against the fixed rule. ("kong" = four in its hand.)
+    ("net:{claims}", "net-rule:{claims}", 5, ["pong", "exposed_kong", "kong", "kong onto its own pong"]),
+    ("net-greedy:{claims}", "net:{discards},random,defensive", 3, []),    # two networks at a mixed table
+    ("random", "random", 3, []),
     # Its own chows too, against the fixed pong and chow rules.
-    ("net:{chows}", "net-rule:{chows}", 3),
+    ("net:{chows}", "net-rule:{chows}", 3, ["pong", "chow"]),
     # A fixed chow rule behind its own pongs, at a table with three other ways to decide about chows.
-    ("net-balancedchow:{claims}", "net-nochow:{chows},balanced_chow,net-balanced:{chows}", 4),
+    ("net-balancedchow:{claims}", "net-nochow:{chows},balanced_chow,net-balanced:{chows}", 4, ["pong", "chow"]),
 ])
-def test_side_by_side_gives_the_same_hands_as_one_by_one(networks, bot, vs, deals):
+def test_side_by_side_gives_the_same_hands_as_one_by_one(networks, bot, vs, deals, must_happen):
     bot, vs = bot.format(**networks), vs.format(**networks)
-    expected, tested, chows = one_by_one(bot, vs, deals)
+    expected, tested, did = one_by_one(bot, vs, deals)
     results, agreement = play_match(bot, vs, deals, FIRST, device="cpu")
     assert results == expected
-    if "chow" in bot:
-        assert chows > 0
+    assert not [what for what in must_happen if not did[what]]        # otherwise the comparison above says nothing about it
     if bot != "random":
         assert 0 < agreement[1] < tested.discards          # only compared with GreedyBot in one of the 4 seats
 
