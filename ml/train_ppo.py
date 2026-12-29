@@ -34,7 +34,7 @@ also asked "pass, pong or kong?" (ml/decisions.py), and those answers are learne
 same way as the discards: same clip, same rope, same advantages. Without a claim head pongs and kongs
 follow a fixed rule, as before. The log compares its answers with that rule's.
 Chows: the same again, if the starting network also has a chow head (tools/make_claim_clone.py --chow).
-Without one nobody chows.
+Without one they follow the fixed rule in the network's file ("never", or BalancedChowBot's rule).
 
 Power cuts: every --resume-every iterations the whole training state (network, critic, both
 optimizers, which deals come next, random numbers) is saved to runs/NAME_resume.pt. Run the same
@@ -255,10 +255,7 @@ def main(argv=None):
     model = load_model(args.init, device)
     model.value_head = None                                    # the player is just the discard part
     claims = "network" if getattr(model, "claim_head", None) is not None else None    # who decides pongs and kongs?
-    chows = "network" if getattr(model, "chow_head", None) is not None else None      # ... and chows? None = never
-    if model.chow_rule != "never" and not chows:
-        ap.error("this network chows by a fixed rule, and training can't do that: nobody would chow. Start from its "
-                 "parent (no chows) or from a network with a chow head")
+    chows = "network" if getattr(model, "chow_head", None) is not None else None      # ... and chows?
     if args.only_claims:
         if claims is None:
             ap.error("--only-claims needs a network with a claim head (tools/make_claim_clone.py)")
@@ -311,7 +308,8 @@ def main(argv=None):
           f"baseline {args.baseline}, temperature {args.temperature}, lr {args.lr}, up to {args.epochs} "
           f"epochs, seed {args.seed}, pongs and kongs decided by "
           f"{f'the network (lambda {args.claim_lambda})' if claims else f'the fixed rule ({model.claim_rule})'}, "
-          f"chows {f'by the network (lambda {args.chow_lambda})' if chows else 'never'}", flush=True)
+          f"chows by {f'the network (lambda {args.chow_lambda})' if chows else f'the fixed rule ({model.chow_rule})'}",
+          flush=True)
     resume_path = args.out.replace(".pt", "_resume.pt")
     first, next_deal = 1, FIRST_TRAIN_DEAL + args.seed * 10_000_000
     if args.resume and os.path.exists(resume_path):

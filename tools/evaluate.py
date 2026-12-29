@@ -126,13 +126,13 @@ class Networks:
             self.bots.append(make_bot(name, model_path, self.device))
         network = self.bots[self.numbers[key]]             # who decides its pongs and kongs, and its chows?
         asked, chow_bot = network.claims == "network", CHOW_RULES.get(network.chows)
-        return NetSeat(self.numbers[key], chows=network.may_chow, rule=None if asked else network.claims,
-                       chow_rule=chow_bot and chow_bot.name, asked=asked)
+        return NetSeat(self.numbers[key], asked=asked, rule=None if asked else network.claims,
+                       chows=network.chows == "network", chow_rule=chow_bot and chow_bot.name)
 
     def answer(self, batch):
         """Answer a batch of questions from the tables (the columns are listed in ml/tables.py)."""
         import torch
-        from ml.decisions import PASS_CHOICE, WITHOUT_CHOW
+        from ml.decisions import PASS_CHOICE
         from ml.packed import questions_as_tensors, unpack_states
         q = questions_as_tensors(batch, self.device)
         choices = torch.zeros_like(q["hand"])
@@ -141,12 +141,8 @@ class Networks:
             if mine.any():
                 # half(): rounded like the grid of encode(), so that a bot plays exactly as it does at a real table.
                 grid = unpack_states(q["states"][mine]).half().float()
-                answers = bot.favourites(grid, q["allowed"][mine], q["tile"][mine], q["giver"][mine])
-                if bot.chows != "network":                 # it would pass, but a chow is possible: ask its fixed rule
-                    chow = (answers == PASS_CHOICE) & q["allowed"][mine][:, WITHOUT_CHOW:].any(dim=1)
-                    answers = torch.where(chow, q["rule"][mine], answers)
-                choices[mine] = answers
-        compared = (q["rule"] >= 0) & (q["rule"] < PASS_CHOICE)        # GreedyBot's tile (not an answer about a chow)
+                choices[mine] = bot.favourites(grid, q["allowed"][mine], q["tile"][mine], q["giver"][mine])
+        compared = (q["rule"] >= 0) & (q["rule"] < PASS_CHOICE)        # GreedyBot's tile (not an answer about a claim)
         self.discards += compared.sum().item()
         self.same_as_greedy += (compared & (q["rule"] == choices)).sum().item()
         return choices.tolist()

@@ -13,6 +13,7 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 | Find out on practice hands when a chow pays, and make that the starting rule (`BalancedChowBot`) | Done: `bots/plan_bot.py` |
 | The network can answer "chow, and which run?" (chow head), in self-play, PPO and at the table | Done: `ml/decisions.py`, `ml/model.py` |
 | Is that rule right, and does the network copy it well? | Done 29 Dec: the rule stays, and the copy learns from 3.5 times as many hands |
+| Training that keeps the fixed chow rule, for a fair control run | Done 29 Dec: `ml/train_ppo.py` |
 | Copy the rule (`tools/make_claim_clone.py --chow`), check run, 3 long runs, 100,000-deal tests, control run | Commands written and rehearsed, not started. The pong/kong bots have to be checked first |
 
 ### Learned pongs and kongs (from 2026-12-28): step 3 of the roadmap
@@ -75,6 +76,26 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 | Save the work on a branch + PR, update docs for teammates | Done: branch `week1-clone` |
 
 ## Log
+
+### 2026-12-29: Training can keep the fixed chow rule (branch `learn-chow`)
+
+**Why.** The chow plan ends with a control run: the same training without the new thing, to see what the new thing brings.
+In the first plan nobody ever chowed in that run. That comparison is too easy, because we know already that chowing by the fixed
+rule is worth about 0.3 chips per hand. The real question is whether *learned* chows are better than that rule. And because
+the network copies the rule badly, a bot that keeps the fixed rule might even be the stronger one.
+
+**What changed.** `ml/train_ppo.py` can now start from a network that chows by a fixed rule (`chow_rule: balanced` in its
+file). The network first says whether it wants a pong or a kong. If not, the rule decides about the chow. Before, training refused
+such a network, because nobody would have chowed. The control run now starts from the same bot as the long runs, with the same
+settings. The only difference is who decides the chows.
+
+Matches use the same code: a fixed chow rule now works in the processes that play the hands, without asking the network again.
+
+**Checked.** Training games with the fixed chow rule are exactly the games of four such bots at a table, both with the
+network's own pongs and with a fixed pong rule. Two matches with a real network (200 hands) gave exactly the same hands as
+before the change.
+
+**How to check:** `python -m pytest ml/test_chow.py ml/test_ppo.py ml/test_tables.py -q`
 
 ### 2026-12-29: The fixed chow rule is right, but the network copied it badly (branch `learn-chow`)
 

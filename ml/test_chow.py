@@ -12,6 +12,7 @@ from bots.network_bot import NetworkBot
 from bots.plan_bot import BalancedBot, BalancedChowBot
 from bots.test_bots import make_view, tile
 from engine.game import PASS, WIN, Action, Game
+from engine.tiles import NUM_TILE_TYPES
 from engine.view import view_for
 from ml.decisions import (FIRST_CHOW, KONG_CHOICE, NUM_CHOICES, PASS_CHOICE, PONG, PONG_CHOICE, WITHOUT_CHOW,
                           FixedRules, can_chow, chow_choice, fixed_move, move, questions, rule_choice)
@@ -247,10 +248,10 @@ def test_a_fixed_chow_rule_only_speaks_when_the_network_passes(tmp_path):
 
 
 # ------------------------------------------------------------ self-play
-def play(model, deals=4, temperature=1.0, **more):
+def play(model, deals=4, temperature=1.0, claims="network", **more):
     selfplay = SelfPlay(workers=0)
     try:
-        return selfplay.play(model, range(10_000_000, 10_000_000 + deals), 1, temperature, "cpu", claims="network", **more)
+        return selfplay.play(model, range(10_000_000, 10_000_000 + deals), 1, temperature, "cpu", claims=claims, **more)
     finally:
         selfplay.close()
 
@@ -275,20 +276,27 @@ def test_self_play_asks_the_network_about_chows():
                 assert all(states[i, 0, x] == 1 for x in (low, low + 1, low + 2) if x != t)
 
 
-@pytest.mark.parametrize("chows", ["network", "rule"])
-def test_training_games_match_games_at_the_table(tmp_path, chows):
-    """Self-play with almost no randomness must play the same hands as 4 NetworkBots at the table: with the
-    network's own chows, and (when a rule is copied) with the fixed chow rule behind the network's pongs."""
+@pytest.mark.parametrize("claims, chows", [("network", "network"), ("network", "rule"), ("network", None), (None, None)])
+def test_training_games_match_games_at_the_table(tmp_path, claims, chows):
+    """Self-play with almost no randomness must play the same hands as 4 NetworkBots at the table: with the network's
+    own chows, and with the fixed chow rule behind the network's pongs (also when that rule is copied) or behind the
+    fixed pong rule."""
     model = network() if chows == "network" else tiny_network(claim_head=True)
     path = save_with_chows(tmp_path / "m.pt", model)
-    rows, chips = play(model, deals=6, temperature=1e-6, chows=chows, chow_rule="balanced")
-    bots = [NetworkBot(path, chows=None if chows == "network" else "balanced") for _ in range(4)]
+    rows, chips = play(model, deals=6, temperature=1e-6, claims=claims, chows=chows, chow_rule="balanced")
+    bots = [NetworkBot(path, claims=claims or "greedy", chows=chows if chows == "network" else "balanced") for _ in range(4)]
+    chowed = 0
     for i in range(6):
         game = Game(**deal_setup(10_000_000 + i))
         while not game.is_over():
             seat = game.to_act()
-            game.apply(seat, bots[seat].choose_action(view_for(game, seat)))
+            action = bots[seat].choose_action(view_for(game, seat))
+            chowed += action.kind == "chow"
+            game.apply(seat, action)
         assert chips[i].tolist() == game.result.deltas
+    assert chowed > 0
+    if chows is None:                                                  # the network isn't asked about chows
+        assert rows["masks"].shape[1] == (WITHOUT_CHOW if claims else NUM_TILE_TYPES)
     if chows == "rule":                                                # the answer to copy is the one that was played
         ask = rows["rule"] >= 0
         assert torch.equal(rows["actions"][ask], rows["rule"][ask]) and (rows["rule"] >= FIRST_CHOW).any()

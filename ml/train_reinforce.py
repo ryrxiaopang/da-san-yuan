@@ -105,11 +105,11 @@ class SelfPlay:
                        questions, `surprise`, gets a random answer instead, so that the rows also
                        show what the rule says in spots it would never get into by itself
             "network"  the network itself (it needs a claim head)
-        chows: who answers when a chow is possible? (Only together with claims="network".)
-            None       nobody is asked: no chows
-            "rule"     the network says whether it would rather pong or kong. If not, the fixed chow rule
-                       `chow_rule` decides (or, for a share `surprise` of these questions, chance). The
-                       rows are for copying that rule (tools/make_claim_clone.py --chow)
+        chows: who answers when a chow is possible? ("rule" and "network" only together with claims="network")
+            None       the fixed rule `chow_rule`, if the player doesn't want a pong or a kong. No rows about chows
+            "rule"     that fixed rule too, but its questions and answers also become rows, so that a network can
+                       learn to copy them (tools/make_claim_clone.py --chow). For a share `surprise` of these
+                       questions chance decides
             "network"  the network itself (it needs a chow head)
         With claims "rule" and "network", masks and actions cover the choices of ml/decisions.py (37, or
         40 with chows), and the rows also have tile, giver, and rule: what the fixed rules would answer
@@ -118,8 +118,8 @@ class SelfPlay:
         if chows and claims != "network":
             raise ValueError('chows only work with claims="network": it is one question')
         chow_bot = CHOW_RULES[chow_rule]
-        network = NetSeat(chows=chows is not None, rule=None if chows == "rule" else claim_rule,
-                          chow_rule=chow_bot and chow_bot.name, asked=claims is not None)
+        network = NetSeat(asked=claims is not None, rule=None if chows == "rule" else claim_rule,
+                          chows=chows is not None, chow_rule=chow_bot and chow_bot.name)
         seats, hands = seats or {}, []
         for d, deal in enumerate(deals):
             for number in range(d * repeats, (d + 1) * repeats):

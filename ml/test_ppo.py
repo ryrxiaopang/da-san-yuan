@@ -7,7 +7,7 @@ import torch
 
 from ml.decisions import FIRST_CHOW, KONG_CHOICE, PASS_CHOICE, PONG_CHOICE
 from ml.encode import NUM_PLANES
-from ml.model import build_model
+from ml.model import build_model, load_model
 from ml.packed import unpack_states
 from ml.train_ppo import (advantages, all_log_probs, chow_questions, clipped_objective, gae, main, ppo_update,
                           train_critic)
@@ -294,8 +294,12 @@ def test_each_kind_of_question_has_its_own_lambda(played_chows):
         assert kind.any() and torch.equal(result[kind], gae(rows, values, returns, lam)[kind])
 
 
-def test_a_network_with_a_fixed_chow_rule_cannot_be_trained(tmp_path):
-    """Nobody would chow in training, but it would at the table."""
+def test_a_network_with_a_fixed_chow_rule_keeps_that_rule(tmp_path, capsys):
+    """It chows by the rule in training too, and it learns everything else."""
     init = save_small_network(tmp_path / "ruled.pt", True, chow_rule="balanced")
-    with pytest.raises(SystemExit):
-        main(["--init", init, "--out", str(tmp_path / "x.pt")])
+    main(["--init", init, "--deals", "4", "--repeats", "2", "--workers", "0", "--baseline", "critic", "--iterations", "1",
+          "--out", str(tmp_path / "x.pt")])
+    log = capsys.readouterr().out
+    assert "chows by the fixed rule (balanced)" in log and "pong/kong questions" in log and "chow questions" not in log
+    trained = load_model(tmp_path / "x.pt")
+    assert trained.chow_rule == "balanced" and trained.chow_head is None and trained.claim_head is not None
