@@ -118,6 +118,11 @@ people play too. But on the new pong/kong bot it gains a quarter less (part of t
 gets its own reader**. The last time that took 15 minutes on the GPU, and more hands than 100,000 are not needed (its surprise was nearly the same
 on the hands it learned from, 2.908, as on new ones, 2.922).
 
+**The values of the pong/kong bot, for now with the old reader** (`claims_s0`, 400 positions, 32 worlds each, compared with the real hidden
+hands): the values are right on average (+0.13 ± 0.67 chips off), and so are the gaps between discards (slope 1.01 ± 0.29; 1 is perfect). It
+really wins 22.5% of these hands and throws a winning tile in 16.5%; the estimates say 22.2% and 15.9%. So a reader that has lost a quarter of
+its skill still gives honest values. The bot's own reader should follow the real hands more closely; the same check will show it.
+
 **Are the percentages right too?** `tools/explain_discards.py` also shows how often a hand is won or lost. From the 2,000 positions of the
 big check (`bppo_s0`), for the bot's own discard:
 
