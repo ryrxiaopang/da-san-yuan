@@ -9,8 +9,8 @@ from ml.decisions import FIRST_CHOW, KONG_CHOICE, PASS_CHOICE, PONG_CHOICE
 from ml.encode import NUM_PLANES
 from ml.model import build_model, load_model
 from ml.packed import unpack_states
-from ml.train_ppo import (advantages, all_log_probs, chow_questions, clipped_objective, critic_summaries, gae, main,
-                          ppo_update, scale_advantage, train_critic, train_value_head)
+from ml.train_ppo import (SHORT_NUMBERS, advantages, all_log_probs, chow_questions, clipped_objective, critic_summaries,
+                          gae, main, ppo_update, scale_advantage, train_critic, train_value_head)
 from ml.train_reinforce import SelfPlay, critic_values, reinforce_step
 
 
@@ -133,14 +133,15 @@ def apart(one, other, start):
     return max((gap[part] / way[part]) ** 0.5 for part in gap)
 
 
-@pytest.mark.parametrize("claim_head, chow_head", [(False, False), (True, False), (True, True)])
-def test_resume_carries_on_exactly(tmp_path, claim_head, chow_head):
+@pytest.mark.parametrize("claim_head, chow_head, more", [(False, False, []), (True, False, []), (True, True, []),
+                                                         (True, True, ["--short-numbers"])])
+def test_resume_carries_on_exactly(tmp_path, claim_head, chow_head, more):
     """3 iterations in one go must give the same network as 2 iterations, a 'power cut', and a
     resumed run that does the 3rd. Also: the history file must list each iteration once."""
     import json
     init = save_small_network(tmp_path / "tiny.pt", claim_head, chow_head)
     common = ["--init", init, "--deals", "2", "--repeats", "2", "--workers", "0", "--resume-every", "1",
-              "--baseline", "critic", "--minibatch", "64"]
+              "--baseline", "critic", "--minibatch", "64"] + more
     main(common + ["--iterations", "3", "--out", str(tmp_path / "straight.pt")])
     main(common + ["--iterations", "2", "--out", str(tmp_path / "cut.pt")])
     main(common + ["--iterations", "3", "--out", str(tmp_path / "cut.pt"), "--resume"])
@@ -152,6 +153,7 @@ def test_resume_carries_on_exactly(tmp_path, claim_head, chow_head):
     # forgetting the critic's progress 4% or more, forgetting Adam's memory, the random numbers or the next deals 27% or more.
     assert apart(straight, resumed, start) < 0.01
     assert max((straight[k] - start[k]).abs().max().item() for k in straight) > 1e-3
+    assert all(weight.dtype == torch.float32 for weight in resumed.values())       # also after learning with short numbers
     lines = [json.loads(line) for line in open(tmp_path / "cut.jsonl")]
     assert [line["iteration"] for line in lines] == [1, 2, 3]
     assert all(("takes" in line) == claim_head for line in lines)      # pong/kong numbers only if it decides them
@@ -231,7 +233,7 @@ def test_short_numbers_teach_almost_the_same_lesson(played_claims):
     rows, _ = played_claims
     advantage = torch.randn(len(rows["actions"]))
     moves, scores = [], []
-    for body_type in (None, torch.bfloat16):
+    for body_type in (None, SHORT_NUMBERS):
         model = small_network(claim_head=True)
         model.body_type = body_type
         scores.append(all_log_probs(model, rows, 1.0))
@@ -240,10 +242,10 @@ def test_short_numbers_teach_almost_the_same_lesson(played_claims):
         start = small_network(claim_head=True).state_dict()
         moves.append({name: weight - start[name] for name, weight in model.state_dict().items()})
     allowed = rows["masks"]
-    assert scores[1].dtype == torch.float32 and 0 < (scores[0] - scores[1])[allowed].abs().max() < 0.05
+    assert scores[1].dtype == torch.float32 and 0 < (scores[0] - scores[1])[allowed].abs().max() < 0.01
     for name, move in moves[0].items():
         if move.norm() > 1e-6:                                 # the value head doesn't learn here
-            assert torch.cosine_similarity(move.flatten(), moves[1][name].flatten(), dim=0) > 0.99, name
+            assert torch.cosine_similarity(move.flatten(), moves[1][name].flatten(), dim=0) > 0.999, name
 
 
 def test_claim_numbers_in_the_log_only_count_the_questions(played_claims):

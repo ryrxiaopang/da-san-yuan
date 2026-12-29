@@ -272,8 +272,8 @@ class SuitGridResNet(nn.Module):
         self.claim_head = _claim_head(channels + channels + 256 + 4) if claim_head else None
         self.chow_head = _chow_head(3 * channels + channels + 256) if chow_head else None
 
-    # The type of number the body calculates with. None = the normal 32-bit numbers. ml/train_ppo.py switches to 16-bit
-    # numbers while it learns, because a graphics card is much faster with those.
+    # The type of number the body calculates with. None = the normal 32-bit numbers. With --short-numbers, ml/train_ppo.py
+    # switches to 16-bit numbers while it plays and learns, because a graphics card is much faster with those.
     body_type = None
 
     def body(self, state):

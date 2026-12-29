@@ -78,6 +78,49 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 
 ## Log
 
+### 2026-12-29: Learning from a batch takes a third of the time (branch `faster-learning`)
+
+**Why.** One round of training takes 13.5 seconds: about 3.5 for playing 2,048 hands and 10 for learning from them. Since the
+playing got faster, the graphics card is what we wait for. More rounds are what makes the bot better, so faster rounds
+mean a better bot after the same night.
+
+**What changed** (`ml/train_ppo.py`, `ml/model.py`)
+- *Measure less.* After every pass over the hands, the training asked the network about all 104,000 answers again, only to
+  see how far it had moved (for the log and for the `--target-kl` brake). Now it asks about 35,000 of them, spread evenly
+  over the hands.
+- *Shorter numbers*, with the new option `--short-numbers`. While the network plays and learns, its body calculates with
+  16-bit numbers instead of 32-bit ones. A graphics card has special units for those. The weights, the heads, the checks
+  and the saved network keep the normal 32-bit numbers, so nothing else has to know about it.
+
+**Measured on the graphics card.** One real batch of 104,179 answers, starting from the end of the run `claims_s1`. "Alike"
+compares how the weights moved with how the old code moves them (1 = exactly the same direction):
+
+| Learning step | Seconds | Alike |
+|---|---|---|
+| Old code | 10.3 | 1 |
+| Measure only a sample | 8.4 | 0.9996 |
+| ... and 16-bit numbers (`float16`) | 4.8 | 0.996 |
+| ... and the numbers of one tile next to each other in memory ("channels last") | **3.5** | 0.996 |
+| The same with the other kind of 16-bit numbers (`bfloat16`) | 3.4 | 0.978 |
+| Old code, but the rows shuffled differently | 10.0 | 0.967 |
+| Old code, but other hands | 10.0 | 0.069 |
+
+- The last two rows show what counts as small. Just shuffling the same rows differently changes the lesson ten times more than the
+  short numbers do, and which hands were dealt changes nearly everything.
+- `bfloat16` is as fast, but it rounds ten times more coarsely. It would pick another favourite tile in 0.33% of the
+  answers, `float16` in 0.035%. So `float16` it is.
+- *Tried, no gain:* Adam's own faster version, letting the graphics card search for the fastest way to calculate a
+  convolution, and writing the 1x3 filters as one big matrix multiplication (105 instead of 62 milliseconds per step).
+
+A whole round should take about 7 seconds instead of 13.5. The next training run will show it.
+
+**Checked**
+- Measuring a sample gives exactly the same network as measuring everything (test, on the processor).
+- One step with short numbers moves every part of the network in the same direction (alike > 0.999, test).
+- A stopped run carries on exactly, also with short numbers, and the saved weights are 32-bit (test).
+
+**How to check:** `python -m pytest ml/test_ppo.py -q`. In a training run, look at "all ... s" in the log.
+
 ### 2026-12-29: The test of the side-by-side hands now covers kongs (branch `learn-chow`)
 
 `ml/test_tables.py` checks that hands played side by side are exactly the hands played one after another. It uses tiny

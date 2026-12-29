@@ -60,6 +60,10 @@ from ml.train_reinforce import (FIRST_CHECK_DEAL, FIRST_TRAIN_DEAL, SelfPlay,  #
                                 choice_scores, critic_values, same_deal_baseline)
 from tools.evaluate import evaluate                        # noqa: E402
 
+# The 16-bit numbers of --short-numbers. There are two kinds. bfloat16 is easier to use, but it rounds ten times more
+# coarsely, and that showed in the lessons. float16 is as fast and gives nearly the same lessons as 32-bit numbers.
+SHORT_NUMBERS = torch.float16
+
 
 def gae(rows, values, returns, lam):
     """Advantage of every discard from the critic's guesses (see the top of this file).
@@ -146,7 +150,8 @@ def ppo_update(model, clone, optimizer, rows, advantage, temperature, epochs=3, 
     old_all = old_all[some]
     clone_all = all_log_probs(clone, rows if kl_weight else some_of, temperature)       # the rope needs every row
     # float16 can't hold very small numbers. So the loss is made bigger for the way back, and the result smaller again.
-    scaler = torch.amp.GradScaler(old.device.type, init_scale=4096, enabled=model.body_type == torch.float16)
+    short = getattr(model, "body_type", None) == torch.float16
+    scaler = torch.amp.GradScaler(old.device.type, init_scale=4096, enabled=short)
     steps, grad = 0, 0.0
     for epoch in range(1, epochs + 1):
         for pick in torch.randperm(n, device=old.device).split(minibatch):
@@ -281,6 +286,9 @@ def main(argv=None):
     ap.add_argument("--opponents", default="", help="rule-based bots that also sit at the training "
                     "table, e.g. balanced,hightai,defensive (default: only self-play)")
     ap.add_argument("--opponent-share", type=float, default=0.5, help="share of games with opponent bots")
+    ap.add_argument("--short-numbers", action="store_true",
+                    help="the body of the network calculates with 16-bit numbers while it plays and learns: faster on a "
+                    "graphics card. The weights, the checks and the saved network keep the normal 32-bit numbers")
     ap.add_argument("--workers", type=int, default=1)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--check-every", type=int, default=0,
@@ -315,6 +323,13 @@ def main(argv=None):
     if args.critic_head:
         critic.value_head.load_state_dict(torch.load(args.critic_head, map_location=device,
                                                      weights_only=False)["value_head"])
+    if args.short_numbers:
+        if not hasattr(model, "body_type"):
+            ap.error("--short-numbers only works with a suitgrid network")
+        for network in (model, clone, critic):
+            network.body_type = SHORT_NUMBERS
+            # Store all numbers of one tile next to each other. A graphics card likes that together with 16-bit numbers.
+            network.to(memory_format=torch.channels_last)
     for weight in clone.parameters():
         weight.requires_grad_(False)
     for name, weight in critic.named_parameters():
