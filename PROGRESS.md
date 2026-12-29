@@ -68,6 +68,46 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 
 ## Log
 
+### 2026-12-29: Can the training learn more from the same hands? Measured: no (branch `train-pong-kong`)
+
+**Why.** Every 300 rounds of PPO bring less than the 300 before. PPO learns from one question: did the hand go better than the
+critic (the part that guesses the result) expected? Most of the answer is luck. So two ideas to make these lessons clearer were
+measured on one processor core while the long runs went on. Nothing was built into the training.
+
+**Idea 1: a better critic.** How much of the results does it explain, on hands it hasn't seen?
+
+| What the critic sees | Explains |
+|---|---|
+| What it sees now | 7% |
+| ... plus simple facts about its own hand: steps to go, tai, useful tiles left | 8% |
+| ... plus the same facts about all 4 hands (hidden information, so only possible during training) | 10% |
+
+Even a critic that sees all four hands can't explain more than a tenth. The rest is which tiles come next.
+
+**Idea 2: take out the luck we can calculate.** During training we own the game. So for every draw, and every tile another
+player throws, we know exactly how likely it was that the hand would end right there. Subtract "what happened minus what happens
+on average", and the scores stay right on average but get calmer (poker programs do this; it is called AIVAT). It works, but
+not by much: the variance (how much the scores jump around) falls by about 20%, which is worth 1.25 times as many hands.
+
+**Do the lessons get better?** 42,000 hands of the starting network, in groups of 1,000. Every group gives a direction to
+change the network in, and that is compared with a fair direction from the other groups (1 = the same, 0 = nothing in common):
+
+| Scores | Discards | Pongs and kongs |
+|---|---|---|
+| As in training now | −0.002 ± 0.005 | 0.314 ± 0.067 |
+| ... without the luck | the same (−0.000 ± 0.002) | +0.003 ± 0.002 more |
+| A critic that sees all 4 hands | +0.005 ± 0.007 more | −0.003 ± 0.020 less |
+| Both | +0.005 ± 0.008 more | +0.001 ± 0.019 more |
+
+- For pongs and kongs the direction is clear already, and nothing makes it clearer.
+- For discards, 1,000 hands say almost nothing about the direction, however they are scored. The discards have had 900
+  rounds of PPO, so what is left to learn is small compared with the luck in 1,000 hands. The training gets there because it adds up
+  600,000 hands per run.
+- After the first 20 groups the critic that sees all hands looked better for discards (+0.014 ± 0.013). In the next 22 groups the
+  difference was gone. A good example of why one hopeful number needs a second look.
+
+**So the training stays as it is.** What still helps is more rounds, and more decisions to learn: chows are next.
+
 ### 2026-12-29: The pong/kong training starts: a better rule, a good copy, a healthy check run (branch `train-pong-kong`)
 
 **The start.** The tuning of PPO is done, so pongs and kongs are next. All 26 jobs (the copy, a short check run, three long
