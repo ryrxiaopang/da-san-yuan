@@ -100,6 +100,24 @@ def test_random_hands_keep_every_rule(hands=2000):
 
 
 # ------------------------------------------------------------ claims
+def test_i_may_chow_every_run_that_i_can_make():
+    """legal_actions() has a ready-made list of the runs for every tile. Here they are looked for one by one."""
+    dice, chows = random.Random(0), 0
+    for _ in range(3000):
+        game, tile = Game(seed=0), dice.randrange(34)
+        game.phase, game.offer_tile, game.offer_from = "claim", tile, 3                 # seat 0 is the next player
+        hand = game.players[0].hand = [dice.choice([0, 0, 1, 1, 2]) for _ in range(34)]
+        expected = []
+        for low in range(27):
+            run = [low, low + 1, low + 2]
+            if low % 9 <= 6 and tile in run and all(x == tile or hand[x] > 0 for x in run):
+                expected.append(Action("chow", low))
+        assert [a for a in game.legal_actions(0) if a.kind == "chow"] == expected
+        assert not any(a.kind == "chow" for seat in (1, 2, 3) for a in game.legal_actions(seat))
+        chows += len(expected)
+    assert chows > 500
+
+
 def test_only_next_player_may_chow_and_win_beats_pong():
     """Search random hands for a discard that one player can win on while another can pong,
     answer win + pong, and check the win is the one that happens."""

@@ -22,6 +22,8 @@ encode() makes the grid as a PyTorch tensor. encode_bytes() makes the same grid 
 much faster and doesn't need PyTorch. The workers in ml/tables.py use that one.
 """
 
+from functools import lru_cache
+
 from engine.tiles import FIRST_BONUS, NUM_TILE_TYPES, WALL_SIZE
 
 NUM_PLANES = 49
@@ -98,8 +100,15 @@ def encode(view):
 BIT = [1 << (NUM_TILE_TYPES - 1 - column) for column in range(NUM_TILE_TYPES)]
 
 
+def four_lines(a, b, c, d):
+    """Four lines one after another. That is 4 x 34 = 136 bits, so exactly 17 bytes."""
+    return (a << 102 | b << 68 | c << 34 | d).to_bytes(17, "big")
+
+
+@lru_cache(maxsize=20_000)
 def copies(tiles):
-    """The 4 lines "have >=1, >=2, >=3, 4 copies" for these tiles."""
+    """The 4 lines "have >=1, >=2, >=3, 4 copies" for these tiles (a tuple), and the same as 17 bytes.
+    Most piles look the same as at the last question, so it remembers its answers."""
     one = two = three = four = 0
     for t in tiles:
         bit = BIT[t]
@@ -107,7 +116,7 @@ def copies(tiles):
         three |= two & bit
         two |= one & bit
         one |= bit
-    return [one, two, three, four]
+    return one, two, three, four, four_lines(one, two, three, four)
 
 
 def encode_bytes(view):
@@ -116,15 +125,18 @@ def encode_bytes(view):
     def one_bit(column):
         return 0 if column is None else BIT[column]
 
-    piles = view.discards + view.melds                                      # 8 lists: 4 players' discards, then melds
-    lines = copies(view.hand)                                               # 0-3
-    for tiles in piles:                                                     # 4-19, 20-35
-        lines += copies(tiles)
-    lines += copies(view.hand + [t for tiles in piles for t in tiles])      # 36-39
-    lines += [one_bit(view.last_discard), one_bit(view.seat_wind), one_bit(view.prevailing_wind)]     # 40-42
-    lines += [sum(BIT[b - FIRST_BONUS] for b in bonus) for bonus in view.bonus]                       # 44-47
-    lines.append(one_bit(view.dealer))                                      # 48
-    bits = 0
-    for line in lines:                                                      # write all lines one after another
-        bits = bits << NUM_TILE_TYPES | line
-    return bits.to_bytes(len(lines) * NUM_TILE_TYPES // 8, "big") + bytes([view.wall_left])
+    seen1, seen2, seen3, seen4, packed = copies(tuple(view.hand))
+    parts = [packed]                                                        # 0-3
+    for tiles in view.discards + view.melds:                                # 4-19, 20-35: 4 players' discards, then melds
+        one, two, three, four, packed = copies(tuple(tiles))
+        parts.append(packed)
+        # Add this pile to all tiles seen so far. 4 copies = 4 in one of the two, or 3 and 1, or 2 and 2, or 1 and 3.
+        seen4 |= four | seen3 & one | seen2 & two | seen1 & three
+        seen3 |= three | seen2 & one | seen1 & two
+        seen2 |= two | seen1 & one
+        seen1 |= one
+    parts.append(four_lines(seen1, seen2, seen3, seen4))                    # 36-39
+    bonus = [sum([BIT[b - FIRST_BONUS] for b in tiles]) for tiles in view.bonus]
+    parts.append(four_lines(one_bit(view.last_discard), one_bit(view.seat_wind), one_bit(view.prevailing_wind), bonus[0]))  # 40-42, 44
+    parts.append(four_lines(bonus[1], bonus[2], bonus[3], one_bit(view.dealer)))                                            # 45-48
+    return b"".join(parts) + bytes([view.wall_left])

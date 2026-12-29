@@ -72,6 +72,7 @@ class Table:
         self.game = Game(**setup)
         self.players = [p if isinstance(p, NetSeat) else bots(p, setup["seed"]) for p in players]
         self.rules = [fixed_rules(p, bots) if isinstance(p, NetSeat) else None for p in players]
+        self.never_chow = [seat for seat, p in enumerate(players) if isinstance(p, NetSeat) and not p.chows and p.chow_rule is None]
         self.view, self.todo = None, []
         self.play_on()
 
@@ -79,7 +80,11 @@ class Table:
         self.todo = []
         while not self.game.is_over():
             seat = self.game.to_act()
-            player, view = self.players[seat], view_for(self.game, seat)
+            player, legal = self.players[seat], self.game.legal_actions(seat)
+            if legal[0].kind == "chow" and seat in self.never_chow:        # nothing but a chow is possible: no need to look
+                self.game.apply(seat, PASS, legal)
+                continue
+            view = view_for(self.game, seat, legal)
             if not isinstance(player, NetSeat):
                 self.game.apply(seat, player.choose_action(view), view.legal)
                 continue

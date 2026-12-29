@@ -78,6 +78,35 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 
 ## Log
 
+### 2026-12-30: The games themselves take half the processor time (branch `faster-games`)
+
+**Why.** The graphics card answers the network's questions so quickly now that a training round mostly waits for the games: the rules, what a player
+sees, and the input grid. All of that is ordinary Python in 14 worker processes. The games must stay exactly the same, so I only looked for work that
+is done twice or for nothing.
+
+**What changed**, with the processor time of one hand after each step (measured next to a running training, so everything is slower than on a free PC):
+
+| Step | Milliseconds per hand |
+|---|---|
+| Before | 7.1 |
+| *Win check, one suit after the other.* After every discard three players are checked for a win. No set mixes two suits, so every suit can be judged alone. The same few tiles come up again and again, and Python remembers the answers (`_pairs_left` in `engine/scoring.py`) | 6.4 |
+| *Ready-made moves.* The moves "discard 5m", "chow from 3p" and so on are made once, when the program starts, and not again for every question. The same for the list of runs that a tile fits in (`RUNS` in `engine/game.py`) | 5.4 |
+| *Ready-made pieces of the input grid.* Between two questions of a player most piles on the table stay the same. So the four lines of a pile are remembered as 17 finished bytes (`copies` in `ml/encode.py`) | 4.4 |
+| *No look at the table for nothing.* If a player could only chow, but never chows, its view isn't built any more (`ml/tables.py`) | **4.1** |
+
+Old and new code measured in turns: 5.0 against 2.6 milliseconds (the training was at a quieter moment). In a longer test with 12,000 to 17,000 hands: 6.2 to
+6.6 against 3.2 to 3.3. So the processor needs **half the time per hand**.
+
+**Checked**
+- 6,000 mixed hands (networks with and without chows, and all rule-based bots): the same 116,625 questions with the same input grids, and the same results,
+  with the old and the new code.
+- A new test looks for every possible chow one by one, in 3,000 random hands, and compares that with the ready-made list. The older test that compares the
+  win check with a full search (5,000 hands) passes too.
+
+**Tried, brought nothing:** switching off Python's own clean-up of memory in the workers. It isn't faster in long runs, and the memory fills up slowly.
+
+**How to check:** `python -m pytest engine bots ml tools -q` (251 passed, 1 skipped)
+
 ### 2026-12-30: Learning only where there was something to choose, and other savings (branch `faster-learning`)
 
 **Why.** The bot still gets better with every round. So how good it gets in a night depends on how many hands it can play and learn from. This
