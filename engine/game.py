@@ -29,7 +29,9 @@ Rules follow RULES.md. Tiles are numbered as in engine/tiles.py.
 import random
 from dataclasses import dataclass, field
 
-from engine.scoring import MIN_TAI, Meld, Score, WinContext, flower_win_score, payments, score_hand
+from engine.scoring import (
+    MIN_TAI, Meld, Score, WinContext, flower_win_score, is_winning_shape, payments, score_hand,
+)
 from engine.tiles import (
     NUM_TILE_TYPES, WALL_SIZE, full_set, is_bonus, is_flower, is_suited, number, tile_name,
 )
@@ -259,10 +261,14 @@ class Game:
     def win_score(self, seat):
         """The Score if `seat` may win right now (at least MIN_TAI), else None."""
         p = self.players[seat]
+        counts = list(p.hand)
+        if self.phase in ("claim", "rob") and seat != self.offer_from:
+            counts[self.offer_tile] += 1
+        if not is_winning_shape(counts, len(p.melds)):       # most hands stop here, and this is quick to see
+            return None
         if self.phase == "turn":
             if seat != self.current or self.after_claim:
                 return None
-            counts = list(p.hand)
             if self.drawn is not None:
                 win_tiles = [self.drawn]
             else:
@@ -274,8 +280,6 @@ class Game:
                 if s is not None and (best is None or (s.tai, s.raw_tai) > (best.tai, best.raw_tai)):
                     best = s
         elif self.phase in ("claim", "rob") and seat != self.offer_from:
-            counts = list(p.hand)
-            counts[self.offer_tile] += 1
             best = score_hand(counts, p.melds, self._win_context(seat, self.offer_tile, False))
         else:
             return None
@@ -328,11 +332,17 @@ class Game:
         return actions
 
     # ------------------------------------------------------------------ making moves
-    def apply(self, seat, action):
-        """Carry out `action` for `seat`. Raises ValueError if it isn't legal."""
+    def apply(self, seat, action, legal=None):
+        """
+        Carry out `action` for `seat`. Raises ValueError if it isn't legal.
+        legal: what legal_actions(seat) says right now, if you have just asked for it (it is in every PlayerView).
+               That saves working it out a second time.
+        """
         if self.is_over():
             raise ValueError("the hand is over")
-        if seat != self.to_act() or action not in self.legal_actions(seat):
+        if legal is None:
+            legal = self.legal_actions(seat)
+        if seat != self.to_act() or action not in legal:
             raise ValueError(f"seat {seat} can't {action} now")
 
         if self.phase == "turn":

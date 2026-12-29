@@ -77,7 +77,7 @@ class Table:
             seat = self.game.to_act()
             player, view = self.players[seat], view_for(self.game, seat)
             if not isinstance(player, NetSeat):
-                self.game.apply(seat, player.choose_action(view))
+                self.game.apply(seat, player.choose_action(view), view.legal)
                 continue
             action = fixed_move(view, player.chows)
             todo = questions(view, player.chows) if action is None else []
@@ -101,7 +101,7 @@ class Table:
         """Make this move. If the player passes and the main process doesn't decide its chows, the chow rule does."""
         if action == PASS and not self.players[view.seat].chows:
             action = self.rules[view.seat].chow_or_pass(view)
-        self.game.apply(view.seat, action)
+        self.game.apply(view.seat, action, view.legal)
 
     def rule_answer(self):
         """What the fixed rules would answer to a question about a pong, kong or chow. For a discard: the tile GreedyBot

@@ -248,6 +248,21 @@ def test_short_numbers_teach_almost_the_same_lesson(played_claims):
             assert torch.cosine_similarity(move.flatten(), moves[1][name].flatten(), dim=0) > 0.999, name
 
 
+def test_a_step_with_too_big_numbers_is_left_out(played, monkeypatch):
+    """float16 can't hold numbers above 65,504. The scaler leaves out a step that goes beyond that. The numbers for the log must
+    stay normal: an infinite one looks like a broken run, and the queue (tools/run_queue.py) would stop it."""
+    rows, _ = played
+    scaler = torch.amp.GradScaler
+    monkeypatch.setattr(torch.amp, "GradScaler",
+                        lambda device, init_scale, enabled: scaler(device, init_scale=2.0**60, enabled=enabled))
+    model, start = small_network(), small_network().state_dict()
+    model.body_type = SHORT_NUMBERS
+    stats = ppo_update(model, small_network(), torch.optim.SGD(model.parameters(), lr=1.0), rows,
+                       torch.randn(len(rows["actions"])), 2.0, epochs=1, minibatch=10**9)
+    assert stats["steps"] == stats["left_out"] == 1 and stats["grad"] == 0
+    assert all(torch.equal(weight, start[name]) for name, weight in model.state_dict().items())
+
+
 def test_claim_numbers_in_the_log_only_count_the_questions(played_claims):
     rows, _ = played_claims
     model = small_network(claim_head=True)

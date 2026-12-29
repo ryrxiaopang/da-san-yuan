@@ -140,7 +140,7 @@ def all_log_probs(network, rows, temperature, chunk=32768):
 def ppo_update(model, clone, optimizer, rows, advantage, temperature, epochs=3, minibatch=8192,
                clip=0.2, target_kl=0.01, kl_weight=0.02, entropy_weight=0.0, sample=32768):
     """Learn from one batch of hands. Returns numbers for the log. They come from a sample of the rows, spread
-    evenly over the batch: measuring all of them would take a third of the time."""
+    evenly over the batch: measuring all of them would take a fifth of the time."""
     n = len(rows["actions"])
     chosen = rows["actions"][:, None]
     old_all = all_log_probs(model, rows, temperature)         # the network that played these hands
@@ -150,9 +150,10 @@ def ppo_update(model, clone, optimizer, rows, advantage, temperature, epochs=3, 
     old_all = old_all[some]
     clone_all = all_log_probs(clone, rows if kl_weight else some_of, temperature)       # the rope needs every row
     # float16 can't hold very small numbers. So the loss is made bigger for the way back, and the result smaller again.
+    # If a number gets too big that way, the scaler leaves this step out and makes the loss less big from then on.
     short = getattr(model, "body_type", None) == torch.float16
     scaler = torch.amp.GradScaler(old.device.type, init_scale=4096, enabled=short)
-    steps, grad = 0, 0.0
+    steps, grad, left_out = 0, 0.0, 0
     for epoch in range(1, epochs + 1):
         for pick in torch.randperm(n, device=old.device).split(minibatch):
             log_probs = F.log_softmax(choice_scores(model, some_rows(rows, pick)) / temperature, dim=1)
@@ -166,7 +167,9 @@ def ppo_update(model, clone, optimizer, rows, advantage, temperature, epochs=3, 
             optimizer.zero_grad()
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
-            grad = grad + torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)      # size before clipping
+            size = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)             # size before clipping
+            too_big = ~size.isfinite()
+            grad, left_out = grad + size.masked_fill(too_big, 0), left_out + too_big.int()
             scaler.step(optimizer)
             scaler.update()
             steps += 1
@@ -180,7 +183,7 @@ def ppo_update(model, clone, optimizer, rows, advantage, temperature, epochs=3, 
     ratio = (now.gather(1, chosen[some])[:, 0] - old[some]).exp()
     kl, unsure = (now.exp() * (now - clone_all)).sum(1), -(now.exp() * now).sum(1)
     changed = (now.argmax(1) != clone_all.argmax(1)).float()
-    stats = {"epochs": epoch, "steps": steps, "kl_old": kl_old, "grad": float(grad) / steps,
+    stats = {"epochs": epoch, "steps": steps, "left_out": int(left_out), "kl_old": kl_old, "grad": float(grad) / steps,
              "clipped": ((ratio - 1).abs() > clip).float().mean().item(),
              "kl": kl.mean().item(), "entropy": unsure.mean().item(), "changed": changed.mean().item()}
     def about(ask):

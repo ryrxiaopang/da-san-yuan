@@ -62,11 +62,22 @@ def test_same_seed_same_hand():
 def test_illegal_move_is_refused():
     game = Game(seed=1)
     missing = next(t for t in range(34) if game.players[0].hand[t] == 0)
-    try:
-        game.apply(0, Action("discard", missing))
-        assert False, "discarding a tile you don't have must fail"
-    except ValueError:
-        pass
+    for legal in (None, game.legal_actions(0)):                # also if the legal moves are handed over
+        try:
+            game.apply(0, Action("discard", missing), legal)
+            assert False, "discarding a tile you don't have must fail"
+        except ValueError:
+            pass
+
+
+def test_handing_over_the_legal_moves_changes_nothing():
+    """apply() doesn't work out the legal moves again if it gets them. The game must go on exactly the same."""
+    for seed in range(100):
+        rng, game = random.Random(seed), Game(dealer=seed % 4, prevailing=(seed // 4) % 4, seed=seed)
+        while not game.is_over():
+            options = game.legal_actions(game.to_act())
+            game.apply(game.to_act(), WIN if WIN in options else rng.choice(options), options)
+        assert game.result == play_random_hand(seed).result
 
 
 # ------------------------------------------------------------ random play

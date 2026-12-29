@@ -100,13 +100,14 @@ BIT = [1 << (NUM_TILE_TYPES - 1 - column) for column in range(NUM_TILE_TYPES)]
 
 def copies(tiles):
     """The 4 lines "have >=1, >=2, >=3, 4 copies" for these tiles."""
-    lines = [0, 0, 0, 0]
+    one = two = three = four = 0
     for t in tiles:
-        for k in range(4):
-            if not lines[k] & BIT[t]:                # the first line that doesn't have this tile yet
-                lines[k] |= BIT[t]
-                break
-    return lines
+        bit = BIT[t]
+        four |= three & bit                          # a tile that is on a line already also goes on the next one
+        three |= two & bit
+        two |= one & bit
+        one |= bit
+    return [one, two, three, four]
 
 
 def encode_bytes(view):

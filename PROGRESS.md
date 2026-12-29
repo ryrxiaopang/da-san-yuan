@@ -78,6 +78,33 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 
 ## Log
 
+### 2026-12-29: Playing a hand takes a third less time (branch `faster-learning`)
+
+**Why.** With the faster learning step (next entry), playing the hands is half of a training round. Most of that time goes into
+ordinary Python: which moves are legal, what a player sees, what the fixed rules would do. A profile (a list of where the time goes)
+showed that a good part of it was not needed.
+
+**What changed.** The games stay exactly the same, there is only less to calculate:
+- *Is this hand a win?* (`engine/scoring.py`) No set mixes two suits. So first count the tiles of every suit: each one must have 0, 3, 6 ...
+  tiles, and the one with the pair 2, 5, 8 ... Most hands fail that quick look, and don't have to be split into sets.
+- *Is this move legal?* (`engine/game.py`) The list of legal moves was worked out twice for every move: once for the player's view, and
+  again when the move was made. Now `apply()` takes the list from the view, if you give it.
+- *Is this pong worth it?* (`bots/plan_bot.py`) The balanced bot also worked out which of two equally good tiles it would throw
+  after the pong. It only needs to know how good the hand is.
+- *The input grid* (`ml/encode.py`): a shorter way to write "I have 1, 2, 3, 4 copies of this tile".
+
+**Measured** with recorded answers, so without the network: 9.7 milliseconds per hand before, 6.5 after (average of three runs each).
+Matches get faster too, because they use the same code.
+
+**Checked**
+- 6,000 mixed hands (networks with and without chows, and all rule-based bots) with the old and the new code: every question to a
+  network and every result is the same.
+- New test: the quick look at the suits never misses a win. 5,000 random hands, half of them just miss, against a search that
+  tries every split. With a mistake made on purpose the test fails.
+- New test: a game goes on exactly the same if the legal moves are handed over, and an illegal move is still refused.
+
+**How to check:** `python -m pytest engine bots ml -q`
+
 ### 2026-12-29: Learning from a batch takes a third of the time (branch `faster-learning`)
 
 **Why.** One round of training takes 13.5 seconds: about 3.5 for playing 2,048 hands and 10 for learning from them. Since the
@@ -118,6 +145,8 @@ A whole round should take about 7 seconds instead of 13.5. The next training run
 - Measuring a sample gives exactly the same network as measuring everything (test, on the processor).
 - One step with short numbers moves every part of the network in the same direction (alike > 0.999, test).
 - A stopped run carries on exactly, also with short numbers, and the saved weights are 32-bit (test).
+- 16-bit numbers end at 65,504. If a step ever goes beyond that, PyTorch leaves the step out. The log then stays normal and counts
+  it (`left_out`), so that the queue doesn't stop a healthy run because of one infinite number (test).
 
 **How to check:** `python -m pytest ml/test_ppo.py -q`. In a training run, look at "all ... s" in the log.
 
