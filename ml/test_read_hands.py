@@ -8,10 +8,10 @@ from engine.imagine import deal_unseen, hidden_hand_sizes, imagined_game, unseen
 from engine.test_imagine import discard_decisions, position
 from engine.view import view_for
 from ml import train_reader
-from ml.encode import NUM_PLANES, encode, encode_many
+from ml.encode import NUM_PLANES, encode
 from ml.model import build_model, load_model
 from ml.packed import unpack_states
-from ml.read_hands import READER_PLANES, network_scores, opponents_chairs, read_hands, reader_chances
+from ml.read_hands import READER_PLANES, opponents_chairs, read_hands, reader_chances
 from ml.train_reader import check, examples_from, make_question, surprise
 
 
@@ -73,14 +73,6 @@ def test_no_peeking():
         same_view = view_for(other_game, view.seat)
         assert np.array_equal(read_hands(view, reader, 5, np.random.default_rng(1)),
                               read_hands(same_view, reader, 5, np.random.default_rng(1)))
-
-
-def test_network_scores_are_the_networks_own_scores():
-    """Many grids at once, in pieces and with short numbers: the scores stay (almost) the same."""
-    torch.manual_seed(0)
-    network = build_model("suitgrid", NUM_PLANES, channels=16, blocks=1).eval()
-    states, masks = encode_many([position(645, number)[1] for number in (3, 9, 27)])
-    assert torch.allclose(network_scores(network, states, masks, chunk=2)[masks], network(states, masks)[masks], atol=0.02)
 
 
 def some_examples(seeds):

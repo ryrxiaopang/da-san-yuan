@@ -25,10 +25,8 @@ from bots.greedy_bot import GreedyBot                      # noqa: E402
 from engine.game import Action, Game                       # noqa: E402
 from engine.tiles import hand_name, parse_tiles, tile_name  # noqa: E402
 from ml.discard_values import discard_values               # noqa: E402
-from ml.encode import encode_many                          # noqa: E402
 from ml.model import load_model                            # noqa: E402
-from ml.read_hands import network_scores                   # noqa: E402
-from ml.train_reinforce import advance                     # noqa: E402
+from ml.playouts import favourite_tiles, next_discard      # noqa: E402
 from tools.evaluate import deal_setup                      # noqa: E402
 
 PLAYERS = ["you", "next", "opposite", "previous"]
@@ -38,12 +36,12 @@ def find_position(network, deal, seat, turn):
     """Let the bot play a deal in all 4 seats. Returns the PlayerView of `seat` when it is about to
     make its `turn`-th discard, or None if the hand ends before that."""
     game, rules = Game(**deal_setup(deal)), GreedyBot()
-    while (view := advance(game, rules)) is not None:
+    while (view := next_discard(game, rules)) is not None:
         if view.seat == seat:
             turn -= 1
             if turn == 0:
                 return view
-        game.apply(view.seat, Action("discard", network_scores(network, *encode_many([view])).argmax().item()))
+        game.apply(view.seat, Action("discard", favourite_tiles(network, [view])[0]))
     return None
 
 

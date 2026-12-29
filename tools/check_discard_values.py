@@ -35,10 +35,8 @@ from bots.greedy_bot import GreedyBot                      # noqa: E402
 from engine.game import Action, Game                       # noqa: E402
 from engine.imagine import wall_for                        # noqa: E402
 from ml.discard_values import DEALT_IN, WON, average_and_margin, imagine_worlds, try_discards  # noqa: E402
-from ml.encode import encode_many                          # noqa: E402
 from ml.model import load_model                            # noqa: E402
-from ml.read_hands import network_scores                   # noqa: E402
-from ml.train_reinforce import advance                     # noqa: E402
+from ml.playouts import encode_many, network_scores, next_discard  # noqa: E402
 from tools.evaluate import deal_setup                      # noqa: E402
 
 FIRST_DEAL = 800_100_000           # walls for this check: never used for training
@@ -51,7 +49,7 @@ def random_position(network, deal, rng):
     """Play a deal with the bot in all seats. Returns (view, true hidden hands, the network's
     scores) of one random discard, or None if the hand ends before anyone discards."""
     game, rules, positions = Game(**deal_setup(deal)), GreedyBot(), []
-    while (view := advance(game, rules)) is not None:
+    while (view := next_discard(game, rules)) is not None:
         scores = network_scores(network, *encode_many([view]))[0]
         hands = [list(game.players[(view.seat + k) % 4].hand) for k in (1, 2, 3)]
         positions.append((view, hands, scores.numpy()))

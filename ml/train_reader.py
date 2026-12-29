@@ -34,12 +34,10 @@ from bots.greedy_bot import GreedyBot                      # noqa: E402
 from engine.game import Action, Game                       # noqa: E402
 from engine.imagine import unseen_tiles                    # noqa: E402
 from engine.tiles import NUM_TILE_TYPES                    # noqa: E402
-from ml.encode import encode_many                          # noqa: E402
 from ml.model import build_model, load_model               # noqa: E402
 from ml.packed import pack_states, unpack_states           # noqa: E402
-from ml.read_hands import (READER_PLANES, SCALE, likes_short_numbers, network_scores,  # noqa: E402
-                           opponents_chairs, reader_chances, reader_input)
-from ml.train_reinforce import advance                     # noqa: E402
+from ml.playouts import favourite_tiles, likes_short_numbers, next_discard  # noqa: E402
+from ml.read_hands import READER_PLANES, SCALE, opponents_chairs, reader_chances, reader_input  # noqa: E402
 from tools.evaluate import deal_setup                      # noqa: E402
 
 FIRST_DEAL = 700_000_000           # walls for the reader: never used for anything else
@@ -72,15 +70,14 @@ def collect(job):
     rows = []
     for start in range(first_deal, first_deal + hands, SIDE_BY_SIDE):
         games = [Game(**deal_setup(deal)) for deal in range(start, min(start + SIDE_BY_SIDE, first_deal + hands))]
-        waiting = [(game, advance(game, rules)) for game in games]
+        waiting = [(game, next_discard(game, rules)) for game in games]
         while waiting := [(game, view) for game, view in waiting if view is not None]:
             for (game, view), chance in zip(waiting, torch.rand(len(waiting), generator=chooser).tolist()):
                 if chance < keep:
                     rows.append(examples_from(game, view))
-            tiles = network_scores(network, *encode_many([view for _, view in waiting])).argmax(dim=1).tolist()
-            for (game, view), tile in zip(waiting, tiles):
+            for (game, view), tile in zip(waiting, favourite_tiles(network, [view for _, view in waiting])):
                 game.apply(view.seat, Action("discard", tile))
-            waiting = [(game, advance(game, rules)) for game, _ in waiting]
+            waiting = [(game, next_discard(game, rules)) for game, _ in waiting]
     return [torch.cat(column) for column in zip(*rows)]
 
 

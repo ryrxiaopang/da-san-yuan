@@ -14,13 +14,12 @@ from engine.test_imagine import position
 from engine.tiles import full_set, parse_tiles
 from engine.view import view_for
 from ml.discard_values import (
-    CLEAR, DEALT_IN, WON, WORLDS_PER_JOB, average_and_margin, clearly_worse, discard_values, play_to_the_end, rounds,
-    try_discards,
+    CLEAR, DEALT_IN, WON, WORLDS_PER_JOB, average_and_margin, clearly_worse, discard_values, rounds, try_discards,
 )
-from ml.encode import NUM_PLANES, encode_many
+from ml.encode import NUM_PLANES
 from ml.model import build_model
-from ml.read_hands import READER_PLANES, network_scores
-from ml.train_reinforce import advance
+from ml.playouts import favourite_tiles, next_discard
+from ml.read_hands import READER_PLANES
 
 
 def small_network(planes=NUM_PLANES):
@@ -54,9 +53,8 @@ def test_a_playout_with_the_real_tiles_is_the_real_game():
         for i, tile in enumerate(tiles):
             real, rules = copy.deepcopy(game), GreedyBot()
             real.apply(view.seat, Action("discard", tile))
-            while (next_view := advance(real, rules)) is not None:
-                favourite = network_scores(network, *encode_many([next_view])).argmax().item()
-                real.apply(next_view.seat, Action("discard", favourite))
+            while (next_view := next_discard(real, rules)) is not None:
+                real.apply(next_view.seat, Action("discard", favourite_tiles(network, [next_view])[0]))
             assert results[0, i, 0] == real.result.deltas[view.seat]
             assert (results[0, i, 1] == WON) == (real.result.winner == view.seat)
 
@@ -186,9 +184,3 @@ def test_a_new_leader_brings_others_back(monkeypatch):
         monkeypatch, lambda world: (2.5 if world < 200 else -30, 1 + luck(world), luck(world // 2)), worlds=800)
     assert first.verdict == "clearly worse"
     assert second.verdict == "best" and third.verdict == "too close to call" and third.worlds == 800
-
-
-def test_play_to_the_end_finishes_every_hand():
-    games = [Game(seed=seed, dealer=seed % 4) for seed in range(12)]
-    play_to_the_end(games, small_network())
-    assert all(game.is_over() and sum(game.result.deltas) == 0 for game in games)

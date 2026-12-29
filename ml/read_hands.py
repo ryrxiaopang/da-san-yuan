@@ -29,36 +29,17 @@ filled in, with a few extra lines (all numbers in these are divided by 25):
     54      how many tiles still have to be filled in (the same number all along the line)
 """
 
-from functools import lru_cache
-
 import numpy as np
 import torch
 
 from engine.imagine import Table, hidden_hand_sizes, unseen_tiles
 from engine.tiles import NUM_TILE_TYPES
-from ml.encode import NUM_PLANES, encode_many
+from ml.encode import NUM_PLANES
+from ml.playouts import encode_many, network_scores
 
 EXTRA_LINES = 6
 READER_PLANES = NUM_PLANES + EXTRA_LINES
 SCALE = 25
-
-
-@lru_cache
-def likes_short_numbers(device_type):
-    """Can this chip calculate with 16-bit numbers (bfloat16)? Then the network runs about twice as
-    fast, and it still picks the same tile 99.8% of the time. Other chips would get much slower."""
-    if device_type == "cuda":
-        return True
-    can_do = getattr(torch.cpu, "get_capabilities", dict)()          # older PyTorch versions can't tell
-    return bool(can_do.get("avx512_bf16") or can_do.get("amx_bf16"))
-
-
-def network_scores(network, states, masks, chunk=256):
-    """The network's score for every tile, for many grids at once."""
-    device = next(network.parameters()).device
-    with torch.inference_mode(), torch.autocast(device.type, torch.bfloat16, enabled=likes_short_numbers(device.type)):
-        return torch.cat([network(s.to(device), m.to(device)).float().cpu()
-                          for s, m in zip(states.split(chunk), masks.split(chunk))])
 
 
 def opponents_chairs(view):

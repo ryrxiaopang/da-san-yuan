@@ -247,7 +247,7 @@ One row per discard, from all 4 bots, each from that bot's own point of view.
 | `tools/evaluate.py` | Duplicate evaluation: tested bot vs 3 baseline bots on the same deals, seats rotated. Chips per hand with a 95% CI. `--vs a,b,c` plays a mixed table. Tests in `tools/test_evaluate.py`. |
 | `tools/merge_data.py` | Combine data files (renumbers game_id so the split by game stays honest). |
 | `tools/crosscheck_old_data.py` | One-off check that the engine (and shanten, with `--shanten`) matches the old Rust engine on its recorded games. |
-| `ml/encode.py` | `encode(view)`: the 49 × 34 input grid and the legal-discard mask. `encode_many(views)`: the same for many views at once, 5 times faster. |
+| `ml/encode.py` | `encode(view)`: the 49 × 34 input grid and the legal-discard mask. |
 | `data/collect_data.py` | 4 copies of the teacher (`--teacher greedy` or `balanced_discards`) play hands with the real engine; every discard saved as a row. |
 | `tools/make_balanced_clone.py` | Makes the clone of the balanced bot in one command: collect, train, critic, checks, matches. Skips finished steps when run again. |
 | `ml/test_encode.py` | Checks every grid line, no hidden information, and that the data file loads in `train_bc.py`. |
@@ -255,6 +255,7 @@ One row per discard, from all 4 bots, each from that bot's own point of view.
 | `ml/train_bc.py` | Behavioral cloning. Loads one or more data files (packed onto the GPU), splits by game or uses a separate `--test-data` file, trains `--model mlp/resnet/suitgrid`, saves the best model by test accuracy. Also `--seed` and `--shuffle-labels` (sanity check). Value head: `--value-weight` (both heads together) or `--init clone.pt --value-only` (frozen clone, critic only). |
 | `ml/train_reinforce.py` | REINFORCE self-play. `--init bc_model.pt` starts from the clone, `--init scratch` from random weights. Writes a learning-curve file (`runs/NAME.jsonl`) and, with `--check-every`, plays duplicate deals during training. Tests in `ml/test_reinforce.py`. |
 | `ml/train_ppo.py` | PPO self-play from the clone: same self-play as REINFORCE, but each batch is learned from in several passes, with the clip and a `--target-kl` brake. `--baseline critic` (GAE, `--gae-lambda`, default 0.95; 0.5 was used) or `deal`. Tests in `ml/test_ppo.py`. |
+| `ml/playouts.py` | Plays many hands to the end, side by side, with one network in all 4 seats, exactly like `NetworkBot` plays. The place to change when the bot learns to decide more than discards. Tests in `ml/test_playouts.py`. |
 | `ml/discard_values.py` | What every discard is worth in chips, with a margin of error and where the chips come from (won / dealt in / others' self-draws). Tests in `ml/test_discard_values.py`. |
 | `ml/read_hands.py` | The hand reader at work: guesses the three hidden hands, one tile at a time, from a `PlayerView`. Tests in `ml/test_read_hands.py`. |
 | `ml/train_reader.py` | Trains the hand reader on self-play of a bot. Can be stopped and started again. |
@@ -277,8 +278,8 @@ bots/     random_bot.py, greedy_bot.py, plan_bot.py, defensive_bot.py, network_b
           test_bots.py, test_plan_bot.py, test_defensive_bot.py
 data/     collect_data.py
 ml/       encode.py, model.py, packed.py, train_bc.py, train_reinforce.py, train_ppo.py*,
-          read_hands.py, train_reader.py, discard_values.py,
-          test_encode.py, test_model.py, test_reinforce.py, test_read_hands.py, test_discard_values.py
+          playouts.py, read_hands.py, train_reader.py, discard_values.py,
+          test_encode.py, test_model.py, test_reinforce.py, test_playouts.py, test_read_hands.py, test_discard_values.py
 tools/    crosscheck_old_data.py, play_bots.py, merge_data.py, verify_bc.py, analyze_bc.py,
           evaluate.py, test_evaluate.py, analyze_value.py, explain_discards.py,
           check_discard_values.py, test_explain_discards.py

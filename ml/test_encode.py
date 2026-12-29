@@ -13,7 +13,7 @@ from bots.greedy_bot import GreedyBot
 from engine.game import Game
 from engine.tiles import EAST, SOUTH, parse_tiles
 from engine.view import view_for
-from ml.encode import NUM_PLANES, encode, encode_many
+from ml.encode import NUM_PLANES, encode
 
 
 def views_from_a_hand(seed=3, stop_after=40):
@@ -94,14 +94,6 @@ def test_no_hidden_information():
         o1.hand[a] += 1; o1.hand[b] -= 1                     # put them back
         o2.hand[b] += 1; o2.hand[a] -= 1
         assert torch.equal(before, after)
-
-
-def test_encode_many_gives_the_same_grids():
-    views = [view for seed in range(5) for _, view in views_from_a_hand(seed)]
-    states, masks = encode_many(views)
-    for i, view in enumerate(views):
-        state, mask = encode(view)
-        assert torch.equal(states[i], state.float()) and torch.equal(masks[i], mask)
 
 
 # ------------------------------------------------------------ the collected data file

@@ -43,15 +43,13 @@ import numpy as np
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from bots.greedy_bot import GreedyBot                                # noqa: E402
 from engine.game import Action                                       # noqa: E402
 from engine.imagine import deal_unseen, imagined_game, unseen_tiles, wall_for  # noqa: E402
 from engine.shanten import shanten, useful_tiles                     # noqa: E402
 from engine.tiles import counts_of                                   # noqa: E402
 from engine.view import PlayerView                                   # noqa: E402
-from ml.encode import encode_many                                    # noqa: E402
-from ml.read_hands import network_scores, read_hands                 # noqa: E402
-from ml.train_reinforce import advance                               # noqa: E402
+from ml.playouts import favourite_tiles, play_to_the_end             # noqa: E402
+from ml.read_hands import read_hands                                 # noqa: E402
 
 WORLDS_PER_JOB = 50      # worlds one CPU core tries in one go
 FIRST_ROUND = 200        # after fewer worlds than this, no discard is called clearly worse
@@ -97,18 +95,6 @@ class DiscardValue:
 # ---------------------------------------------------------------------------
 # Trying the discards
 # ---------------------------------------------------------------------------
-def play_to_the_end(games, network):
-    """Play many hands to the end, side by side, so the network can choose many discards at once.
-    The network throws its favourite tile; wins, kongs and pongs follow GreedyBot's rules."""
-    rules = GreedyBot()
-    waiting = [(game, advance(game, rules)) for game in games]
-    while waiting := [(game, view) for game, view in waiting if view is not None]:
-        tiles = network_scores(network, *encode_many([view for _, view in waiting])).argmax(dim=1).tolist()
-        for (game, view), tile in zip(waiting, tiles):
-            game.apply(view.seat, Action("discard", tile))
-        waiting = [(game, advance(game, rules)) for game, _ in waiting]
-
-
 def imagine_worlds(view, reader, worlds, rng):
     """Make up the hidden tiles: a list of (three hands, wall). Without a reader: completely at random."""
     if reader is None:
@@ -191,8 +177,7 @@ def discard_values(view, network, reader=None, worlds=1000, workers=1, seed=0, t
                         results[tile] = np.concatenate([results[tile], new[:, i]])
                 best = results[best_so_far(results)]
                 still_in = [tile for tile in results if not clearly_worse(results[tile], best)]
-    favourite = network_scores(network, *encode_many([view])).argmax().item()
-    return summarize(view, results, favourite)
+    return summarize(view, results, favourite_tiles(network, [view])[0])
 
 
 def rounds(worlds):
