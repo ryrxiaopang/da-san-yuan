@@ -352,7 +352,10 @@ runs, how the bot learns and plays.
   from the training queue, where it knows how often they save. Other runs show their `NAME_100.pt`-style saves.
 - Based on `learn-chow`, so that it can also show networks that decide pongs, kongs and chows.
 
-**Checked:** 11 tests (the watched bot plays exactly like the real one, no tile gets lost, saves are never read near a
+**Later the same day:** the pong/kong runs keep their learning curve in one project folder and their queue and match logs in
+another. The display now looks in all of them, otherwise it would show those runs without their settings, newest saves and tests.
+
+**Checked:** 12 tests (the watched bot plays exactly like the real one, no tile gets lost, saves are never read near a
 swap), and the page itself next to a running test match and a short training run.
 
 ### 2026-12-28: Does it ever pay to pass on a win? Almost never (branch `learn-chow`)

@@ -74,6 +74,27 @@ def test_final_match_is_read_from_its_log(tmp_path):
     assert run.final_tests() == [{"model": "runs/try.pt", "vs": "start", "deals": 10000, "chips": 0.691, "low": 0.512, "high": -0.87}]
 
 
+def test_queue_in_another_folder(tmp_path):
+    """The pong/kong runs: their learning curve is in one project folder, the queue and match logs in another."""
+    run = make_run(tmp_path, 113, resume_round=110)
+    other = tmp_path / "main" / "runs"
+    other.mkdir(parents=True)
+    job = json.loads((run.base / "queue.jsonl").read_text())
+    match = {"name": "dup_try", "cwd": job["cwd"], "cmd": ["python", "tools/evaluate.py", "--bot", "net:runs/try.pt"]}
+    (run.base / "queue.jsonl").unlink()
+    (other / "queue.jsonl").write_text(json.dumps(job) + "\n" + json.dumps(match) + "\n")
+    text = ("net:runs/try.pt vs 3x net-rule:runs/try.pt: 100,000 deals x 4 seats = 400,000 hands in 60s\n\n"
+            "  chips per hand vs net-rule:runs/try.pt: +0.100   95% CI +0.050 to +0.150\n")
+    (other / "dup_try.log").write_text(text)
+    (other / "own.log").write_text(text)                         # a bot with the same name in the other folder
+
+    found = live_view.find_runs([str(other), str(run.base)])[0]
+    s = found.settings()
+    assert s["known"] and s["floor"] == 0.4 and os.path.exists(s["init"])
+    assert [t["vs"] for t in found.final_tests()] == ["try (rule)"]
+    assert live_table.newest_save(found)[0] == 110
+
+
 def test_state_of_the_page(tmp_path):
     run = make_run(tmp_path, 120, checks=(100,))
     make_run(tmp_path, 3, name="tiny")

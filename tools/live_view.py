@@ -85,11 +85,12 @@ def options_of(cmd):
 class Run:
     """A learning curve (NAME.jsonl) and everything saved next to it."""
 
-    def __init__(self, history, base):
+    def __init__(self, history, base, bases=None):
         self.history = Path(history)
         self.name = self.history.stem
         self.folder = self.history.parent                   # where its saves are
         self.base = Path(base)                              # the runs folder it was found in
+        self.bases = [Path(b) for b in bases or [base]]     # its queue and test matches can be in another one
         self.id = f"{self.base.parent.name}/{self.history.relative_to(self.base).with_suffix('').as_posix()}"
 
     def records(self):
@@ -113,10 +114,11 @@ class Run:
 
     def queue_job(self):
         """This run's line in a training queue (tools/run_queue.py), if it has one."""
-        for job in queue_jobs(self.base):
-            out = options_of(job.get("cmd", [])).get("out")
-            if out and Path(job.get("cwd") or self.base.parent, out).with_suffix("") == self.history.with_suffix(""):
-                return job
+        for base in self.bases:
+            for job in queue_jobs(base):
+                out = options_of(job["cmd"]).get("out")
+                if out and same_file(job_folder(job, base) / out, self.history.with_suffix(".pt")):
+                    return dict(job, cwd=str(job_folder(job, base)))
         return None
 
     def settings(self):
@@ -124,7 +126,7 @@ class Run:
         job = self.queue_job()
         if job:
             found = options_of(job["cmd"])
-            place, floor = Path(job.get("cwd") or self.base.parent), job.get("floor")
+            place, floor = Path(job["cwd"]), job.get("floor")
         else:                                               # not from the queue: the first line of its log says a bit
             log = read_cached(self.history.with_suffix(".log"), str) or ""
             start = re.search(r"from (\S+\.pt) on \w+:.* temperature ([\d.]+)", log)
@@ -156,16 +158,28 @@ class Run:
     def final_tests(self):
         """Finished tools/evaluate.py matches of this run's final bot (the trustworthy scores)."""
         tests = []
-        for log in sorted(self.base.glob("*.log")):
-            test = read_cached(log, parse_match)
-            if test and test["model"].replace("\\", "/").endswith(f"/{self.name}.pt"):
-                tests.append(test)
+        for base in self.bases:
+            folders = {job.get("name"): job_folder(job, base) for job in queue_jobs(base)}
+            for log in sorted(base.glob("*.log")):
+                test = read_cached(log, parse_match)
+                if test and same_file(folders.get(log.stem, base.parent) / test["model"], self.history.with_suffix(".pt")):
+                    tests.append(test)
         return tests
+
+
+def job_folder(job, base):
+    """The folder a queue job runs in."""
+    return Path(job.get("cwd") or Path(base).parent)
+
+
+def same_file(a, b):
+    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
 
 
 def parse_match(text):
     """The result printed by tools/evaluate.py, or None if this log is something else (or not finished)."""
-    head = re.search(r"\((\S+\.pt)\) vs (?:3x )?(\S+): ([\d,]+) deals", text)
+    # "net (runs/a.pt) vs ..." or "net:runs/a.pt vs ..."
+    head = re.search(r"^net(?: \(|:)(\S+?\.pt)\)? vs (?:3x )?(\S+): ([\d,]+) deals", text, re.M)
     score = re.search(r"chips per hand vs .*: ([+-][\d.]+)\s+95% CI ([+-][\d.]+) to ([+-][\d.]+)", text)
     if not head or not score:
         return None
@@ -174,8 +188,13 @@ def parse_match(text):
 
 
 def plain_name(vs):
-    """"net:runs/bppo_s0.pt" -> "bppo_s0"; other names stay as they are."""
-    return ", ".join(Path(name.split(":", 1)[1]).stem if ":" in name else name for name in vs.split(","))
+    """"net:runs/bppo_s0.pt" -> "bppo_s0"; other names stay as they are. "net-rule:..." is a network that plays with a
+    fixed rule for its pongs, kongs or chows: that stays visible."""
+    names = []
+    for name in vs.split(","):
+        kind, _, file = name.partition(":")
+        names.append(name if not file else Path(file).stem + ("" if kind == "net" else f" ({kind[4:]})"))
+    return ", ".join(names)
 
 
 def queue_jobs(base):
@@ -192,7 +211,7 @@ def find_runs(bases):
     for base in bases:
         for path in Path(base).rglob("*.jsonl"):
             if "queue" not in path.name:
-                run = Run(path, base)
+                run = Run(path, base, bases)
                 rounds = run.rounds()
                 # Tries of a few rounds are only listed while they run.
                 if rounds and "changed" in rounds[-1] and (len(rounds) >= 5 or run.running()):
