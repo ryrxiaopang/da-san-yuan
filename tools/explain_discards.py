@@ -72,7 +72,7 @@ def table_of(values):
     lines = ["discard        chips          gap to the best      win   deal in  self-draw  tai when  tiles    useful  worlds",
              "                                                                   by others  winning   to ready tiles"]
     for v in values:
-        gap = "best" if v.verdict == "best" else f"-{v.gap:.2f} +/- {v.gap_margin:.2f}" + ("" if v.verdict == "clearly worse" else " ?")
+        gap = "best" if v.verdict == "best" else f"{-v.gap:+.2f} +/- {v.gap_margin:.2f}" + ("" if v.verdict == "clearly worse" else " ?")
         lines.append(f"{tile_name(v.tile):4s}{'*' if v.favourite else ' '} {v.chips:+6.2f} +/- {v.margin:.2f}   {gap:18s} "
                      f"{v.win_rate:5.0%}  {v.deal_in_rate:6.0%}  {v.paid_rate:8.0%}  {v.win_tai:8.1f}  {v.shanten:7d}  {v.useful:6d}  {v.worlds:6d}")
     return lines + [f"* = what the bot throws    ? = too close to call: the gap {doubt(values[0])}", about_margins(values)]
@@ -115,7 +115,7 @@ def main_reason(value, best):
 
 def why(value, best):
     """A plain sentence or two about one discard, compared with the best one."""
-    name, less = tile_name(value.tile), f"{value.gap:.1f} chips less"
+    name, less = tile_name(value.tile), f"{abs(value.gap):.1f} chips {'less' if value.gap >= 0 else 'more'}"
     if value.verdict == "best":
         return (f"Best: throw {name}. It brings {value.chips:+.1f} chips on average (+/- {value.margin:.1f}): you win "
                 f"{value.win_rate:.0%} of these hands with {value.win_tai:.1f} tai on average, and throw someone's winning "

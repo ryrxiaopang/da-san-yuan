@@ -60,6 +60,7 @@ def test_close_calls_are_not_called_worse():
     # The quick values (worlds=0) come from a network. Its errors have nothing to do with luck.
     quick = why(value("E", chips=1.7, gap=0.3, gap_margin=2.1, verdict="too close to call", worlds=0), best)
     assert quick == "E is too close to call: 0.3 chips less, but that is smaller than the errors of the quick way (+/- 2.1)."
+    assert "0.3 chips more, but" in why(value("E", gap=-0.3, gap_margin=2.1, verdict="too close to call", worlds=0), best)
 
 
 def test_a_position_can_be_shown_and_saved(tmp_path):

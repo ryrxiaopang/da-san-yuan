@@ -132,8 +132,13 @@ def test_quick_values_look_like_the_exact_ones(bot):
         favourite = favourite_tile(bot, view)
         quick, exact = quick_values(view, hint_net, favourite), discard_values(view, bot, None, worlds=2)
         assert {(v.tile, v.shanten, v.useful, v.favourite) for v in quick} == {(v.tile, v.shanten, v.useful, v.favourite) for v in exact}
-        assert quick[0].verdict == "best" and [v.gap for v in quick] == sorted(v.gap for v in quick) and quick[0].gap == 0
         early = view.wall_left >= middle
+        # The bot's favourite is the best one, unless another tile is clearly better.
+        own = next(v for v in quick if v.favourite)
+        highest = max(v.chips for v in quick)
+        assert quick[0].chips == (highest if highest - own.chips > (0.05 if early else 99) else own.chips)
+        assert quick[0].verdict == "best" and quick[0].gap == 0
+        assert [v.gap for v in quick[1:]] == sorted(v.gap for v in quick[1:])
         for v in quick:
             assert v.chips == pytest.approx(v.won + v.dealt_in + v.paid) and v.chips == pytest.approx(quick[0].chips - v.gap)
             assert v.gap == pytest.approx(v.gap_won + v.gap_dealt_in + v.gap_paid)

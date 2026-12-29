@@ -2,7 +2,7 @@
 Quick chip values: what is every discard worth, from one look at the table (for the hint button of the web demo).
 
     hint_net = load_hint_net("runs/hints.pt")
-    values = quick_values(view, hint_net)              # a list of DiscardValue, best first
+    values = quick_values(view, hint_net, favourite)   # a list of DiscardValue, best first (favourite: what the bot throws)
 
 ml/discard_values.py is the exact way: it plays hundreds of hands to the end, every time it is asked. The hint network has
 learned from very many such hands beforehand (ml/train_hints.py), so it answers at once. Both give the same kind of list, so
@@ -66,8 +66,14 @@ def ask(hint_net, states):
 
 
 def quick_values(view, hint_net, favourite=None, tiles=None):
-    """What every discard is worth for the player who is about to discard: a list of DiscardValue, best first.
-    favourite: the tile the bot would throw, if you want it marked. tiles: only compare these."""
+    """
+    What every discard is worth for the player who is about to discard: a list of DiscardValue, best first.
+
+    favourite: the tile the bot would throw. That one is called the best, unless another tile is clearly better. Small differences
+    between quick values are less reliable than the bot: in a match, always throwing the tile with the highest quick value lost
+    1.2 chips per hand to the bot itself (PROGRESS.md, 2026-12-29).
+    tiles: only compare these.
+    """
     if not isinstance(view, PlayerView):
         raise TypeError("quick_values needs a PlayerView (what one player can see), not the whole game")
     if hint_net.margins is None:
@@ -94,6 +100,8 @@ def values_from(view, numbers, margins, favourite=None, tiles=None):
         said[tile] = about
     chips = {tile: about["won"] + about["dealt_in"] + about["paid"] for tile, about in said.items()}
     best = max(chips, key=chips.get)
+    if favourite in chips and chips[best] - chips[favourite] <= margins["gap"]:
+        best = favourite                                                                       # see quick_values()
     unseen, n_melds, values = unseen_tiles(view)[0], len(view.my_melds), []
     for tile, about in said.items():
         gap = chips[best] - chips[tile]

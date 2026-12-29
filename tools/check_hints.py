@@ -13,7 +13,7 @@ gaps: how many chips another discard brings less than the bot's own.
                                    same answers as the exact way with endlessly many worlds.
   3. Are the gaps the right size?  The slope of the true gaps should be about 1 (as in check_discard_values.py).
   4. Can I trust "clearly worse"?  Those discards should really be worse.
-  5. Is its advice any good?       What its best discard really brings, compared with the bot's own.
+  5. Is its advice any good?       What the discard with the highest quick value really brings, compared with the bot's own.
 
 The margins of error (95%) that come out are saved in the file of the hint network, so quick_values() can give them along.
 """
@@ -102,16 +102,19 @@ def report(positions, quick):
 
 def trust(positions, quick, margins):
     """Questions 4 and 5."""
-    really, gain = [], []
+    really, gain, clear_gain = [], [], []
     for position, chips in zip(positions, quick):
-        gap, truth = chips[0] - chips[1:], position["results"]["truth"][:, :, 0].mean(axis=0)
-        clear = np.abs(gap) > margins_at(margins, position["wall_left"])["gap"]
+        margin, truth = margins_at(margins, position["wall_left"])["gap"], position["results"]["truth"][:, :, 0].mean(axis=0)
+        gap, top = chips[0] - chips[1:], chips.argmax()                      # discard 0 = the bot's own
+        clear = np.abs(gap) > margin
         really += list((truth[0] - truth[1:])[clear] * np.sign(gap[clear]))
-        gain.append(truth[chips.argmax()] - truth[0])
+        gain.append(truth[top] - truth[0])
+        clear_gain.append(gain[-1] if chips[top] - chips[0] > margin else 0.0)
     pairs = sum(len(chips) - 1 for chips in quick)
     print(f"\nIt calls one of two discards clearly worse in {len(really) / pairs:.0%} of the comparisons." +
           (" Really that one brings {:.1f} chips less on average (+/- {:.1f}).".format(*average(really)) if len(really) > 1 else ""))
-    print("Its best discard brings {:+.2f} chips more than the bot's own (+/- {:.2f}).".format(*average(gain)))
+    print("The discard with its highest value brings {:+.2f} chips compared with the bot's own (+/- {:.2f}). ".format(*average(gain)) +
+          "If you only follow it when it is clearly better: {:+.2f} (+/- {:.2f}).".format(*average(clear_gain)))
 
 
 def main(command=None):
