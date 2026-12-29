@@ -12,7 +12,8 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 |---|---|
 | Find out on practice hands when a chow pays, and make that the starting rule (`BalancedChowBot`) | Done: `bots/plan_bot.py` |
 | The network can answer "chow, and which run?" (chow head), in self-play, PPO and at the table | Done: `ml/decisions.py`, `ml/model.py` |
-| Copy the rule (`tools/make_claim_clone.py --chow`), check run, 3 long runs, 10,000-deal tests, control run | Commands written and rehearsed, not started. The pong/kong bots have to be checked first |
+| Is that rule right, and does the network copy it well? | Done 29 Dec: the rule stays, and the copy learns from 3.5 times as many hands |
+| Copy the rule (`tools/make_claim_clone.py --chow`), check run, 3 long runs, 100,000-deal tests, control run | Commands written and rehearsed, not started. The pong/kong bots have to be checked first |
 
 ### Learned pongs and kongs (from 2026-12-28): step 3 of the roadmap
 
@@ -74,6 +75,59 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 | Save the work on a branch + PR, update docs for teammates | Done: branch `week1-clone` |
 
 ## Log
+
+### 2026-12-29: The fixed chow rule is right, but the network copied it badly (branch `learn-chow`)
+
+**Why.** The chow training will start from a copy of a fixed rule: chow only if that brings the hand a full step closer
+without losing a tai (`BalancedChowBot`). While the PC tuned PPO, one processor core checked two things: is that rule right,
+and does the network copy it well?
+
+**Is the rule right? Yes.** One of the round 3 bots (`r3_s0`, with quick copies of the better pong rule and of this chow rule)
+played 25,000 practice hands against itself. Each of its 204,000 chances to chow was played to the end both ways on the same
+wall (with the tool of pull request 15). Worth = chips after the chow minus chips after passing.
+
+| The bot could chow, and ... | Per 100 hands | Worth of the chow |
+|---|---|---|
+| **the rule chows** | 60 | **+2.30 ± 0.45** |
+| ... my hand is open already | 49 | +2.49 ± 0.49 |
+| ... my hand is still closed | 11 | +1.27 ± 1.14 |
+| **the rule passes** | 753 | **−3.20 ± 0.15** |
+| ... closed hand, a step closer, but a tai lost (the closest call) | 220 | −0.70 ± 0.24 |
+| ... open hand, no step closer | 70 | −1.36 ± 0.40 |
+
+A looser rule that also takes those closest calls would cost 0.38 ± 0.13 chips per hand for each player, and never chowing
+0.34 ± 0.07. So the limit of 1.5 in `bots/plan_bot.py` stays.
+
+**Can the network learn better chows from these results? No.** Learning which answer brought more chips (the extra step of
+pull request 15) made its chows worse than the rule: −0.09 ± 0.04 chips per question, and still −0.07 ± 0.04 if it could also see
+the rule's own estimate of the hand. It is the same as with pongs, so that step stays out of this plan too.
+
+**Does the network copy the rule well? No, and that was easy to miss.** After learning from 177,000 questions the new head gave
+the rule's answer 95.7% of the time. That sounds good, but the rule chows at only 7 of 100 chances: a network that never chows
+would score 92.6%. Of the rule's chows it found only 57%. (For pongs and kongs the same check is fine: 95% of the rule's
+answers, and the few other answers cost nothing.)
+
+| Way of copying | Finds of the rule's chows | Chows where the rule passes |
+|---|---|---|
+| as planned until now | 57% | 1.2% |
+| bigger steps at the start, then smaller and smaller ones | 62% | 1.4% |
+| ... with a quarter of the hands | 52% | 1.8% |
+| ... and the whole network learns, pulled back to its old discards and pongs | 70% | 1.0% |
+
+A bigger head, or learning the rule's own estimate first, brought almost nothing (57% to 65%).
+
+**Changed in `tools/make_claim_clone.py`**
+- The steps (the learning rate) start 3 times bigger and shrink toward 0. This is also for pongs and kongs.
+- `--chow` learns from 100 more batches: 287,000 hands instead of 82,000. Only the chow questions of the extra hands are kept, so
+  they need little memory. That takes about 10 minutes more, an estimate from the speed of the PPO runs.
+
+Every time the hands doubled, the copy lost about a sixth of its mistakes. If that goes on, it will find about 80% of the
+chows. That is a guess: `copy.json` will show the real number ("rule chows"). Letting the whole network learn stays out for now.
+It would change 1% of the discards before the training has even started, more hands should bring as much, and PPO trains
+the whole network anyway.
+
+**How to check:** `python -m pytest tools/test_claims.py -q`. A new test makes sure that the extra hands bring exactly the same
+questions as normal ones.
 
 ### 2026-12-29: The faster matches work with chows too (branch `learn-chow`)
 

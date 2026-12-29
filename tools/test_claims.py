@@ -73,11 +73,27 @@ def test_the_copy_learns_the_rule_and_only_the_claim_head_changes(tmp_path, temp
     torch.manual_seed(0)
     model = load_model(parent, claim_head=True)
     before = {k: v.clone() for k, v in model.state_dict().items()}
-    make_claim_clone.copy_rule(model, rows, rows, doubt=0.1, epochs=60, minibatch=64, lr=1e-2, temperature=temperature)
+    make_claim_clone.copy_rule(model, rows, rows, doubt=0.1, epochs=120, minibatch=64, lr=1e-2, temperature=temperature)
     result = make_claim_clone.agreement(model, rows, temperature)
     assert result["all"] > 0.95 and 0.03 < result["tries another answer"] < 0.25
     moved = {k for k, v in model.state_dict().items() if not torch.equal(v, before[k])}
     assert moved and all(k.startswith("claim_head.") for k in moved)
+
+
+@pytest.mark.parametrize("lesson", [make_claim_clone.PONGS, make_claim_clone.CHOWS])
+def test_extra_batches_keep_only_the_questions_for_the_new_head(tmp_path, lesson):
+    parent = load_model(save_network(tmp_path / "parent.pt", claim_head=lesson is make_claim_clone.CHOWS))
+
+    def play(**options):
+        torch.manual_seed(0)                                                     # so that both plays are the same
+        return make_claim_clone.play_hands(parent, lesson, "balanced", [3], 20, 0, "cpu", surprise=0.1, **options)
+
+    rows, returns, batch = play()
+    questions, their_returns, _ = play(only_questions=True)
+    ask = make_claim_clone.questions_for(lesson, rows)
+    assert 0 < ask.sum() < len(ask) and (batch == 3).all()
+    assert all(torch.equal(questions[name], column[ask]) for name, column in rows.items())
+    assert torch.equal(their_returns, returns[ask])
 
 
 def test_make_claim_clone_end_to_end_and_ppo_can_start_from_it(tmp_path):

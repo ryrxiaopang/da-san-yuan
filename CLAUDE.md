@@ -76,7 +76,8 @@ Pong and kong (2026-12-28, step 3 of the roadmap): the code for letting the netw
 tested (`ml/decisions.py`, `tools/make_claim_clone.py`). The training runs wait until PPO has been tuned on discards
 (KL penalty, exploration, reward scaling; since 2026-12-29, branch `ppo-tuning`). Details in PROGRESS.md.
 Chow (2026-12-28, step 4): the code is ready and tested too. Its training waits until the pong/kong bots have been
-checked, because it starts from the best of them.
+checked, because it starts from the best of them. The fixed chow rule was checked on 204,000 questions played out both ways: it
+is right, and hard to beat. The network copies it badly from few hands, so `--chow` learns from 287,000.
 The old Rust project lives on the `old` branch.
 
 ## Decisions already made

@@ -69,12 +69,15 @@ class Lesson(NamedTuple):
     players: tuple          # ... and what tools/evaluate.py calls a network that follows them
     started_from: str       # its name for "this network, with the rule it started from"
     first_deal: int         # walls to learn from, used by nothing else
+    more_batches: int       # extra batches of hands, from which only the questions for the new head are kept
 
 
 PONGS = Lesson("claim_head", "claim_rule", "claim_lambda", ("balanced", "greedy"), ("net-balanced", "net-greedy"),
-               "net-rule", 8_000_000)
+               "net-rule", 8_000_000, more_batches=0)
+# The rule chows at only 7 of 100 chances, so it takes many more hands to see enough examples (PROGRESS.md, 2026-12-29).
+# All 144 batches of 2,048 hands end just before 8,500,000, where tools/analyze_claims.py starts.
 CHOWS = Lesson("chow_head", "chow_rule", "chow_lambda", ("balanced", "never"), ("net-balancedchow", "net-nochow"),
-               "net-chowrule", 8_200_000)
+               "net-chowrule", 8_200_000, more_batches=100)
 
 
 # ---------------------------------------------------------------------------
@@ -115,16 +118,25 @@ def compare_rules(parent, lesson, deals, workers):
 # ---------------------------------------------------------------------------
 # Steps 3 and 4: play, then copy
 # ---------------------------------------------------------------------------
-def play_hands(parent, lesson, rule, batches, hands, workers, device, surprise, temperature=TEMPERATURE):
-    """The parent plays itself with the fixed rule. Returns (rows, returns, batch number of every row)."""
+def questions_for(lesson, rows):
+    """True for the rows that the new head has to answer."""
+    return chow_questions(rows) if lesson is CHOWS else rows["rule"] >= 0
+
+
+def play_hands(parent, lesson, rule, batches, hands, workers, device, surprise, temperature=TEMPERATURE,
+               only_questions=False):
+    """The parent plays itself with the fixed rule. Returns (rows, returns, batch number of every row).
+    batches: which ones, e.g. range(44). only_questions: keep only the questions for the new head (saves memory)."""
     answers = ({"claims": "rule", "claim_rule": rule} if lesson is PONGS else
                {"claims": "network", "chows": "rule", "chow_rule": rule})
     selfplay = SelfPlay(workers)
     everything, returns, batch_of = {}, [], []
-    for batch in range(batches):
+    for batch in batches:
         first = lesson.first_deal + batch * hands
         rows, chips = selfplay.play(parent, range(first, first + hands), 1, temperature, device,
                                     surprise=surprise, **answers)
+        if only_questions:
+            rows = some_rows(rows, questions_for(lesson, rows))
         for name, column in rows.items():
             everything.setdefault(name, []).append(column)
         returns.append(chips[rows["game"], rows["seat"]] / VALUE_SCALE)
@@ -143,16 +155,18 @@ def soft_answers(rows, doubt):
     return (1 - doubt) * rule + doubt * others / others.sum(1, keepdim=True)
 
 
-def copy_rule(model, train, test, doubt, epochs, lr=1e-3, minibatch=1024, head="claim_head", temperature=TEMPERATURE):
-    """Train this head (nothing else) on its questions. Keeps the epoch that fits new questions best: the rule's
-    answers AND the wanted doubt. (Counting only the same answers isn't enough. A rule that nearly always
-    passes is matched at once, long before the head has learned to be sure of it.)"""
+def copy_rule(model, train, test, doubt, epochs, lr=3e-3, minibatch=1024, head="claim_head", temperature=TEMPERATURE):
+    """Train this head (nothing else) on its questions, with big steps (lr) first and smaller and smaller ones later.
+    Keeps the epoch that fits new questions best: the rule's answers AND the wanted doubt. (Counting only the same
+    answers isn't enough. A rule that nearly always passes is matched at once, long before the head has learned to
+    be sure of it.)"""
     for name, weight in model.named_parameters():
         weight.requires_grad_(name.startswith(head + "."))
     learner = getattr(model, head)
     optimizer = torch.optim.Adam(learner.parameters(), lr=lr)
     target, test_target, best, best_weights = soft_answers(train, doubt), soft_answers(test, doubt), None, None
     for epoch in range(1, epochs + 1):
+        optimizer.param_groups[0]["lr"] = lr * (1 - (epoch - 1) / epochs)
         for pick in torch.randperm(len(target), device=target.device).split(minibatch):
             log_probs = torch.log_softmax(choice_scores(model, some_rows(train, pick)) / temperature, dim=1)
             loss = -(target[pick] * log_probs).sum(1).mean()
@@ -215,6 +229,8 @@ def main(argv=None):
     ap.add_argument("--out", default="runs/claims")
     ap.add_argument("--workers", type=int, default=14)
     ap.add_argument("--batches", type=int, default=40, help="batches of hands to learn from")
+    ap.add_argument("--more-batches", type=int, help="extra batches that only the new head learns from, not the critic "
+                    "(default: 0, with --chow 100)")
     ap.add_argument("--test-batches", type=int, default=4, help="batches kept apart for the check")
     ap.add_argument("--hands", type=int, default=2048, help="hands per batch")
     ap.add_argument("--surprise", type=float, default=0.1, help="share of questions with a random answer")
@@ -229,8 +245,11 @@ def main(argv=None):
     lesson = CHOWS if args.chow else PONGS
     if args.rule not in ("auto", *lesson.rules):
         ap.error(f"--rule {args.rule} doesn't fit here, use one of {', '.join(lesson.rules)}")
+    if args.more_batches is None:
+        args.more_batches = lesson.more_batches
     if args.tiny:
         args.batches, args.test_batches, args.hands, args.epochs, args.deals = 2, 1, 16, 2, 4
+        args.more_batches = min(args.more_batches, 1)
         args.lambda_batches = 2
     device = "cuda" if torch.cuda.is_available() else "cpu"
     torch.manual_seed(0)
@@ -282,17 +301,25 @@ def main(argv=None):
 
     if step("copy.json", f"3 and 4. play with the rule {rule!r}, and copy it"):
         parent = load_model(out("parent.pt"), device, value_head=False)
-        rows, returns, batch = play_hands(parent, lesson, rule, args.batches + args.test_batches, args.hands,
-                                          args.workers, device, args.surprise, args.temperature)
+        batches = args.batches + args.test_batches
+
+        def play(which, **options):
+            return play_hands(parent, lesson, rule, which, args.hands, args.workers, device, args.surprise,
+                              args.temperature, **options)
+
+        rows, returns, batch = play(range(batches))
         learn = batch < args.batches                               # split by batch, so by hand
-        ask = chow_questions(rows) if args.chow else rows["rule"] >= 0
+        ask = questions_for(lesson, rows)
         print(f"  {len(returns):,} decisions, of which {ask.sum():,} {'chow' if args.chow else 'pong/kong'} questions "
-              f"({ask.sum() / ((args.batches + args.test_batches) * args.hands):.1f} per hand)", flush=True)
+              f"({ask.sum() / (batches * args.hands):.1f} per hand)", flush=True)
+        train, test = some_rows(rows, ask & learn), some_rows(rows, ask & ~learn)
+        if args.more_batches:
+            more = play(range(batches, batches + args.more_batches), only_questions=True)[0]
+            train = {name: torch.cat([column, more[name]]) for name, column in train.items()}
+        print(f"  the new head learns from {len(train['rule']):,} questions", flush=True)
 
         model = load_model(out("parent.pt"), device, value_head=False, **{lesson.head: True})
-        test = some_rows(rows, ask & ~learn)
-        copy_rule(model, some_rows(rows, ask & learn), test, args.doubt, args.epochs, head=lesson.head,
-                  temperature=args.temperature)
+        copy_rule(model, train, test, args.doubt, args.epochs, head=lesson.head, temperature=args.temperature)
 
         critic = load_critic(args.critic, out("parent_critic_head.pt"), device)
         after_chow = chow_of_mine(some_rows(rows, ~learn))
@@ -314,7 +341,7 @@ def main(argv=None):
         save("copy.pt", "parent.pt", state_dict=model.state_dict(), value_head=False,
              **{lesson.head: True, lesson.rule: rule})
         torch.save({"value_head": critic.value_head.state_dict()}, out("critic_head.pt"))
-        write("copy.json", {"questions": int(ask.sum()),
+        write("copy.json", {"questions": len(train["rule"]) + len(test["rule"]),
                             "same answer as the rule": agreement(model, test, args.temperature),
                             "critic explains, before": before, "critic explains, after": critic_report()})
 
