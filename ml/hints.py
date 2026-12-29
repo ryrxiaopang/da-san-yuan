@@ -1,0 +1,79 @@
+"""
+Quick chip values: what is every discard worth, from one look at the table (for the hint button of the web demo).
+
+    hint_net = load_hint_net("runs/hints.pt")
+    values = quick_values(view, hint_net)              # a list of DiscardValue, best first
+
+ml/discard_values.py is the exact way: it plays hundreds of hands to the end, every time it is asked. The hint network has
+learned from millions of such hands beforehand (ml/train_hints.py), so it answers at once. Both give the same kind of list, so
+the table and the sentences of tools/explain_discards.py work for both.
+
+It is a little less exact. How much is measured against the exact way and saved with the network: the `margin` and
+`gap_margin` it gives cover 95% of its errors, not luck.
+
+No peeking: the only input is a PlayerView, which holds what one player may see.
+"""
+
+import math
+import os
+import sys
+
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from engine.imagine import unseen_tiles                    # noqa: E402
+from engine.shanten import shanten, useful_tiles           # noqa: E402
+from engine.tiles import counts_of                         # noqa: E402
+from engine.view import PlayerView                         # noqa: E402
+from ml.discard_values import DiscardValue                 # noqa: E402
+from ml.model import HINTS, MAX_TAI, VALUE_SCALE, HintNet  # noqa: E402
+from ml.playouts import in_chunks, input_grids             # noqa: E402
+
+
+UNKNOWN = {"value": math.inf, "gap": math.inf}              # margins of a network that wasn't checked yet: nothing is clear
+
+
+def load_hint_net(path, device="cpu"):
+    """Load a network saved by ml/train_hints.py, ready to use."""
+    saved = torch.load(path, map_location=device)
+    hint_net = HintNet(saved["num_planes"], **saved["size"])
+    hint_net.load_state_dict(saved["state_dict"])
+    hint_net.margins = saved.get("margins", UNKNOWN)
+    return hint_net.to(device).eval()
+
+
+def quick_values(view, hint_net, favourite=None):
+    """What every discard is worth for the player who is about to discard: a list of DiscardValue, best first.
+    favourite: the tile the bot would throw, if you want it marked."""
+    if not isinstance(view, PlayerView):
+        raise TypeError("quick_values needs a PlayerView (what one player can see), not the whole game")
+    numbers = in_chunks(hint_net, input_grids([view]))[0].float()                              # [10, 34]
+    return values_from(view, numbers.tolist(), hint_net.margins, favourite)
+
+
+def values_from(view, numbers, margins, favourite=None):
+    """Turn the numbers of the hint network (10 lists of 34, see HINTS in ml/model.py) into a list of DiscardValue.
+    No PyTorch in here, so the web demo can use it as well."""
+    said = {}
+    for tile in sorted(set(view.hand)):
+        about = {name: numbers[i][tile] for i, name in enumerate(HINTS)}
+        for name in ("won", "dealt_in", "paid"):
+            about[name] *= VALUE_SCALE
+        for name in ("win_rate", "deal_in_rate", "paid_rate", "draw_rate", "deal_in_now", "pong_rate"):
+            about[name] = min(max(about[name], 0.0), 1.0)                                      # a chance can't be below 0
+        about["win_tai"] = min(max(about.pop("tai") * MAX_TAI / max(about["win_rate"], 0.01), 0.0), MAX_TAI)
+        said[tile] = about
+    chips = {tile: about["won"] + about["dealt_in"] + about["paid"] for tile, about in said.items()}
+    best = max(chips, key=chips.get)
+    unseen, n_melds, values = unseen_tiles(view)[0], len(view.my_melds), []
+    for tile, about in said.items():
+        gap = chips[best] - chips[tile]
+        after = counts_of(view.hand)
+        after[tile] -= 1
+        values.append(DiscardValue(
+            tile=tile, chips=chips[tile], margin=margins["value"], gap=gap, gap_margin=margins["gap"] if tile != best else 0.0,
+            verdict="best" if tile == best else "clearly worse" if gap > margins["gap"] else "too close to call", worlds=0,
+            gap_won=said[best]["won"] - about["won"], gap_dealt_in=said[best]["dealt_in"] - about["dealt_in"],
+            gap_paid=said[best]["paid"] - about["paid"], **about,
+            shanten=shanten(after, n_melds), useful=useful_tiles(after, n_melds, unseen)[0], favourite=tile == favourite))
+    return sorted(values, key=lambda v: (v.tile != best, v.gap))

@@ -34,6 +34,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from engine.game import Game                               # noqa: E402
 from engine.imagine import wall_for                        # noqa: E402
 from ml.discard_values import DEALT_IN, WON, average_and_margin, imagine_worlds, try_discards  # noqa: E402
+from ml.encode import encode_bytes                         # noqa: E402
 from ml.model import load_model                            # noqa: E402
 from ml.playouts import in_chunks, input_grids, play_to_the_end  # noqa: E402
 from tools.evaluate import deal_setup, make_bot            # noqa: E402
@@ -58,7 +59,8 @@ def random_position(bot, deal, rng):
 
 
 def check_position(job):
-    """Returns (tiles left in the wall, {method: chips and endings [worlds, discards, 5]}) for one position."""
+    """Returns for one position: {"wall_left": tiles left in the wall, "seen": what the player saw (packed), "tiles": the discards
+    that were tried, the bot's favourite first, "results": {method: chips and endings [worlds, discards, 5]}}"""
     deal, worlds, bot_name, reader_file, with_random = job
     torch.set_num_threads(1)
     bot, reader = load_bot(bot_name), load_reader(reader_file)
@@ -77,7 +79,7 @@ def check_position(job):
                "truth": try_discards(view, tiles, truth, bot)}
     if with_random:
         results["random"] = try_discards(view, tiles, imagine_worlds(view, None, worlds, rng), bot)
-    return view.wall_left, results
+    return {"wall_left": view.wall_left, "seen": encode_bytes(view), "tiles": tiles, "results": results}
 
 
 def report_values(rows, methods):
@@ -134,7 +136,7 @@ def report_gaps(rows, methods):
 def report(positions, methods):
     for stage, wall in STAGES + [("all", 0)]:
         above = min([w for s, w in STAGES if w > wall], default=1000) if stage != "all" else 1000
-        rows = [results for wall_left, results in positions if wall <= wall_left < above]
+        rows = [p["results"] for p in positions if wall <= p["wall_left"] < above]
         if len(rows) >= 2:
             print(f"\n{stage}: {len(rows)} positions. What the bot's own discard brings:")
             report_values(rows, methods)
@@ -151,7 +153,7 @@ def main():
     ap.add_argument("--first-deal", type=int, default=FIRST_DEAL)
     ap.add_argument("--with-random", action="store_true", help="also try hidden tiles dealt at random")
     ap.add_argument("--workers", type=int, default=1)
-    ap.add_argument("--out", help="also keep all results in this file")
+    ap.add_argument("--out", help="also keep all results in this file (tools/check_hints.py needs it)")
     args = ap.parse_args()
 
     start, found = time.time(), []

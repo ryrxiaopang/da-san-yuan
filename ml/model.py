@@ -18,6 +18,8 @@ Built with claim_head=True ("suitgrid" only) it can also answer "here is a tile:
 kong?". That puts 3 more scores behind the 34 discard scores (ml/decisions.py explains the questions):
 
     scores = model.all_scores(state, allowed, tile, giver)     # [batch, 37]: 34 tiles, pass, pong, kong
+
+HintNet is a separate network for the hint button. It doesn't play: it says what every discard is worth.
 """
 
 import torch
@@ -26,6 +28,7 @@ import torch.nn.functional as F
 
 NUM_TILE_TYPES = 34
 VALUE_SCALE = 16.0      # value head predicts chips / 16 (chips per hand: std about 14, range -64..+96)
+MAX_TAI = 5             # a hand never counts for more
 
 
 def _value_head(width, hidden):
@@ -273,6 +276,33 @@ class SuitGridResNet(nn.Module):
         # of the whole table), then the small critic network.
         value = _value(self.value_head, from_suit_grid(x).mean(dim=2)) if want_value else None
         return logits.masked_fill(~legal_mask, -1e9), value
+
+
+# What HintNet says about every discard: the same things as DiscardValue in ml/discard_values.py.
+HINTS = ("won", "dealt_in", "paid",       # chips per hand (/ VALUE_SCALE): from hands I win, lost because I threw a winning
+                                          # tile, and lost because someone else won by self-draw. Together: what it is worth
+         "win_rate", "deal_in_rate", "paid_rate", "draw_rate",      # how often the hand ends like that (0 to 1)
+         "deal_in_now", "pong_rate",      # how often this very discard is someone's winning tile, or gets ponged
+         "tai")                           # the tai of the hands I win (/ MAX_TAI), averaged over all hands
+
+
+class HintNet(SuitGridResNet):
+    """
+    The body of "suitgrid" with other last layers: 10 numbers for every discard (see HINTS) instead of 1 score.
+
+        numbers = hint_net(states)              # [batch, 49, 34] -> [batch, 10, 34]
+
+    Trained by ml/train_hints.py, used by ml/hints.py.
+    """
+
+    def __init__(self, num_planes, channels=128, **size):
+        super().__init__(num_planes, channels=channels, **size)
+        self.tile_head = nn.Conv2d(channels, len(HINTS), 1)
+        self.global_head[-1] = nn.Linear(256, len(HINTS) * NUM_TILE_TYPES)
+
+    def forward(self, state):
+        x = self.blocks(F.relu(self.stem(to_suit_grid(state))))
+        return from_suit_grid(self.tile_head(x)) + self.global_head(x).view(-1, len(HINTS), NUM_TILE_TYPES)
 
 
 MODELS = {"mlp": DiscardNet, "resnet": DiscardResNet, "suitgrid": SuitGridResNet}

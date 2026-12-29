@@ -6,11 +6,13 @@ Show what every discard is worth in one position, and explain in words why.
 The bot plays deal number --deal in all 4 seats until the player in --seat is about to make
 discard number --turn. Then every discard is tried many times (see ml/discard_values.py).
 --json FILE also writes the numbers and the sentences to a file, for the learning platform.
+--quick runs/hints.pt asks the hint network instead of playing everything out: a little less exact, but it answers at once.
 
 The learning platform can also call this directly from a running game:
     view = view_for(game, seat)
     values = discard_values(view, bot, reader)          # best discard first (bot: a NetworkBot)
     sentence = why(values[3], best=values[0])           # what is wrong with the 4th one?
+Or at once, for a hint button: values = quick_values(view, hint_net)
 """
 
 import argparse
@@ -24,14 +26,17 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from engine.game import Game                               # noqa: E402
 from engine.tiles import hand_name, parse_tiles, tile_name  # noqa: E402
 from ml.discard_values import discard_values               # noqa: E402
+from ml.hints import load_hint_net, quick_values           # noqa: E402
 from ml.model import load_model                            # noqa: E402
-from ml.playouts import play_to_the_end                    # noqa: E402
+from ml.playouts import favourite_tile, play_to_the_end    # noqa: E402
 from tools.evaluate import deal_setup, make_bot            # noqa: E402
 
 PLAYERS = ["you", "next", "opposite", "previous"]
 # What the margins don't cover (measured with tools/check_discard_values.py, see PROGRESS.md, 2026-12-29)
 ABOUT_MARGINS = ("The +/- only covers luck. The imagined hands aren't perfect either, so the chips can be about half a chip "
                  "further off (late in a hand 1 chip), about the same for every discard. Trust the gaps more than the chips.")
+ABOUT_QUICK = ("These are quick estimates by a network. The +/- covers 95% of its errors, compared with playing many hands to the end. "
+               "Trust the gaps more than the chips.")
 
 
 def find_position(bot, deal, seat, turn):
@@ -70,7 +75,16 @@ def table_of(values):
         gap = "best" if v.verdict == "best" else f"-{v.gap:.2f} +/- {v.gap_margin:.2f}" + ("" if v.verdict == "clearly worse" else " ?")
         lines.append(f"{tile_name(v.tile):4s}{'*' if v.favourite else ' '} {v.chips:+6.2f} +/- {v.margin:.2f}   {gap:18s} "
                      f"{v.win_rate:5.0%}  {v.deal_in_rate:6.0%}  {v.paid_rate:8.0%}  {v.win_tai:8.1f}  {v.shanten:7d}  {v.useful:6d}  {v.worlds:6d}")
-    return lines + ["* = what the bot throws    ? = too close to call: the gap could be luck", ABOUT_MARGINS]
+    return lines + [f"* = what the bot throws    ? = too close to call: the gap {doubt(values[0])}", about_margins(values)]
+
+
+def about_margins(values):
+    return ABOUT_MARGINS if values[0].worlds else ABOUT_QUICK
+
+
+def doubt(value):
+    """Why a small gap doesn't mean much: playing hands out needs luck, and the quick way isn't exact."""
+    return "could be luck" if value.worlds else "is smaller than the errors of the quick way"
 
 
 def main_reason(value, best):
@@ -107,7 +121,7 @@ def why(value, best):
                 f"{value.win_rate:.0%} of these hands with {value.win_tai:.1f} tai on average, and throw someone's winning "
                 f"tile in {value.deal_in_rate:.0%}.")
     if value.verdict == "too close to call":
-        return f"{name} is too close to call: {less}, but that could be luck (+/- {value.gap_margin:.1f})."
+        return f"{name} is too close to call: {less}, but that {doubt(value)} (+/- {value.gap_margin:.1f})."
     how_much = "clearly" if value.gap >= 1 else "a little"              # neither is luck, but a small gap stays small
     return f"{name} is {how_much} worse: {less} (+/- {value.gap_margin:.1f}). The main reason: {main_reason(value, best)}."
 
@@ -117,7 +131,7 @@ def as_json(view, values):
     return {
         "hand": [tile_name(t) for t in view.hand],
         "wall_left": view.wall_left,
-        "about_margins": ABOUT_MARGINS,
+        "about_margins": about_margins(values),
         "discards": [dict(dataclasses.asdict(v), tile=tile_name(v.tile), why=why(v, values[0])) for v in values],
     }
 
@@ -134,11 +148,11 @@ def main():
     ap.add_argument("--tiles", help='compare only these discards, for example "N 5p"')
     ap.add_argument("--worlds", type=int, default=1000, help="sets of hidden tiles to try. 4 times as many = half the margin")
     ap.add_argument("--workers", type=int, default=1, help="CPU cores to use")
+    ap.add_argument("--quick", metavar="HINTS", help="answer at once with this hint network (ml/train_hints.py), without playing hands")
     ap.add_argument("--json", help="also write the result to this file")
     args = ap.parse_args()
 
     bot = make_bot(args.bot, None)
-    reader = None if args.reader == "none" else load_model(args.reader)
     view = find_position(bot, args.deal, args.seat, args.turn)
     if view is None:
         sys.exit(f"The hand ends before player {args.seat} makes discard {args.turn}. Try an earlier turn or another deal.")
@@ -146,11 +160,15 @@ def main():
     tiles = parse_tiles(args.tiles) if args.tiles else None
     if tiles and not set(tiles) <= set(view.hand):
         sys.exit("--tiles may only name tiles that are in the hand")
-    start = time.time()
-    values = discard_values(view, bot, reader, args.worlds, args.workers, tiles=tiles)
+    if args.quick:
+        hint_net, start = load_hint_net(args.quick), time.time()
+        values = quick_values(view, hint_net, favourite_tile(bot, view))
+    else:
+        reader, start = None if args.reader == "none" else load_model(args.reader), time.time()
+        values = discard_values(view, bot, reader, args.worlds, args.workers, tiles=tiles)
     print("\n".join(table_of(values)) + "\n")
     print("\n".join(why(value, values[0]) for value in values))
-    print(f"\n({time.time() - start:.0f}s)")
+    print(f"\n({time.time() - start:.1f}s)")
     if args.json:
         with open(args.json, "w", encoding="utf-8") as f:
             json.dump(as_json(view, values), f, indent=1)

@@ -79,6 +79,36 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 
 ## Log
 
+### 2026-12-29: Quick chip values for a hint button, first small trial (branch `hint-network`, not finished)
+
+**Goal.** `ml/discard_values.py` plays hundreds of hands to the end for every question. That is too slow for the hint button of the web demo. A
+second network (`HintNet`) learns from such hands beforehand and gives the chips of every discard at once, from what the player sees.
+
+**How.** The bot (`bppo_s0`) plays itself. At some moments every possible discard is thrown once and played to the end with the real hidden tiles
+(`ml/train_hints.py`). The network only sees what the player saw, so it learns the average over everything that could be hidden.
+
+**Results.** Trained on one CPU core and compared with the 2,000 positions of the big check. "Explains" = share of the gaps between discards, 100% = the
+exact way without luck. One seed each, and all variants were compared on the same 2,000 positions.
+
+| Network | Explains |
+|---|---|
+| The bot's own scores, turned into chips (no training) | 17% ± 3% |
+| 2,137 positions | 23% ± 3% |
+| 4,243 positions | 29% ± 4% |
+| **10,775 positions** | **40% ± 5%** (typical error of a gap 3.6 chips) |
+| ... with the ordinary squared error (luck shared by all discards counts fully) | 19% ± 4% |
+| ... without swapping the suits | 31% ± 4% |
+| ... 20 passes instead of 6 | 44% ± 11% |
+| ... 20 passes, answers averaged over 12 swapped versions of the hand | 52% ± 8% (typical error 3.1 chips) |
+
+So the idea works and more positions keep helping, but this small network is not exact enough for hints yet.
+
+**Not done yet**
+- Judging a discard also by the player's next turns, like GAE in PPO (`better_answers()`), is written and has a test, but no network was trained with it.
+- `tools/check_hints.py` and `--quick` in `tools/explain_discards.py` are written but never ran. The full test suite was not run on this branch
+  (only `ml/test_hints.py`: 9 passed).
+- Full training: 100,000 hands (about 430,000 positions). Estimate from the speed of one core: 1 to 1.5 hours with 14 workers, plus the GPU training.
+
 ### 2026-12-29: Chip values for bots that decide pongs and kongs themselves (branch `discard-values-pong-kong`)
 
 **Goal.** The new bots decide their own pongs and kongs (`claims_s0`, the first one, finished training today). The chip values come from
