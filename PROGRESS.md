@@ -14,6 +14,7 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 | Imagine the hidden tiles realistically (the "hand reader" network) | Done: a small one (10,000 hands, CPU) and a bigger one (100,000 hands, GPU) |
 | Check against real hands: are the values right, are the margins honest? | Done on 2,000 positions: the gaps between discards are right, the values are about 0.3 chips too high (see below) |
 | Show a position with every discard's value and the reasons in words, also as JSON | Done: `tools/explain_discards.py` |
+| Bots that decide their own pongs and kongs | The playouts can do it. The new bot (`claims_s0`) still needs its own hand reader |
 | Live hints: one fast network that learned from these playouts | Not started |
 
 ### Learned pongs and kongs (from 2026-12-28): step 3 of the roadmap
@@ -77,6 +78,78 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 | Save the work on a branch + PR, update docs for teammates | Done: branch `week1-clone` |
 
 ## Log
+
+### 2026-12-29: Chip values for bots that decide pongs and kongs themselves (branch `discard-values-pong-kong`)
+
+**Goal.** The new bots decide their own pongs and kongs (`claims_s0`, the first one, finished training today). The chip values come from
+playing hands to the end with the bot, so the playouts must ask it about those too. This branch is `train-pong-kong` plus `discard-values`.
+
+**What changed**
+- `ml/playouts.py` now plays with a whole bot (`NetworkBot`) instead of a bare network. The network answers the questions of
+  `ml/decisions.py`: "which tile do you throw?", and also "pass, pong or kong?" if the bot decides that itself. If not, the bot's fixed
+  rule does (GreedyBot's or BalancedBot's).
+- The tools take `--bot` with the same names as `tools/evaluate.py`: `net:FILE` plays the way the file says, `net-balanced:FILE` uses the
+  balanced bot's pong/kong rule.
+
+**How we know it works**
+- The same 25 deals, once with these playouts and once with 4 `NetworkBot`s at an ordinary table: every event is the same. This is
+  tested with a network that takes pongs and kongs, one that says no to every kong, and both fixed rules. (The first version of this
+  test used a network that never took anything, so it proved too little. Now the test itself checks that pongs and kongs happened.)
+- It runs with the real `claims_s0`: reader training on a tiny scale, and an example hand (below).
+- The old bot (`bppo_s0`) gets exactly the same numbers as before (4 positions of the big check calculated again). It is about 8% slower, which is
+  the price for using the same code for the input grid as everybody else.
+
+**Can the hand reader read other players too?** `runs/reader.pt` learned from `bppo_s0`. How much better than dealing at random does it
+guess the hands of others? ("Gain" = how much lower the surprise is; 800 new hands each. The player sits in all 4 seats.)
+
+| Player | Surprise | Gain over random | of its own bot's gain |
+|---|---|---|---|
+| `bppo_s0` (the one it learned from) | 2.911 | 0.425 ± 0.010 | 100% |
+| `r3_s2` (best discard bot) | 2.961 | 0.365 ± 0.010 | 86% |
+| `r3_s2` with the balanced bot's pong/kong rule | 2.989 | 0.347 ± 0.009 | 82% |
+| `claims_s0` (`r3_s2` after learning pongs and kongs) | 3.012 | 0.321 ± 0.009 | 76% |
+| GreedyBot | 2.994 | 0.361 ± 0.010 | 85% |
+| `balanced` | 3.008 | 0.352 ± 0.009 | 83% |
+| `hightai` | 2.996 | 0.322 ± 0.009 | 76% |
+| `defensive` | 3.022 | 0.318 ± 0.010 | 75% |
+
+So most of what it learned holds for every sensible player, also for styles it has never seen. That matters for the learning platform, where
+people play too. But on the new pong/kong bot it gains a quarter less (part of that may be that this bot is harder to read for anyone), so **that bot
+gets its own reader**. The last time that took 15 minutes on the GPU, and more hands than 100,000 are not needed (its surprise was nearly the same
+on the hands it learned from, 2.908, as on new ones, 2.922).
+
+**Are the percentages right too?** `tools/explain_discards.py` also shows how often a hand is won or lost. From the 2,000 positions of the
+big check (`bppo_s0`), for the bot's own discard:
+
+| What happens | Really | Estimate minus really (percentage points) |
+|---|---|---|
+| I win | 23.7% | +0.6 ± 0.6 |
+| I throw someone's winning tile, now or later | 18.3% | −0.3 ± 0.6 |
+| ... with this very discard | 1.7% | −0.2 ± 0.6 |
+| Someone else wins by self-draw | 17.7% | −0.5 ± 0.4 |
+| Someone else wins from another player | 34.5% | −0.1 ± 0.6 |
+| Nobody wins | 5.7% | +0.3 ± 0.3 |
+
+All within about one percentage point.
+
+**Tried and left out: throwing out imagined hands that can't be right.**
+- *The last discard.* A real opponent threw a tile, so the bot must want to throw exactly that tile from an imagined hand too. That is true for 72%
+  of the imagined hands (and for 100% of the real ones, as it should be). Keeping only those doesn't help: the imagined opponents go
+  from a little too weak (+0.05 ± 0.02 steps further from ready than real ones) to a little too strong (−0.04 ± 0.03), and late in a hand
+  they are ready too often (+5 ± 3 percentage points). 1,500 positions.
+- *Tiles they let go by.* The bot always wins when it can, so nobody can be waiting for a tile that was thrown since their own last discard.
+  In the imagined hands that happens in 0.4% of the cases (0.9% late in a hand). Too rare to add code for.
+
+**The new bot found the better discard by itself.** On 2026-12-28 this tool said about an example hand (`--deal 800000017 --seat 1 --turn 3`) that
+5s is better than the 4m the bot threw, because the fixed pong rule breaks hands that only need runs (ping hu, 5 tai). `claims_s0`, which
+decides its own pongs, throws 5s there.
+
+**When this is joined with the chow branch** (`learn-chow`): a bot there has `may_chow` and `rules` instead of `claim_rule`. `next_question()` and
+`play_to_the_end()` in `ml/playouts.py` then need the same few lines about chows as `NetworkBot` has there. The test that compares the two shows
+when it is right.
+
+**Next:** when the best pong/kong bot is chosen, train a reader on its hands and repeat the check with 2,000 positions (together about 40 minutes with
+14 workers). Then the example hands again.
 
 ### 2026-12-29: The bigger hand reader, and a check that can see small errors (branch `discard-values`)
 

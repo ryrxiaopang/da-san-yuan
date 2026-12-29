@@ -79,7 +79,8 @@ Pong and kong (2026-12-28, step 3 of the roadmap): the code for letting the netw
 tested (`ml/decisions.py`, `tools/make_claim_clone.py`). The training runs come next, with the tuned settings. Details in PROGRESS.md.
 Explaining discards (2026-12-28, for the learning platform): `tools/explain_discards.py` gives every possible discard a
 value in chips, with a margin of error and the reason. Checked against the real hidden hands on 2,000 positions: the gaps between
-discards have the right size (slope 0.99 ± 0.12), the values themselves are a little too high (+0.31 ± 0.28 chips).
+discards have the right size (slope 0.99 ± 0.12), the values themselves are a little too high (+0.31 ± 0.28 chips), and the chances to
+win or deal in are within about 1 percentage point. Also works for bots that decide their own pongs and kongs.
 The old Rust project lives on the `old` branch.
 
 ## Decisions already made
@@ -177,7 +178,8 @@ The old Rust project lives on the `old` branch.
     second network trained on self-play. Don't deal them at random: random hands are much further from
     winning than real ones, which made the estimates about 5 chips too optimistic.
   - The value assumes everybody plays like the bot from here on, and that the opponents' discards mean
-    what they mean when the bot throws them. **Train a new reader when the bot changes a lot.**
+    what they mean when the bot throws them. **Train a new reader when the bot changes a lot** (about 15 minutes on the GPU):
+    the reader of `bppo_s0` has only 76% of its skill left on the first pong/kong bot, and 75 to 85% on the rule-based bots.
   - "Clearly worse" = the gap is more than 1.5 times its 95% margin, so it isn't luck (it can still be small).
     Otherwise say "too close to call". **At least 1,000 worlds for advice:** with fewer, the gaps that look big are partly luck.
   - Compare discards by their gaps. The value itself can be off by about half a chip (late in a hand 1 chip) on top of its margin,

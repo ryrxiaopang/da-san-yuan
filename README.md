@@ -10,7 +10,7 @@ A bot that learns Singapore mahjong: first by copying a rule-based greedy bot (b
 
 ```bash
 pip install -r requirements.txt
-python -m pytest engine bots ml tools -q   # should print "177 passed"
+python -m pytest engine bots ml tools -q   # should print "231 passed" (without an NVIDIA card "230 passed, 1 skipped")
 ```
 
 To train on an NVIDIA GPU, install the CUDA build of PyTorch (see "GPU setup"
