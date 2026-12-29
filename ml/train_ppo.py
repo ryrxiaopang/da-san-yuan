@@ -81,6 +81,20 @@ def gae(rows, values, returns, lam):
     return out
 
 
+def scale_advantage(advantage, normalize=False, cap=0.0):
+    """Optional clean-up of a batch of advantages before learning from them.
+    normalize: shift and scale to average 0 and spread (standard deviation) 1, so that --kl-weight and
+               --entropy-weight mean the same whether this batch had big or small hands.
+    cap:       pull advantages beyond this many standard deviations back to that limit, so that a few
+               very big hands (or very unlucky ones) can't decide the whole lesson. 0 = off."""
+    mean, spread = advantage.mean(), advantage.std().clamp(min=1e-6)
+    if cap:
+        advantage = advantage.clamp(mean - cap * spread, mean + cap * spread)
+    if normalize:
+        advantage = (advantage - advantage.mean()) / advantage.std().clamp(min=1e-6)
+    return advantage
+
+
 def clipped_objective(new_log_prob, old_log_prob, advantage, clip):
     """PPO's score per discard (higher = better). Taking the smaller of the two means a change
     beyond the clip range earns nothing extra, but undoing a bad change always counts."""
@@ -109,7 +123,7 @@ def ppo_update(model, clone, optimizer, rows, advantage, temperature, epochs=3, 
     old_all = all_log_probs(model, rows, temperature)         # the network that played these hands
     old = old_all.gather(1, chosen)[:, 0]
     clone_all = all_log_probs(clone, rows, temperature)
-    steps = 0
+    steps, grad = 0, 0.0
     for epoch in range(1, epochs + 1):
         for pick in torch.randperm(n, device=old.device).split(minibatch):
             log_probs = F.log_softmax(choice_scores(model, some_rows(rows, pick)) / temperature, dim=1)
@@ -120,7 +134,7 @@ def ppo_update(model, clone, optimizer, rows, advantage, temperature, epochs=3, 
             loss = -objective + kl_weight * kl_clone - entropy_weight * entropy
             optimizer.zero_grad()
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            grad += torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0).item()     # size before clipping
             optimizer.step()
             steps += 1
         # How far has it moved from the network that played? Too far = stop using this batch.
@@ -131,7 +145,7 @@ def ppo_update(model, clone, optimizer, rows, advantage, temperature, epochs=3, 
     ratio = (now.gather(1, chosen)[:, 0] - old).exp()
     kl, unsure = (now.exp() * (now - clone_all)).sum(1), -(now.exp() * now).sum(1)
     changed = (now.argmax(1) != clone_all.argmax(1)).float()
-    stats = {"epochs": epoch, "steps": steps, "kl_old": kl_old,
+    stats = {"epochs": epoch, "steps": steps, "kl_old": kl_old, "grad": grad / steps,
              "clipped": ((ratio - 1).abs() > clip).float().mean().item(),
              "kl": kl.mean().item(), "entropy": unsure.mean().item(), "changed": changed.mean().item()}
     if "rule" in rows and (rows["rule"] >= 0).any():
@@ -145,6 +159,24 @@ def ppo_update(model, clone, optimizer, rows, advantage, temperature, epochs=3, 
                      rule_takes=(rule != PASS_CHOICE).float().mean().item(),
                      unlike_rule=(favourite != rule).float().mean().item())
     return stats
+
+
+def critic_summaries(critic, rows):
+    """What the value head gets to see for every row: the frozen body's summary of the table. The body never
+    changes, so it only has to look once: the guesses and the lesson below both use these summaries."""
+    seen = []
+    hook = critic.value_head.register_forward_pre_hook(lambda head, inputs: seen.append(inputs[0]))
+    critic_values(critic, rows)
+    hook.remove()
+    return torch.cat(seen)
+
+
+def train_value_head(head, optimizer, summaries, returns, minibatch=8192):
+    """The same lesson as train_critic, but from ready-made summaries (much faster)."""
+    for pick in torch.randperm(len(returns), device=returns.device).split(minibatch):
+        optimizer.zero_grad()
+        F.mse_loss(head(summaries[pick])[:, 0], returns[pick]).backward()
+        optimizer.step()
 
 
 def train_critic(clone, optimizer, rows, returns, minibatch=8192):
@@ -202,6 +234,9 @@ def main(argv=None):
     ap.add_argument("--clip", type=float, default=0.2)
     ap.add_argument("--target-kl", type=float, default=0.01)
     ap.add_argument("--entropy-weight", type=float, default=0.0)
+    ap.add_argument("--normalize-advantage", action="store_true", help="scale every batch of advantages to spread 1")
+    ap.add_argument("--advantage-cap", type=float, default=0.0,
+                    help="limit advantages to this many standard deviations from the average (0 = no limit)")
     ap.add_argument("--kl-weight", type=float, default=0.02, help="safety rope to the clone")
     ap.add_argument("--opponents", default="", help="rule-based bots that also sit at the training "
                     "table, e.g. balanced,hightai,defensive (default: only self-play)")
@@ -313,14 +348,18 @@ def main(argv=None):
         if args.baseline == "deal":
             advantage = returns - same_deal_baseline(chips, args.repeats)[rows["game"], rows["seat"]] / VALUE_SCALE
         else:
-            values = critic_values(critic, rows)
+            summaries = critic_summaries(critic, rows)
+            with torch.no_grad():
+                values = critic.value_head(summaries)[:, 0]
             advantage = gae(rows, values, returns, args.gae_lambda)
             if claims and args.claim_lambda != args.gae_lambda:
                 advantage = torch.where(rows["rule"] >= 0, gae(rows, values, returns, args.claim_lambda), advantage)
-            train_critic(critic, critic_optimizer, rows, returns)    # after its guesses were used
+            train_value_head(critic.value_head, critic_optimizer, summaries, returns)    # after its guesses were used
+        spread = advantage.std().item()
+        advantage = scale_advantage(advantage, args.normalize_advantage, args.advantage_cap)
         stats = ppo_update(model, clone, optimizer, rows, advantage, args.temperature, args.epochs,
                            args.minibatch, args.clip, args.target_kl, args.kl_weight, args.entropy_weight)
-        note(iteration=iteration, seconds=time.time() - start, **stats)
+        note(iteration=iteration, seconds=time.time() - start, advantage_spread=spread, **stats)
         if iteration % 10 == 0 or iteration <= 3:
             print(f"iter {iteration:4d}  play {play_time:4.1f}s  all {time.time() - start:4.1f}s  "
                   f"steps {stats['steps']:3d}  moved {stats['kl_old']:.5f}  clipped {stats['clipped']:.2%}  "

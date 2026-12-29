@@ -9,8 +9,9 @@ from ml.decisions import KONG_CHOICE, PASS_CHOICE, PONG_CHOICE
 from ml.encode import NUM_PLANES
 from ml.model import build_model
 from ml.packed import unpack_states
-from ml.train_ppo import all_log_probs, clipped_objective, gae, main, ppo_update, train_critic
-from ml.train_reinforce import SelfPlay, reinforce_step
+from ml.train_ppo import all_log_probs, clipped_objective, gae, main, ppo_update, scale_advantage, train_critic
+from ml.train_ppo import critic_summaries, train_value_head
+from ml.train_reinforce import critic_values, SelfPlay, reinforce_step
 
 
 def small_network(claim_head=False):
@@ -164,6 +165,17 @@ def test_choose_seats_keeps_two_network_seats():
     assert choose_seats(10, [], 0.5, random.Random(0)) == {}               # no opponents: self-play only
 
 
+def test_scale_advantage():
+    raw = torch.tensor([0.0, 1.0, -1.0, 0.5, -0.5] * 20 + [30.0])
+    assert torch.equal(scale_advantage(raw), raw)                          # both options off: nothing changes
+    scaled = scale_advantage(raw, normalize=True)
+    assert abs(scaled.mean()) < 1e-5 and abs(scaled.std() - 1) < 1e-5
+    assert torch.equal(scaled.argsort(stable=True), raw.argsort(stable=True))      # same order as before
+    capped = scale_advantage(raw, cap=3.0)
+    assert torch.equal(capped[:-1], raw[:-1])                              # normal hands are untouched
+    assert torch.isclose(capped[-1], raw.mean() + 3 * raw.std())           # the freak hand is pulled in
+
+
 # ------------------------------------------------------------ pongs and kongs
 @pytest.fixture(scope="module")
 def played_claims():
@@ -231,3 +243,17 @@ def test_only_claims_leaves_the_discards_exactly_as_they_were(tmp_path):
     assert moved and all(name.startswith("claim_head.") for name in moved) and saved["claim_head"]
     with pytest.raises(SystemExit):                                         # nothing to train without a claim head
         main(["--init", save_small_network(tmp_path / "old.pt"), "--only-claims", "--out", str(tmp_path / "x.pt")])
+
+
+def test_training_the_value_head_from_summaries_is_the_same_lesson(played):
+    rows, chips = played
+    returns = chips[rows["game"], rows["seat"]] / 16
+    slow, fast = small_network(), small_network()
+    summaries = critic_summaries(fast, rows)
+    assert torch.allclose(fast.value_head(summaries)[:, 0], critic_values(slow, rows), atol=1e-6)
+    for network, lesson in ((slow, lambda o: train_critic(slow, o, rows, returns, minibatch=32)),
+                            (fast, lambda o: train_value_head(fast.value_head, o, summaries, returns, minibatch=32))):
+        torch.manual_seed(0)                                               # the same minibatches
+        lesson(torch.optim.Adam(network.value_head.parameters(), lr=1e-3))
+    for a, b in zip(slow.value_head.parameters(), fast.value_head.parameters()):
+        assert torch.allclose(a, b, atol=1e-5)

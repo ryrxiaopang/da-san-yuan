@@ -44,6 +44,7 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 | PPO with a weaker pull toward the clone (KL weight 0.005) | Done: +0.39 to +0.47 vs GreedyBot, beats the first PPO bots (see below) |
 | PPO from the balanced-bot clone, new scoring | Done: beats the balanced bot by +0.43 to +0.47 over 3 seeds (see below) |
 | PPO training resumes after a power cut | Done: `--resume` |
+| PPO tuning (KL penalty, exploration, reward scaling) and round 3 | Done: no big win from settings; 300 more rounds give +0.12 to +0.16 vs the round 2 bot (see below) |
 | PPO round 2: carry on from the round 1 bots, with style bots at the table or self-play only | Done: a small gain (+0.09 to +0.22 vs round 1); self-play only is the best bot (see below) |
 
 ### Winter Week 2 (from 2026-12-14): fair evaluation, and a critic for RL
@@ -66,6 +67,66 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 | Save the work on a branch + PR, update docs for teammates | Done: branch `week1-clone` |
 
 ## Log
+
+### 2026-12-29: PPO round 3: the tuned settings confirmed, a new best bot (branch `ppo-tuning`)
+
+**Runs.** 300 more rounds from the best bot (`r2_selfplay_s0.pt`), self-play only. Three seeds with the best pair of the
+tuning (KL weight 0, temperature 8) and one control run with the old settings (KL weight 0.005, temperature 5). All runs
+were healthy, about 55 minutes each.
+
+**Final scores** (chips per hand; the first two columns are 100,000 deals with a margin of ±0.05, on deals never used before;
+the others 10,000 deals with a margin of ±0.16 to ±0.24):
+
+| Network | 3 of the bot it started from | 3 of the control run | 3 balanced | mixed table | 3 defensive | 3 GreedyBots | 3 hightai |
+|---|---|---|---|---|---|---|---|
+| New settings, `r3_s0` | +0.126 | +0.043 | +0.714 | +1.668 | +1.611 | +1.610 | +2.925 |
+| New settings, `r3_s1` | +0.118 | +0.057 | +0.701 | +1.741 | +1.680 | +1.640 | +3.072 |
+| **New settings, `r3_s2`** | **+0.163** | −0.002 | +0.652 | +1.725 | +1.594 | +1.575 | +3.056 |
+| Old settings, `r3_old` | +0.086 | | +0.747 | +1.692 | +1.674 | +1.613 | +2.991 |
+
+**What this shows**
+- **All four bots beat the bot they started from**, by about 0.09 to 0.16 chips per hand. PPO still improves on discards.
+- **Most of that comes from training longer, not from the new settings.** The new settings lead the old ones by 0.03 to 0.05
+  on average, one of the three direct matches is level, and there is only one control run. So: not worse, perhaps
+  slightly better. The +0.078 of the tuning was partly luck.
+- **Against the balanced bot nothing changed that these tests can see** (+0.65 to +0.75, was +0.69).
+- Best bot now: `runs/r3_s2.pt`, picked by the match against the starting bot. The three seeds are nearly equal.
+
+**Decision:** use KL weight 0 and temperature 8 from now on. The gains per round are getting small, so the next step is letting
+the network decide pongs and kongs.
+
+### 2026-12-29: Tuning PPO on discards: KL penalty, exploration, reward scaling (branch `ppo-tuning`)
+
+**Question:** round 2 gained little (+0.09 to +0.22). Are the settings holding PPO back?
+
+**New options in `ml/train_ppo.py`:** `--normalize-advantage` (divide each batch's advantages by their spread) and
+`--advantage-cap 3` (one freak hand cannot count for more than 3 spreads). The history file now also has the size of the
+gradient and the spread of the advantages. The critic learns from ready-made summaries, because its body never changes:
+the same lesson (tested), but 0.1 s a round instead of 4 s.
+
+**How it was compared:** every run starts from `bppo_s0.pt` with seed 13, plays 200 rounds, and changes one thing. Then
+it plays 100,000 deals (from deal 7,000,000, kept for choosing settings) against `r2_selfplay_s0_200.pt`, which is
+today's settings at the same point: KL weight 0.005, temperature 5, no entropy bonus.
+
+| Change | Chips per hand vs today's settings | 95% CI |
+|---|---|---|
+| KL weight 0 and temperature 8 | **+0.078** | +0.026 to +0.129 |
+| normalized advantages, cap 3 | +0.047 | +0.002 to +0.093 |
+| KL weight 0 | +0.044 | −0.005 to +0.094 |
+| temperature 8 | +0.043 | +0.001 to +0.085 |
+| entropy bonus 0.01 | +0.030 | −0.013 to +0.072 |
+| KL weight 0, temperature 8, normalized, cap 3 | +0.014 | −0.037 to +0.065 |
+| learning rate 1.5e-4 (3 times higher) | +0.009 | −0.035 to +0.053 |
+| 2,048 different deals a round (was 256, each played 8 times) | +0.006 | −0.035 to +0.046 |
+| nothing (seed 14 instead of 13) | −0.011 | −0.051 to +0.029 |
+
+**What it says:** no setting makes a big difference, so the settings were not what held PPO back.
+
+**How far to trust it:** the CI covers the luck of the deals, not the luck of the training run, and each row is a single
+run. The best of nine is also partly the luckiest of nine, and adding a change that helped alone made the best pair look
+worse. So the best pair had to prove itself again from another start, with other seeds and on other deals.
+
+Not run: temperature 3 (more exploration was the better direction) and KL weight 0.02 (lost to 0.005 on 2026-12-23).
 
 ### 2026-12-29: The rule-based bots think faster, with the same choices (branch `faster-matches`)
 
