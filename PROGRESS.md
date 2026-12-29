@@ -12,8 +12,9 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 |---|---|
 | The network can answer "pass, pong or kong?" (claim head), in self-play, PPO and at the table | Done: `ml/decisions.py`, `ml/model.py` |
 | Copy a fixed pong/kong rule first, so PPO starts from the level we have (`tools/make_claim_clone.py`) | Code done and tested on tiny data. On hold since 29 Dec: PPO is tuned on discards first (see below) |
+| Try: learn which answers pay, by playing every pong/kong question out both ways (`tools/learn_both_ways.py`) | Tried (29 Dec): as good as the fixed rule, not better. Not part of the plan |
 | Short check run of PPO on discards + claims (60 rounds) | After the copy |
-| Long runs, 3 seeds, then 10,000-deal tests against the parent and against its own fixed-rule version | After the check run |
+| Long runs, 3 seeds, then 100,000-deal tests against the parent and against its own fixed-rule version | After the check run |
 | Control: the same training with the fixed rule | After the long runs |
 
 ### Clone of the balanced bot (from 2026-12-23): a stronger start for RL
@@ -66,6 +67,73 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 | Save the work on a branch + PR, update docs for teammates | Done: branch `week1-clone` |
 
 ## Log
+
+### 2026-12-29: Can the bot find better pongs by trying every answer? Not better than the fixed rule (branch `both-ways`)
+
+**Result.** No. What the network learned this way is as good as the balanced bot's pong/kong rule, but not better. So this
+step does not go into the training plan. It also showed something useful: the rule we start from is already hard to beat.
+
+**The idea.** PPO learns slowly which pongs pay. A pong/kong question comes up only about 5 times per hand. And PPO
+compares hands where the bot happened to pong with *other* hands where it passed, so most of the difference is luck. But
+hands are played so much faster now (entries below) that we can simply try every answer:
+1. *Play.* The network plays against itself. Every pong/kong question is also played to the end with the other answers:
+   the same wall, the same moves up to that question, then the other answer.
+2. *Learn.* The claim head learns to guess how many chips each answer brings, from what the player could see. Its best
+   guess is its new answer. The rest of the network is frozen, so the discards stay exactly the same.
+3. *Once more* with the new answers, then a match against the network it started from.
+
+**Tried with the round 2 bot** (`r2_selfplay_s0` with a quick copy of the balanced rule; 40,000 hands, 195,834
+questions). To measure what it learned, I let it learn from 7/8 of the hands and looked at the other 1/8, eight times:
+
+| Its answers, compared with the balanced bot's rule | Chips per question |
+|---|---|
+| The copy of the rule it starts from (same answer on 92%) | −0.05 ± 0.04 |
+| After learning from 1/8 of the hands | −0.06 ± 0.05 |
+| After 1/4 | −0.05 ± 0.05 |
+| After 1/2 | −0.03 ± 0.05 |
+| After all of them | **−0.01 ± 0.05** |
+
+- A match over 10,000 deals says the same: +0.01 chips per hand (−0.08 to +0.11) against the copy it started from.
+- It answers 17% of the questions differently than the rule. There it expected to gain 1.5 chips each time, and gained
+  nothing. So most of its exceptions are luck that it took for a pattern.
+- More hands help, but slowly: each doubling adds about 0.02 chips per question. With 200,000 hands (about 35 minutes on
+  the graphics card) it might get 0.04 above the rule. PPO gains more than that in the same time.
+
+**How good is the rule?** For the same questions, what taking the tile brought compared with passing:
+
+| | Times per 100 hands | Chips |
+|---|---|---|
+| **The rule pongs** | 258 | **+2.5 ± 0.2** |
+| a dragon, my own wind or the round wind | 66 | +3.7 ± 0.4 |
+| a suit tile, and my hand is already open | 54 | +4.3 ± 0.4 |
+| a suit tile, and my hand is still closed | 115 | +0.8 ± 0.2 |
+| **The rule passes** | 194 | **−3.6 ± 0.2** |
+| a dragon, my own wind or the round wind | 18 | −0.8 ± 0.6 |
+| a suit tile, and my hand is already open | 23 | −0.8 ± 0.5 |
+| a suit tile, and my hand is still closed | 134 | −4.6 ± 0.3 |
+| **The rule declares a kong of its own** | 25 | **+0.8 ± 0.6** |
+| **The rule doesn't** | 21 | **−3.2 ± 1.2** |
+| **Kong when I hold three and somebody throws the fourth** (the rule never does) | 30 | **−1.6 ± 0.5** |
+
+I also split them by tiles left, steps away from ready, and who threw the tile: more than 100 groups, and the rule
+isn't clearly wrong in any of them. So don't expect much from learned pongs and kongs *alone*. What PPO can still find is how
+pongs and discards work best together.
+
+**Lesson: made-up results were too rosy.** To choose the way of learning, I first took 92,572 real questions and made up
+what each answer is worth, plus as much luck as in real hands. There this way of learning won (of 14), with +0.15 chips
+per question over the rule. The real worth is much harder to see. So the choice between ways of learning was fine to make
+like that, but not the forecast of the gain.
+
+**What the code is still good for** (`ml/both_ways.py`, `tools/learn_both_ways.py`): a last polish after PPO, if the tests
+show that a bot's own pongs are worse than the fixed rule. And the learned scores are chips, so the learning platform
+could show them: "pong: about 2 chips better than passing".
+
+**Checked**
+- Every answer gets exactly the chips that the real game brings. The test compares them with the slow way of
+  `tools/analyze_claims.py`, which copies the game at every question and plays each copy on (`ml/test_both_ways.py`).
+- With made-up results the head learns which answers pay, and only its own weights change. If other hands say the
+  opposite, it goes back to its old answers.
+- All 198 tests pass.
 
 ### 2026-12-29: The rule-based bots think faster, with the same choices (branch `faster-matches`)
 
