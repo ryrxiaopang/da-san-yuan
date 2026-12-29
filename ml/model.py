@@ -272,6 +272,17 @@ class SuitGridResNet(nn.Module):
         self.claim_head = _claim_head(channels + channels + 256 + 4) if claim_head else None
         self.chow_head = _chow_head(3 * channels + channels + 256) if chow_head else None
 
+    # The type of number the body calculates with. None = the normal 32-bit numbers. With --short-numbers, ml/train_ppo.py
+    # switches to 16-bit numbers while it learns, because a graphics card is much faster with those.
+    body_type = None
+
+    def body(self, state):
+        """What the network knows about the table: [batch, channels, 4, 9]. The heads get normal numbers again."""
+        grid = to_suit_grid(state)
+        with torch.autocast(grid.device.type, self.body_type, enabled=self.body_type is not None):
+            x = self.blocks(F.relu(self.stem(grid)))
+        return x.float()
+
     def forward(self, state, legal_mask):
         return self.forward_with_value(state, legal_mask, want_value=False)[0]
 
@@ -282,7 +293,7 @@ class SuitGridResNet(nn.Module):
         tile, giver: [batch] the tile on offer and who offers it (not used when a tile must be thrown)."""
         if self.claim_head is None:
             raise ValueError("this network has no claim head (build it with claim_head=True)")
-        x = self.blocks(F.relu(self.stem(to_suit_grid(state))))
+        x = self.body(state)
         hand = self.global_head[:-1](x)                             # the discard head's summary: [batch, 256]
         discards = from_suit_grid(self.tile_head(x)).squeeze(1) + self.global_head[-1](hand)
         columns = from_suit_grid(x)                                 # [batch, channels, 34]
@@ -300,7 +311,7 @@ class SuitGridResNet(nn.Module):
         return torch.cat(scores, dim=1).masked_fill(~allowed, -1e9)
 
     def forward_with_value(self, state, legal_mask, want_value=True):
-        x = self.blocks(F.relu(self.stem(to_suit_grid(state))))
+        x = self.body(state)
         per_tile = from_suit_grid(self.tile_head(x)).squeeze(1)    # [batch, 34]
         logits = per_tile + self.global_head(x)
         # Value: average each feature map over the 34 real tile spots (a summary

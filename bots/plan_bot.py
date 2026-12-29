@@ -168,14 +168,19 @@ class PlanBot:
         hand, then the lowest tile number."""
         return self._best_discard(counts_of(view.hand), view.my_melds, view)[1]
 
-    def _best_discard(self, counts, melds, view):
-        """Returns (value of the hand after the best discard, the tile)."""
+    def _values_after_discard(self, counts, melds, view):
+        """{tile: value of the hand after throwing it} for every tile in the hand."""
         after = {}
         for tile in range(NUM_TILE_TYPES):
             if counts[tile] > 0:
                 counts[tile] -= 1
                 after[tile] = self.best_value(counts, melds, view)
                 counts[tile] += 1
+        return after
+
+    def _best_discard(self, counts, melds, view):
+        """Returns (value of the hand after the best discard, the tile)."""
+        after = self._values_after_discard(counts, melds, view)
         best = max(after.values())
         tied = [t for t, v in after.items() if v == best]
         if len(tied) == 1:
@@ -262,7 +267,7 @@ class PlanBot:
         if Action("pong") in view.legal:
             left = list(counts)
             left[tile] -= 2
-            if self._best_discard(left, view.my_melds + [Meld("pong", tile)], view)[0] > now:
+            if max(self._values_after_discard(left, view.my_melds + [Meld("pong", tile)], view).values()) > now:
                 return Action("pong")
         if self.chows:
             gains = {action: gain for action, gain in self.chow_gains(view).items() if gain > self.chow_margin}
@@ -280,8 +285,8 @@ class PlanBot:
                 for t in (action.tile, action.tile + 1, action.tile + 2):
                     if t != view.offer_tile:
                         left[t] -= 1
-                after = self._best_discard(left, view.my_melds + [Meld("chow", action.tile)], view)[0]
-                gains[action] = after - now
+                after = self._values_after_discard(left, view.my_melds + [Meld("chow", action.tile)], view)
+                gains[action] = max(after.values()) - now
         return gains
 
     # ------------------------------------------------------------------ is this win big enough?

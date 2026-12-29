@@ -252,6 +252,22 @@ def test_surprise_answers_are_played_but_the_rule_is_still_noted():
     assert rows["masks"][ask].gather(1, rows["rule"][ask][:, None]).all()
 
 
+def test_the_rules_answers_can_be_left_out_in_most_hands():
+    """rule_every only changes what the rows say about the fixed rule. The hands, questions and answers stay the same."""
+    model, results = tiny_network(claim_head=True), []
+    for every in (1, 3):
+        torch.manual_seed(0)                                                       # the same dice
+        results.append(play(model, claims="network", claim_rule="balanced", rule_every=every))
+    (full, chips), (some, same_chips) = results
+    assert torch.equal(chips, same_chips)
+    assert all(torch.equal(full[name], some[name]) for name in full if name != "rule")
+    has_rule = full["game"] % 3 == 0                                               # hands 0 and 3 of the four
+    assert torch.equal(some["rule"], torch.where(has_rule, full["rule"], -1))
+    assert (some["rule"] >= 0).any() and ((full["rule"] >= 0) & ~has_rule).any()
+    with pytest.raises(ValueError):                                                # to copy the rule, all its answers are needed
+        play(model, claims="rule", rule_every=3)
+
+
 @pytest.mark.parametrize("heads", [{}, {"claim_head": True}])
 def test_training_games_match_games_at_the_table(tmp_path, heads):
     """Self-play with almost no randomness must play the same hands as 4 NetworkBots at the table:

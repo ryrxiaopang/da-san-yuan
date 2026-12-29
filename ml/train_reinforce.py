@@ -92,9 +92,11 @@ class SelfPlay:
         self.tables = Tables(workers)
 
     def play(self, model, deals, repeats, temperature, device, seats=None, claims=None, claim_rule="greedy",
-             surprise=0.0, chows=None, chow_rule="never"):
-        """Returns one row per answer of the network: states (packed), masks, actions, game, seat;
+             surprise=0.0, chows=None, chow_rule="never", rule_every=1):
+        """Returns one row per answer of the network: states (packed), masks, actions, log_prob, sure, game, seat;
         and chips [deals * repeats, 4]. Game number = deal index * repeats + repeat.
+        log_prob: the logarithm of how likely the network was to pick this answer. sure: how likely it was to pick its
+        favourite, from 0 to 1. (Both are left out if it copies a rule.)
         seats: optional {game number: 4 names} to put opponent bots in some seats: "net" or a bot's
         name. Rows only come from the network's seats.
 
@@ -114,17 +116,23 @@ class SelfPlay:
         With claims "rule" and "network", masks and actions cover the choices of ml/decisions.py (37, or
         40 with chows), and the rows also have tile, giver, and rule: what the fixed rules would answer
         (-1 for a discard). With chows="rule" that is the answer to copy: the network's own favourite if that
-        is a pong or a kong, otherwise the chow rule's."""
+        is a pong or a kong, otherwise the chow rule's.
+        rule_every: working out what the fixed rules would answer takes a fifth of the playing time. If nobody has
+        to copy them, some of the hands are enough: 9 = every ninth hand. In the other hands rule is always -1."""
         if chows and claims != "network":
             raise ValueError('chows only work with claims="network": it is one question')
+        if rule_every > 1 and "rule" in (claims, chows):
+            raise ValueError("to copy the fixed rule, its answers are needed in every hand")
         chow_bot = CHOW_RULES[chow_rule]
         network = NetSeat(asked=claims is not None, rule=None if chows == "rule" else claim_rule,
                           chows=chows is not None, chow_rule=chow_bot and chow_bot.name)
+        quiet = network._replace(tell_rule=False)
         seats, hands = seats or {}, []
         for d, deal in enumerate(deals):
             for number in range(d * repeats, (d + 1) * repeats):
                 names = seats.get(number) or ["net"] * 4
-                hands.append((number, deal_setup(deal), [network if name == "net" else name for name in names]))
+                player = network if number % rule_every == 0 else quiet
+                hands.append((number, deal_setup(deal), [player if name == "net" else name for name in names]))
         rows = {}
 
         def answer(batch):
@@ -157,6 +165,9 @@ class SelfPlay:
                     favourite = scores.argmax(dim=1)           # its own pong or kong comes before a chow
                     new["rule"] = torch.where((new["rule"] >= 0) & (favourite != PASS_CHOICE), favourite, new["rule"])
                 actions = torch.where(asked, torch.where(keep, copied, random_answer), actions)
+            else:
+                new["log_prob"] = probs.gather(1, actions[:, None])[:, 0].log()
+                new["sure"] = probs.max(dim=1).values
             new["actions"] = actions
             for name, column in new.items():
                 rows.setdefault(name, []).append(column)

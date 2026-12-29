@@ -78,6 +78,156 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 
 ## Log
 
+### 2026-12-30: Learning only where there was something to choose, and other savings (branch `faster-learning`)
+
+**Why.** The bot still gets better with every round. So how good it gets in a night depends on how many hands it can play and learn from. This
+time I looked for work that a round does without needing it.
+
+**What changed**
+- *Skip the answers where the network was almost sure* (new option `--skip-sure 0.99`). When it gives its favourite more than 99%, there was
+  hardly a choice, so a good or bad result teaches almost nothing. In 49,152 stored answers of `claims_s1`, played at temperature 8:
+
+  | How sure was the network? | Share of the answers | Share of what there is to learn |
+  |---|---|---|
+  | up to 80% | 15% | 67.7% |
+  | 80% to 95% | 13% | 25.3% |
+  | 95% to 99% | 12% | 5.9% |
+  | more than 99% | **59%** | **1.2%** |
+
+  ("What there is to learn" = 1 minus the sum of the squared probabilities, which is 0 for a sure answer.) The direct test: with and without the
+  sure answers, a batch pulls the weights in the same direction (alike 0.998, where 1 is exactly the same) and equally hard. Just
+  shuffling the rows differently changes more than that (alike 0.967, see the entry about learning from a batch). A learning step still stands for
+  8,192 answers, but only works on the useful ones.
+- *Note how likely every answer was while playing.* PPO compares the new probability of an answer with the one it had when it was played.
+  Until now that was worked out again afterwards, with an extra trip of the whole batch through the network.
+- *What would the fixed rule say?* Only the log needs that, to show how the network's pongs differ from the rule's. Working it out took a fifth
+  of the workers' time. Now only every ninth hand has it.
+- *Play with 32-bit numbers, learn with 16-bit numbers.* While playing, the network only gets a few hundred questions at a time, and for so few
+  the 16-bit numbers are slower.
+- *Bigger rounds* (`--deals 512` and half as many rounds, no new code). At the end of a round the last few hands are played in tiny
+  batches, and with bigger rounds that happens half as often. The number of hands and of learning steps stays the same.
+
+**Measured** on the graphics card, seconds per 2,048 hands:
+
+| | Before | Now |
+|---|---|---|
+| Playing | 1.97 | **1.55** |
+| Learning (one pass, critic included) | 1.74 | **0.80** |
+| Together | 3.7 | **2.35** |
+
+- *Playing*, one saving after the other: 1.97 at first, 1.77 with 32-bit numbers, 1.68 with the rule's answer only in every ninth hand, 1.55 with 512
+  deals. 1,024 deals bring nothing more (1.59). With 512 deals the two kinds of numbers are equally fast (1.55 and 1.52).
+- *Learning*: 1.74 at first, 0.97 without the sure answers, 0.80 with 512 deals as well.
+- In real training (`claims2_1`, one pass, 512 deals) a round of 4,096 hands takes 4.0 s. The three long runs `claims_s0` to `_s2` needed 13.5 s for
+  2,048 hands, with three passes and the older code. So the same time now gives **almost 7 times as many hands**.
+
+**Checked**
+- New tests: the noted probabilities are right and give the same lesson; skipped answers have no influence, however good or bad they look;
+  without the rule's answers the hands stay the same, and the log only compares where it knows them.
+- The test for carrying on after a power cut found a mistake in my first version: loading the second copy of the network used up some random
+  numbers, so a run that was cut off went on with other hands.
+
+**How to check:** `python -m pytest ml -q`
+
+### 2026-12-29: The processor and the graphics card work at the same time (branch `faster-learning`)
+
+**Why.** While hands are played side by side (`ml/tables.py`), the work goes back and forth: the worker processes play until every hand has a
+question for the network, then the graphics card answers them all. Until now they took turns, so one of them was always waiting.
+
+**What changed.** Every worker now has two groups of hands. While one group waits for its answers, the worker plays on with the other one.
+Nothing else is different, neither for the training nor for the matches.
+
+**Measured** on the graphics card with 14 workers and the network `claims_s1`, each way twice:
+
+| | Hands in one go | With two groups |
+|---|---|---|
+| The 2,048 hands of a training round | 2.1 s | **1.6 s** |
+| A match of 3,000 deals | 12.7 s | **8.9 s** |
+
+(Before the change in the next entry, the hands of a round took about 3.5 seconds.) With `--short-numbers` the playing takes 1.8 instead of 2.1
+seconds. For small batches the 16-bit numbers don't help, they are for the learning.
+
+**Checked**
+- With 14 workers on the graphics card, 11,997 of 12,000 match hands ended exactly as before. The other three are ties: the graphics card rounds a
+  little differently if other questions are in the same batch, so when two answers score almost the same, it can pick the other one.
+- On the processor every hand is the same as when the hands are played one after another (`ml/test_tables.py`). That test also found a mistake in
+  my first version: at a table without any network, half of the hands were not played.
+
+**How to check:** `python -m pytest ml/test_tables.py -q`
+
+### 2026-12-29: Playing a hand takes a third less time (branch `faster-learning`)
+
+**Why.** With the faster learning step (next entry), playing the hands is half of a training round. Most of that time goes into
+ordinary Python: which moves are legal, what a player sees, what the fixed rules would do. A profile (a list of where the time goes)
+showed that a good part of it was not needed.
+
+**What changed.** The games stay exactly the same, there is only less to calculate:
+- *Is this hand a win?* (`engine/scoring.py`) No set mixes two suits. So first count the tiles of every suit: each one must have 0, 3, 6 ...
+  tiles, and the one with the pair 2, 5, 8 ... Most hands fail that quick look, and don't have to be split into sets.
+- *Is this move legal?* (`engine/game.py`) The list of legal moves was worked out twice for every move: once for the player's view, and
+  again when the move was made. Now `apply()` takes the list from the view, if you give it.
+- *Is this pong worth it?* (`bots/plan_bot.py`) The balanced bot also worked out which of two equally good tiles it would throw
+  after the pong. It only needs to know how good the hand is.
+- *The input grid* (`ml/encode.py`): a shorter way to write "I have 1, 2, 3, 4 copies of this tile".
+
+**Measured** with recorded answers, so without the network: 9.7 milliseconds per hand before, 6.5 after (average of three runs each).
+Matches get faster too, because they use the same code.
+
+**Checked**
+- 6,000 mixed hands (networks with and without chows, and all rule-based bots) with the old and the new code: every question to a
+  network and every result is the same.
+- New test: the quick look at the suits never misses a win. 5,000 random hands, half of them just miss, against a search that
+  tries every split. With a mistake made on purpose the test fails.
+- New test: a game goes on exactly the same if the legal moves are handed over, and an illegal move is still refused.
+
+**How to check:** `python -m pytest engine bots ml -q`
+
+### 2026-12-29: Learning from a batch takes a third of the time (branch `faster-learning`)
+
+**Why.** One round of training takes 13.5 seconds: about 3.5 for playing 2,048 hands and 10 for learning from them. Since the
+playing got faster, the graphics card is what we wait for. More rounds are what makes the bot better, so faster rounds
+mean a better bot after the same night.
+
+**What changed** (`ml/train_ppo.py`, `ml/model.py`)
+- *Measure less.* After every pass over the hands, the training asked the network about all 104,000 answers again, only to
+  see how far it had moved (for the log and for the `--target-kl` brake). Now it asks about 35,000 of them, spread evenly
+  over the hands.
+- *Shorter numbers*, with the new option `--short-numbers`. While the network plays and learns, its body calculates with
+  16-bit numbers instead of 32-bit ones. A graphics card has special units for those. The weights, the heads, the checks
+  and the saved network keep the normal 32-bit numbers, so nothing else has to know about it.
+
+**Measured on the graphics card.** One real batch of 104,179 answers, starting from the end of the run `claims_s1`. "Alike"
+compares how the weights moved with how the old code moves them (1 = exactly the same direction):
+
+| Learning step | Seconds | Alike |
+|---|---|---|
+| Old code | 10.3 | 1 |
+| Measure only a sample | 8.4 | 0.9996 |
+| ... and 16-bit numbers (`float16`) | 4.8 | 0.996 |
+| ... and the numbers of one tile next to each other in memory ("channels last") | **3.5** | 0.996 |
+| The same with the other kind of 16-bit numbers (`bfloat16`) | 3.4 | 0.978 |
+| Old code, but the rows shuffled differently | 10.0 | 0.967 |
+| Old code, but other hands | 10.0 | 0.069 |
+
+- The last two rows show what counts as small. Just shuffling the same rows differently changes the lesson ten times more than the
+  short numbers do, and which hands were dealt changes nearly everything.
+- `bfloat16` is as fast, but it rounds ten times more coarsely. It would pick another favourite tile in 0.33% of the
+  answers, `float16` in 0.035%. So `float16` it is.
+- *Tried, no gain:* Adam's own faster version, letting the graphics card search for the fastest way to calculate a
+  convolution, and writing the 1x3 filters as one big matrix multiplication (105 instead of 62 milliseconds per step).
+
+With the faster playing (the two entries above) a whole round should take less than half of the 13.5 seconds. The next training
+run will show it.
+
+**Checked**
+- Measuring a sample gives exactly the same network as measuring everything (test, on the processor).
+- One step with short numbers moves every part of the network in the same direction (alike > 0.999, test).
+- A stopped run carries on exactly, also with short numbers, and the saved weights are 32-bit (test).
+- 16-bit numbers end at 65,504. If a step ever goes beyond that, PyTorch leaves the step out. The log then stays normal and counts
+  it (`left_out`), so that the queue doesn't stop a healthy run because of one infinite number (test).
+
+**How to check:** `python -m pytest ml/test_ppo.py -q`. In a training run, look at "all ... s" in the log.
+
 ### 2026-12-29: The test of the side-by-side hands now covers kongs (branch `learn-chow`)
 
 `ml/test_tables.py` checks that hands played side by side are exactly the hands played one after another. It uses tiny

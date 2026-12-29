@@ -111,6 +111,10 @@ def is_winning_shape(counts, n_melds):
         return False
     if is_thirteen_orphans(counts, n_melds):
         return True
+    # No set mixes two suits. So every suit (and the honours) must hold 0, 3, 6 ... tiles, and the one with the pair
+    # 2, 5, 8 ... Most hands fail here, and this is much quicker than trying to split them.
+    if sorted(sum(counts[first:first + 9]) % 3 for first in (0, 9, 18, 27)) != [0, 0, 0, 2]:
+        return False
     for pair in range(NUM_TILE_TYPES):
         if counts[pair] >= 2:
             rest = list(counts)
