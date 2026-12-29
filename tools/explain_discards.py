@@ -21,28 +21,30 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from bots.greedy_bot import GreedyBot                      # noqa: E402
-from engine.game import Action, Game                       # noqa: E402
+from engine.game import Game                               # noqa: E402
 from engine.tiles import hand_name, parse_tiles, tile_name  # noqa: E402
 from ml.discard_values import discard_values               # noqa: E402
 from ml.model import load_model                            # noqa: E402
-from ml.playouts import favourite_tiles, next_discard      # noqa: E402
+from ml.playouts import play_to_the_end                    # noqa: E402
 from tools.evaluate import deal_setup                      # noqa: E402
 
 PLAYERS = ["you", "next", "opposite", "previous"]
+# What the margins don't cover (measured with tools/check_discard_values.py, see PROGRESS.md, 2026-12-29)
+ABOUT_MARGINS = ("The +/- only covers luck. The imagined hands aren't perfect either, so the chips can be about half a chip "
+                 "further off (late in a hand 1 chip), about the same for every discard. Trust the gaps more than the chips.")
 
 
 def find_position(network, deal, seat, turn):
     """Let the bot play a deal in all 4 seats. Returns the PlayerView of `seat` when it is about to
     make its `turn`-th discard, or None if the hand ends before that."""
-    game, rules = Game(**deal_setup(deal)), GreedyBot()
-    while (view := next_discard(game, rules)) is not None:
+    views = []
+
+    def remember(game, view):
         if view.seat == seat:
-            turn -= 1
-            if turn == 0:
-                return view
-        game.apply(view.seat, Action("discard", favourite_tiles(network, [view])[0]))
-    return None
+            views.append(view)
+
+    play_to_the_end([Game(**deal_setup(deal))], network, at_discard=remember)
+    return views[turn - 1] if len(views) >= turn else None
 
 
 def show_position(view):
@@ -68,8 +70,7 @@ def table_of(values):
         gap = "best" if v.verdict == "best" else f"-{v.gap:.2f} +/- {v.gap_margin:.2f}" + ("" if v.verdict == "clearly worse" else " ?")
         lines.append(f"{tile_name(v.tile):4s}{'*' if v.favourite else ' '} {v.chips:+6.2f} +/- {v.margin:.2f}   {gap:18s} "
                      f"{v.win_rate:5.0%}  {v.deal_in_rate:6.0%}  {v.paid_rate:8.0%}  {v.win_tai:8.1f}  {v.shanten:7d}  {v.useful:6d}  {v.worlds:6d}")
-    lines.append("* = what the bot throws    ? = too close to call: the gap could be luck")
-    return lines
+    return lines + ["* = what the bot throws    ? = too close to call: the gap could be luck", ABOUT_MARGINS]
 
 
 def main_reason(value, best):
@@ -116,6 +117,7 @@ def as_json(view, values):
     return {
         "hand": [tile_name(t) for t in view.hand],
         "wall_left": view.wall_left,
+        "about_margins": ABOUT_MARGINS,
         "discards": [dict(dataclasses.asdict(v), tile=tile_name(v.tile), why=why(v, values[0])) for v in values],
     }
 

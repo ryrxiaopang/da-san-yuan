@@ -30,13 +30,12 @@ import time
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from bots.greedy_bot import GreedyBot                      # noqa: E402
-from engine.game import Action, Game                       # noqa: E402
+from engine.game import Game                               # noqa: E402
 from engine.imagine import unseen_tiles                    # noqa: E402
 from engine.tiles import NUM_TILE_TYPES                    # noqa: E402
 from ml.model import build_model, load_model               # noqa: E402
 from ml.packed import pack_states, unpack_states           # noqa: E402
-from ml.playouts import favourite_tiles, likes_short_numbers, next_discard  # noqa: E402
+from ml.playouts import likes_short_numbers, play_to_the_end  # noqa: E402
 from ml.read_hands import READER_PLANES, SCALE, opponents_chairs, reader_chances, reader_input  # noqa: E402
 from tools.evaluate import deal_setup                      # noqa: E402
 
@@ -65,19 +64,17 @@ def collect(job):
     """Play some hands with the bot in all 4 seats and keep a random share of the positions."""
     bot_path, first_deal, hands, keep = job
     torch.set_num_threads(1)
-    network, rules = load_model(bot_path), GreedyBot()
+    network = load_model(bot_path)
     chooser = torch.Generator().manual_seed(first_deal)
     rows = []
+
+    def keep_some(game, view):
+        if torch.rand(1, generator=chooser).item() < keep:
+            rows.append(examples_from(game, view))
+
     for start in range(first_deal, first_deal + hands, SIDE_BY_SIDE):
         games = [Game(**deal_setup(deal)) for deal in range(start, min(start + SIDE_BY_SIDE, first_deal + hands))]
-        waiting = [(game, next_discard(game, rules)) for game in games]
-        while waiting := [(game, view) for game, view in waiting if view is not None]:
-            for (game, view), chance in zip(waiting, torch.rand(len(waiting), generator=chooser).tolist()):
-                if chance < keep:
-                    rows.append(examples_from(game, view))
-            for (game, view), tile in zip(waiting, favourite_tiles(network, [view for _, view in waiting])):
-                game.apply(view.seat, Action("discard", tile))
-            waiting = [(game, next_discard(game, rules)) for game, _ in waiting]
+        play_to_the_end(games, network, at_discard=keep_some)
     return [torch.cat(column) for column in zip(*rows)]
 
 

@@ -22,7 +22,9 @@ tiles never get here.
 
 Margin of error: a hand of mahjong is mostly luck (one hand can be +96 or -64 chips), so even an
 average over 1,000 worlds isn't exact. "95% margin" = if we could try endlessly many worlds, the
-answer would be no further away than this in 95 out of 100 cases.
+answer would be no further away than this in 95 out of 100 cases. The margin only covers luck. The
+imagined hands aren't perfect either: checked against real hands, the values are about 0.3 chips too
+high, about the same for every discard. The gaps between the discards have the right size.
 
 Fair comparison: every discard is tried in the SAME worlds. A lucky wall is then lucky for all of
 them, so the gap between two discards is known better than each value on its own.

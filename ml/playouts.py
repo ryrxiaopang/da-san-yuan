@@ -1,15 +1,16 @@
 """
 Play many hands to the end, side by side, with one network in all 4 seats.
 
-    play_to_the_end(games, network)          # games: a list of running Game objects
+    play_to_the_end(games, network)                   # games: a list of running Game objects
+    play_to_the_end(games, network, at_discard=look)  # and call look(game, view) before every discard
 
 A network needs about as long for one grid as for a hundred, so all hands go on at the same time and the
 network chooses all their discards at once.
 
 Everybody plays like NetworkBot at the table: the network throws its favourite tile; wins, kongs and
-pongs follow GreedyBot's fixed rules, and nobody chows. If the bot learns to decide more than its
-discards, next_discard() below is the place to change. (ml/test_playouts.py checks that a hand goes
-exactly like it does with 4 NetworkBots.)
+pongs follow GreedyBot's fixed rules, and nobody chows. (ml/test_playouts.py checks that a hand goes
+exactly like it does with 4 NetworkBots.) If the bot learns to decide more than its discards, change
+fixed_rules() and next_discard() below.
 """
 
 from functools import lru_cache
@@ -24,9 +25,20 @@ from engine.view import view_for
 from ml.encode import NUM_PLANES
 
 
+def fixed_rules(network):
+    """The bot that decides wins, kongs and pongs when this network plays: GreedyBot, as in NetworkBot.
+    A newer network may answer pongs and kongs itself (it has a "claim head") or follow another bot's rule.
+    Played by GreedyBot's rules it would be a different bot, and all our numbers would be wrong without
+    anybody noticing. So stop here instead."""
+    if getattr(network, "claim_head", None) is not None or getattr(network, "claim_rule", "greedy") != "greedy":
+        raise NotImplementedError("this network doesn't pong and kong by GreedyBot's rules, and ml/playouts.py "
+                                  "can't play it like that yet")
+    return GreedyBot()
+
+
 def next_discard(game, rules):
     """Play on by the fixed rules (win, kong, pong, pass) until somebody has to throw a tile.
-    Returns what that player sees, or None if the hand is over. rules: a GreedyBot."""
+    Returns what that player sees, or None if the hand is over. rules: from fixed_rules()."""
     while not game.is_over():
         seat = game.to_act()
         view = view_for(game, seat)
@@ -36,12 +48,15 @@ def next_discard(game, rules):
     return None
 
 
-def play_to_the_end(games, network):
-    """Play all these hands until they are over."""
-    rules = GreedyBot()
+def play_to_the_end(games, network, at_discard=None):
+    """Play all these hands until they are over. at_discard: a function that gets (game, view) every time
+    somebody is about to throw a tile. view = what that player sees."""
+    rules = fixed_rules(network)
     waiting = [(game, next_discard(game, rules)) for game in games]
     while waiting := [(game, view) for game, view in waiting if view is not None]:
         for (game, view), tile in zip(waiting, favourite_tiles(network, [view for _, view in waiting])):
+            if at_discard:
+                at_discard(game, view)
             game.apply(view.seat, Action("discard", tile))
         waiting = [(game, next_discard(game, rules)) for game, _ in waiting]
 

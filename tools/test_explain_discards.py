@@ -70,7 +70,7 @@ def test_a_position_can_be_shown_and_saved():
     assert find_position(network, deal=960, seat=2, turn=60) is None
     assert "Your hand:" in show_position(view)[0]
     values = [value("N"), value("5p", gap=1.0, gap_margin=2.0, verdict="too close to call")]
-    assert len(table_of(values)) == 2 + 2 + 1                           # two header lines, two discards, one note
+    assert len(table_of(values)) == 2 + 2 + 2                           # two header lines, two discards, two notes
     saved = json.loads(json.dumps(as_json(view, values)))
     assert saved["discards"][0]["tile"] == "N" and saved["discards"][1]["gap"] == 1.0
     assert saved["discards"][1]["why"] == why(values[1], values[0])

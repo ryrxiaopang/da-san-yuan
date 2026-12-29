@@ -73,8 +73,8 @@ Round 2 (300 more rounds from those bots, 2026-12-28) gained only +0.09 to +0.22
 table did not help: self-play only was at least as good and faster. **Best bot: `runs/r2_selfplay_s0.pt`, +0.69 vs the
 balanced bot.** Checks during training (2,000 deals) are only for spotting broken runs; quote 10,000-deal scores.
 Explaining discards (2026-12-28, for the learning platform): `tools/explain_discards.py` gives every possible discard a
-value in chips, with a margin of error and the reason. Over 400 positions the values are right on average (+0.41 ± 0.68
-chips from the truth).
+value in chips, with a margin of error and the reason. Checked against the real hidden hands on 2,000 positions: the gaps between
+discards have the right size (slope 0.99 ± 0.12), the values themselves are a little too high (+0.31 ± 0.28 chips).
 The old Rust project lives on the `old` branch.
 
 ## Decisions already made
@@ -164,7 +164,11 @@ The old Rust project lives on the `old` branch.
   - The value assumes everybody plays like the bot from here on, and that the opponents' discards mean
     what they mean when the bot throws them. **Train a new reader when the bot changes a lot.**
   - "Clearly worse" = the gap is more than 1.5 times its 95% margin, so it isn't luck (it can still be small).
-    Otherwise say "too close to call".
+    Otherwise say "too close to call". **At least 1,000 worlds for advice:** with fewer, the gaps that look big are partly luck.
+  - Compare discards by their gaps. The value itself can be off by about half a chip (late in a hand 1 chip) on top of its margin,
+    about the same for every discard of the hand.
+  - All of this plays hands with `ml/playouts.py`, which must play exactly like `NetworkBot`. **When the bot learns to decide
+    more than discards (pong/kong, chow), change it there too.** Its test compares the two.
   - `Game.log` / `PlayerView.history` = everything the table has seen, in order (absolute seats). It must
     only ever hold public information.
   - Walls: the reader trains on 700,000,000 up (tests from 750,000,000), example positions and checks use
@@ -255,7 +259,7 @@ One row per discard, from all 4 bots, each from that bot's own point of view.
 | `ml/train_bc.py` | Behavioral cloning. Loads one or more data files (packed onto the GPU), splits by game or uses a separate `--test-data` file, trains `--model mlp/resnet/suitgrid`, saves the best model by test accuracy. Also `--seed` and `--shuffle-labels` (sanity check). Value head: `--value-weight` (both heads together) or `--init clone.pt --value-only` (frozen clone, critic only). |
 | `ml/train_reinforce.py` | REINFORCE self-play. `--init bc_model.pt` starts from the clone, `--init scratch` from random weights. Writes a learning-curve file (`runs/NAME.jsonl`) and, with `--check-every`, plays duplicate deals during training. Tests in `ml/test_reinforce.py`. |
 | `ml/train_ppo.py` | PPO self-play from the clone: same self-play as REINFORCE, but each batch is learned from in several passes, with the clip and a `--target-kl` brake. `--baseline critic` (GAE, `--gae-lambda`, default 0.95; 0.5 was used) or `deal`. Tests in `ml/test_ppo.py`. |
-| `ml/playouts.py` | Plays many hands to the end, side by side, with one network in all 4 seats, exactly like `NetworkBot` plays. The place to change when the bot learns to decide more than discards. Tests in `ml/test_playouts.py`. |
+| `ml/playouts.py` | Plays many hands to the end, side by side, with one network in all 4 seats, exactly like `NetworkBot` plays. The hand reader and the discard values all play through this file, so it is the one place to change when the bot learns to decide more than discards. Tests in `ml/test_playouts.py`. |
 | `ml/discard_values.py` | What every discard is worth in chips, with a margin of error and where the chips come from (won / dealt in / others' self-draws). Tests in `ml/test_discard_values.py`. |
 | `ml/read_hands.py` | The hand reader at work: guesses the three hidden hands, one tile at a time, from a `PlayerView`. Tests in `ml/test_read_hands.py`. |
 | `ml/train_reader.py` | Trains the hand reader on self-play of a bot. Can be stopped and started again. |

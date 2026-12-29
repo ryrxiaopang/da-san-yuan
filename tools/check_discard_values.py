@@ -31,12 +31,11 @@ import numpy as np
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from bots.greedy_bot import GreedyBot                      # noqa: E402
-from engine.game import Action, Game                       # noqa: E402
+from engine.game import Game                               # noqa: E402
 from engine.imagine import wall_for                        # noqa: E402
 from ml.discard_values import DEALT_IN, WON, average_and_margin, imagine_worlds, try_discards  # noqa: E402
 from ml.model import load_model                            # noqa: E402
-from ml.playouts import encode_many, network_scores, next_discard  # noqa: E402
+from ml.playouts import encode_many, network_scores, play_to_the_end  # noqa: E402
 from tools.evaluate import deal_setup                      # noqa: E402
 
 FIRST_DEAL = 800_100_000           # walls for this check: never used for training
@@ -46,14 +45,14 @@ load_once = lru_cache(load_model)                            # every CPU core lo
 
 
 def random_position(network, deal, rng):
-    """Play a deal with the bot in all seats. Returns (view, true hidden hands, the network's
-    scores) of one random discard, or None if the hand ends before anyone discards."""
-    game, rules, positions = Game(**deal_setup(deal)), GreedyBot(), []
-    while (view := next_discard(game, rules)) is not None:
-        scores = network_scores(network, *encode_many([view]))[0]
-        hands = [list(game.players[(view.seat + k) % 4].hand) for k in (1, 2, 3)]
-        positions.append((view, hands, scores.numpy()))
-        game.apply(view.seat, Action("discard", int(scores.argmax())))
+    """Play a deal with the bot in all seats. Returns (view, true hidden hands) of one random discard,
+    or None if the hand ends before anyone discards."""
+    positions = []
+
+    def remember(game, view):
+        positions.append((view, [list(game.players[(view.seat + k) % 4].hand) for k in (1, 2, 3)]))
+
+    play_to_the_end([Game(**deal_setup(deal))], network, at_discard=remember)
     return positions[rng.integers(len(positions))] if positions else None
 
 
@@ -66,7 +65,8 @@ def check_position(job):
     found = random_position(network, deal, rng)
     if found is None:
         return None
-    view, true_hands, scores = found
+    view, true_hands = found
+    scores = network_scores(network, *encode_many([view]))[0].tolist()
     # The bot's three favourite discards and one random other one.
     tiles = sorted(set(view.hand), key=lambda tile: -scores[tile])
     tiles = tiles[:3] + ([int(rng.choice(tiles[3:]))] if len(tiles) > 3 else [])

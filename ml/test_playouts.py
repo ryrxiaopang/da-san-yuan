@@ -1,5 +1,6 @@
 """Tests for ml/playouts.py.   Run:  python -m pytest ml/test_playouts.py -q"""
 
+import pytest
 import torch
 
 from bots.network_bot import NetworkBot
@@ -38,6 +39,16 @@ def test_playouts_go_like_hands_of_the_bot(tmp_path, monkeypatch):
         assert played.result.deltas == game.result.deltas and sum(game.result.deltas) == 0
         claims += sum(event.kind in ("pong", "exposed_kong") for event in game.log)
     assert claims > 0                                                    # so the fixed rules were tested too
+
+
+@pytest.mark.parametrize("what", [{"claim_head": torch.nn.Identity()}, {"claim_rule": "balanced"}])
+def test_a_network_that_pongs_in_its_own_way_is_refused(what):
+    """GreedyBot's rules would play it wrongly, so there must be an error and not a wrong number."""
+    network = small_network()
+    for name, value in what.items():
+        setattr(network, name, value)
+    with pytest.raises(NotImplementedError):
+        play_to_the_end([Game(seed=1)], network)
 
 
 def test_encode_many_gives_the_same_grids():

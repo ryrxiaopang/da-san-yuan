@@ -18,7 +18,7 @@ from ml.discard_values import (
 )
 from ml.encode import NUM_PLANES
 from ml.model import build_model
-from ml.playouts import favourite_tiles, next_discard
+from ml.playouts import play_to_the_end
 from ml.read_hands import READER_PLANES
 
 
@@ -51,10 +51,9 @@ def test_a_playout_with_the_real_tiles_is_the_real_game():
         results = try_discards(view, tiles, [world, world], network)
         assert np.array_equal(results[0], results[1])                       # nothing random in a playout
         for i, tile in enumerate(tiles):
-            real, rules = copy.deepcopy(game), GreedyBot()
+            real = copy.deepcopy(game)
             real.apply(view.seat, Action("discard", tile))
-            while (next_view := next_discard(real, rules)) is not None:
-                real.apply(next_view.seat, Action("discard", favourite_tiles(network, [next_view])[0]))
+            play_to_the_end([real], network)
             assert results[0, i, 0] == real.result.deltas[view.seat]
             assert (results[0, i, 1] == WON) == (real.result.winner == view.seat)
 
