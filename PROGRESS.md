@@ -78,6 +78,57 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 
 ## Log
 
+### 2026-12-30: Learning only where there was something to choose, and other savings (branch `faster-learning`)
+
+**Why.** The bot still gets better with every round. So how good it gets in a night depends on how many hands it can play and learn from. This
+time I looked for work that a round does without needing it.
+
+**What changed**
+- *Skip the answers where the network was almost sure* (new option `--skip-sure 0.99`). When it gives its favourite more than 99%, there was
+  hardly a choice, so a good or bad result teaches almost nothing. In 49,152 stored answers of `claims_s1`, played at temperature 8:
+
+  | How sure was the network? | Share of the answers | Share of what there is to learn |
+  |---|---|---|
+  | up to 80% | 15% | 67.7% |
+  | 80% to 95% | 13% | 25.3% |
+  | 95% to 99% | 12% | 5.9% |
+  | more than 99% | **59%** | **1.2%** |
+
+  ("What there is to learn" = 1 minus the sum of the squared probabilities, which is 0 for a sure answer.) The direct test: with and without the
+  sure answers, a batch pulls the weights in the same direction (alike 0.998, where 1 is exactly the same) and equally hard. Just
+  shuffling the rows differently changes more than that (alike 0.967, see the entry about learning from a batch). A learning step still stands for
+  8,192 answers, but only works on the useful ones.
+- *Note how likely every answer was while playing.* PPO compares the new probability of an answer with the one it had when it was played.
+  Until now that was worked out again afterwards, with an extra trip of the whole batch through the network.
+- *What would the fixed rule say?* Only the log needs that, to show how the network's pongs differ from the rule's. Working it out took a fifth
+  of the workers' time. Now only every ninth hand has it.
+- *Play with 32-bit numbers, learn with 16-bit numbers.* While playing, the network only gets a few hundred questions at a time, and for so few
+  the 16-bit numbers are slower.
+- *Bigger rounds* (`--deals 512` and half as many rounds, no new code). At the end of a round the last few hands are played in tiny
+  batches, and with bigger rounds that happens half as often. The number of hands and of learning steps stays the same.
+
+**Measured** on the graphics card, seconds per 2,048 hands:
+
+| | Before | Now |
+|---|---|---|
+| Playing | 1.97 | **1.55** |
+| Learning (one pass, critic included) | 1.74 | **0.80** |
+| Together | 3.7 | **2.35** |
+
+- *Playing*, one saving after the other: 1.97 at first, 1.77 with 32-bit numbers, 1.68 with the rule's answer only in every ninth hand, 1.55 with 512
+  deals. 1,024 deals bring nothing more (1.59). With 512 deals the two kinds of numbers are equally fast (1.55 and 1.52).
+- *Learning*: 1.74 at first, 0.97 without the sure answers, 0.80 with 512 deals as well.
+- In real training (`claims2_1`, one pass, 512 deals) a round of 4,096 hands takes 4.0 s. The three long runs `claims_s0` to `_s2` needed 13.5 s for
+  2,048 hands, with three passes and the older code. So the same time now gives **almost 7 times as many hands**.
+
+**Checked**
+- New tests: the noted probabilities are right and give the same lesson; skipped answers have no influence, however good or bad they look;
+  without the rule's answers the hands stay the same, and the log only compares where it knows them.
+- The test for carrying on after a power cut found a mistake in my first version: loading the second copy of the network used up some random
+  numbers, so a run that was cut off went on with other hands.
+
+**How to check:** `python -m pytest ml -q`
+
 ### 2026-12-29: The processor and the graphics card work at the same time (branch `faster-learning`)
 
 **Why.** While hands are played side by side (`ml/tables.py`), the work goes back and forth: the worker processes play until every hand has a
