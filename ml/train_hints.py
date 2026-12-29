@@ -37,6 +37,7 @@ from engine.tiles import NUM_TILE_TYPES                    # noqa: E402
 from ml.decisions import questions                         # noqa: E402
 from ml.discard_values import DEALT_IN, NOBODY, PAID, WON, what_happened  # noqa: E402
 from ml.encode import NUM_PLANES, encode_bytes             # noqa: E402
+from ml.hints import SWAPS, TILE_LINES                     # noqa: E402
 from ml.model import HINTS, MAX_TAI, VALUE_SCALE, HintNet  # noqa: E402
 from ml.packed import NUM_BYTES, unpack_states             # noqa: E402
 from ml.playouts import favourite_choices, likes_short_numbers, play_to_the_end  # noqa: E402
@@ -48,7 +49,6 @@ FIRST_TEST_DEAL = 950_000_000
 SIDE_BY_SIDE = 64                  # hands played at the same time (each one branches into about 45 playouts)
 NOT_IN_HAND = -1                   # in the column "ending", for tiles this player doesn't have
 SHARED_WEIGHT = 0.1                # see loss_of(); 1 = the ordinary squared error
-TILE_LINES = 43                    # lines 0-42 of the input grid are about tiles, the others about the wall, bonus and dealer
 
 
 # ---------------------------------------------------------------------------
@@ -165,16 +165,10 @@ def answers_from(results):
 
 def swap_suits(states, answers, in_hand):
     """
-    Turn every example into an equally true one: the three suits change places, and in half of the examples the numbers are
-    turned round (1 becomes 9, 2 becomes 8, ...). The rules treat them all the same (except for the very rare pure green
-    hand), so the answers stay the same too. That way the network can learn 12 times as much from every playout.
+    Turn every example into an equally true one: the suits change places and the numbers may be turned round, in one of the 12 ways
+    of suit_swaps() in ml/hints.py. The answers stay true, so the network can learn 12 times as much from every playout.
     """
-    n, device = len(states), states.device
-    suit_from = torch.rand(n, 3, device=device).argsort(dim=1)                 # which suit comes in this place?
-    turned = torch.rand(n, 1, 1, device=device) < 0.5
-    number = torch.arange(9, device=device)[None, None]
-    source = (suit_from[:, :, None] * 9 + torch.where(turned, 8 - number, number)).flatten(1)               # [n, 27]
-    source = torch.cat([source, torch.arange(27, 34, device=device).expand(n, 7)], dim=1)[:, None]          # honours stay
+    source = SWAPS.to(states.device)[torch.randint(len(SWAPS), (len(states),))][:, None]              # [n, 1, 34]
     states = states.clone()
     states[:, :TILE_LINES] = states[:, :TILE_LINES].gather(2, source.expand(-1, TILE_LINES, -1))
     return states, answers.gather(2, source.expand(-1, answers.shape[1], -1)), in_hand.gather(1, source[:, 0])

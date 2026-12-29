@@ -162,7 +162,7 @@ def main():
         sys.exit("--tiles may only name tiles that are in the hand")
     if args.quick:
         hint_net, start = load_hint_net(args.quick), time.time()
-        values = quick_values(view, hint_net, favourite_tile(bot, view))
+        values = quick_values(view, hint_net, favourite_tile(bot, view), tiles)
     else:
         reader, start = None if args.reader == "none" else load_model(args.reader), time.time()
         values = discard_values(view, bot, reader, args.worlds, args.workers, tiles=tiles)

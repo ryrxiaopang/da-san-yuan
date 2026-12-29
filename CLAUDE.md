@@ -282,6 +282,9 @@ One row per discard, from all 4 bots, each from that bot's own point of view.
 | `ml/train_reader.py` | Trains the hand reader on self-play of a bot. Can be stopped and started again. |
 | `tools/explain_discards.py` | Shows one position with the value of every discard and says in words why. `--json` for the learning platform. Tests in `tools/test_explain_discards.py`. |
 | `tools/check_discard_values.py` | Are the values honest? Compares them with playouts that use the real hidden hands, over many positions. |
+| `ml/hints.py` | Quick chip values from one look at the table, for a hint button: `quick_values(view, hint_net)`. The same kind of list as `ml/discard_values.py`, but less exact. Tests in `ml/test_hints.py`. |
+| `ml/train_hints.py` | Trains the hint network: throws every discard, plays on with the real hidden tiles, and lets the network learn the average from what the player sees. Can be stopped and started again. |
+| `tools/check_hints.py` | How exact are the quick values? Compares them with a saved check of the exact way, and saves the margins of error with the network. Tests in `tools/test_check_hints.py`. |
 | `tools/compare_baselines.py` | Measures which way of scoring discards (same deal, critic with different GAE lambdas) gives a learning direction closest to the true one. `--claims`: the same for pongs and kongs. Trains nothing. |
 | `tools/run_queue.py` | Runs a list of long jobs one after another, unattended: restarts crashed ones from their last save, stops unhealthy training runs. The queue file format is at the top of the script. Tests in `tools/test_run_queue.py`. |
 | `ml/packed.py` | Packs the grid into 205 bytes (bits) so 100k+ hands fit on the GPU while training; unpacks it exactly. |
@@ -303,13 +306,13 @@ bots/     random_bot.py, greedy_bot.py, plan_bot.py, defensive_bot.py, network_b
           test_bots.py, test_plan_bot.py, test_defensive_bot.py
 data/     collect_data.py
 ml/       encode.py, model.py, decisions.py, packed.py, tables.py, train_bc.py, train_reinforce.py, train_ppo.py,
-          playouts.py, read_hands.py, train_reader.py, discard_values.py,
+          playouts.py, read_hands.py, train_reader.py, discard_values.py, hints.py, train_hints.py,
           test_encode.py, test_model.py, test_decisions.py, test_tables.py, test_reinforce.py, test_ppo.py,
-          test_playouts.py, test_read_hands.py, test_discard_values.py
+          test_playouts.py, test_read_hands.py, test_discard_values.py, test_hints.py
 tools/    crosscheck_old_data.py, play_bots.py, merge_data.py, verify_bc.py, analyze_bc.py,
           evaluate.py, test_evaluate.py, analyze_value.py, compare_baselines.py, run_queue.py,
           make_balanced_clone.py, make_claim_clone.py, analyze_claims.py, test_claims.py,
-          explain_discards.py, check_discard_values.py, test_explain_discards.py
+          explain_discards.py, check_discard_values.py, test_explain_discards.py, check_hints.py, test_check_hints.py
 ```
 
 ## Commands

@@ -1,4 +1,4 @@
-"""Tests for ml/train_hints.py and HintNet.   Run:  python -m pytest ml/test_hints.py -q"""
+"""Tests for ml/hints.py, ml/train_hints.py and HintNet.   Run:  python -m pytest ml/test_hints.py -q"""
 
 import dataclasses
 
@@ -7,9 +7,10 @@ import pytest
 import torch
 
 from engine.game import Game
-from ml import train_hints
-from ml.discard_values import DEALT_IN, WON
+from ml import playouts, train_hints
+from ml.discard_values import DEALT_IN, WON, discard_values
 from ml.encode import NUM_PLANES
+from ml.hints import SWAPS, TILE_LINES, ask, quick_values
 from ml.model import HINTS, VALUE_SCALE, HintNet
 from ml.packed import unpack_states
 from ml.playouts import favourite_tile, input_grids, play_to_the_end
@@ -83,24 +84,67 @@ def test_a_new_hint_net_knows_what_the_bot_knows(bot):
     assert torch.equal(hint_net.eval()(states), torch.zeros(2, len(HINTS), 34))
 
 
-def test_swapped_suits_are_the_same_hand_in_other_tiles(monkeypatch):
-    """Swap the tiles of a real position by hand (suits change places, 1 becomes 9), and the grid must be the swapped grid."""
-    def swapped(tile):                                       # characters -> dots -> bamboo -> characters, numbers turned round
-        return tile if tile is None or tile >= 27 else (tile // 9 + 1) % 3 * 9 + 8 - tile % 9
-
+def test_swapped_suits_are_the_same_hand_in_other_tiles():
+    """Swap the tiles of real positions by hand, in all 12 ways. Their grids must be the swapped grids."""
     views = [view for _, view in views_from_a_hand(seed=4)]
-    others = [dataclasses.replace(
-        view, hand=[swapped(t) for t in view.hand], last_discard=swapped(view.last_discard), drawn=swapped(view.drawn),
-        discards=[[swapped(t) for t in tiles] for tiles in view.discards], melds=[[swapped(t) for t in tiles] for tiles in view.melds],
-        legal=[dataclasses.replace(a, tile=swapped(a.tile)) for a in view.legal]) for view in views]
-    grids = input_grids(views)
-    # rand() decides: first which suit goes where (here: dots get the characters, ...), then whether the numbers are turned round.
-    lots = iter([torch.tensor([[0.2, 0.3, 0.1]]).expand(len(views), 3), torch.zeros(len(views), 1, 1)])
-    monkeypatch.setattr(torch, "rand", lambda *shape, **_: next(lots))
-    answers = grids[:, :10] * 1.0
-    states, answers, in_hand = swap_suits(grids, answers, grids[:, 0] > 0)
-    assert torch.equal(states, input_grids(others)) and not torch.equal(states, grids)
+    grids, versions = input_grids(views), []
+    for way in SWAPS:
+        new_name = {old: new for new, old in enumerate(way.tolist())} | {None: None}
+        others = [dataclasses.replace(
+            view, hand=[new_name[t] for t in view.hand], last_discard=new_name[view.last_discard], drawn=new_name[view.drawn],
+            discards=[[new_name[t] for t in tiles] for tiles in view.discards], melds=[[new_name[t] for t in tiles] for tiles in view.melds],
+            legal=[dataclasses.replace(a, tile=new_name[a.tile]) for a in view.legal]) for view in views]
+        version = grids.clone()
+        version[:, :TILE_LINES] = grids[:, :TILE_LINES, way]
+        assert torch.equal(version, input_grids(others))
+        versions.append(version)
+    assert len({tuple(way.tolist()) for way in SWAPS}) == 12 and torch.equal(versions[0], grids)
+    # Training uses all of them, and the answers move along with the tiles.
+    torch.manual_seed(0)
+    states, answers, in_hand = swap_suits(grids, grids[:, :10] * 1.0, grids[:, 0] > 0)
+    used = [[torch.equal(state, version[i]) for version in versions].index(True) for i, state in enumerate(states)]
+    assert len(set(used)) > 8
     assert torch.equal(answers, states[:, :10]) and torch.equal(in_hand, states[:, 0] > 0)
+
+
+def test_quick_values_are_the_same_for_the_same_hand_in_other_tiles(monkeypatch):
+    """ask() averages over all 12 versions of a hand, so it must say the same about each of them."""
+    monkeypatch.setattr(playouts, "likes_short_numbers", lambda: False)            # no small rounding differences
+    torch.manual_seed(0)
+    hint_net = HintNet(NUM_PLANES, channels=16, blocks=1).eval()
+    grids = input_grids([view for _, view in views_from_a_hand(seed=4)][:10])
+    way = SWAPS[7]
+    version = grids.clone()
+    version[:, :TILE_LINES] = grids[:, :TILE_LINES, way]
+    assert torch.allclose(ask(hint_net, version), ask(hint_net, grids)[:, :, way], atol=1e-5)
+    assert not torch.allclose(hint_net(version), hint_net(grids)[:, :, way], atol=1e-3)
+
+
+def test_quick_values_look_like_the_exact_ones(bot):
+    """The same kind of list as discard_values() gives, with everything that can be known without playing."""
+    torch.manual_seed(0)
+    hint_net = HintNet(NUM_PLANES, channels=16, blocks=1).eval()
+    positions = views_from_a_hand(seed=4)[::5]
+    middle = positions[len(positions) // 2][1].wall_left
+    hint_net.margins = [{"wall_left": middle, "value": 2.0, "gap": 0.05}, {"wall_left": 0, "value": 3.0, "gap": 99.0}]
+    verdicts = {True: set(), False: set()}
+    for game, view in positions:
+        favourite = favourite_tile(bot, view)
+        quick, exact = quick_values(view, hint_net, favourite), discard_values(view, bot, None, worlds=2)
+        assert {(v.tile, v.shanten, v.useful, v.favourite) for v in quick} == {(v.tile, v.shanten, v.useful, v.favourite) for v in exact}
+        assert quick[0].verdict == "best" and [v.gap for v in quick] == sorted(v.gap for v in quick) and quick[0].gap == 0
+        early = view.wall_left >= middle
+        for v in quick:
+            assert v.chips == pytest.approx(v.won + v.dealt_in + v.paid) and v.chips == pytest.approx(quick[0].chips - v.gap)
+            assert v.gap == pytest.approx(v.gap_won + v.gap_dealt_in + v.gap_paid)
+            assert 0 <= v.win_rate <= 1 and 0 <= v.pong_rate <= 1 and 0 <= v.win_tai <= 5
+            assert v.margin == (2.0 if early else 3.0)
+            verdicts[early].add(v.verdict)
+        two = sorted(set(view.hand))[:2]
+        assert {v.tile for v in quick_values(view, hint_net, tiles=two)} == set(two)
+        with pytest.raises(TypeError):                                             # no peeking: only what a player sees
+            quick_values(game, hint_net)
+    assert "clearly worse" in verdicts[True] and verdicts[False] == {"best", "too close to call"}
 
 
 def test_the_loss_counts_shared_luck_less():

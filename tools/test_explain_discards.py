@@ -57,6 +57,9 @@ def test_close_calls_are_not_called_worse():
     assert worse.startswith("5p is clearly worse: 3.0 chips less (+/- 0.9). The main reason: you win less often")
     small = why(value("5p", gap=0.3, gap_margin=0.1, verdict="clearly worse", gap_won=0.3, win_rate=0.28), best)
     assert small.startswith("5p is a little worse: 0.3 chips less (+/- 0.1).")
+    # The quick values (worlds=0) come from a network. Its errors have nothing to do with luck.
+    quick = why(value("E", chips=1.7, gap=0.3, gap_margin=2.1, verdict="too close to call", worlds=0), best)
+    assert quick == "E is too close to call: 0.3 chips less, but that is smaller than the errors of the quick way (+/- 2.1)."
 
 
 def test_a_position_can_be_shown_and_saved(tmp_path):

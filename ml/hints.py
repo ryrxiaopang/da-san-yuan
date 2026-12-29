@@ -5,16 +5,16 @@ Quick chip values: what is every discard worth, from one look at the table (for 
     values = quick_values(view, hint_net)              # a list of DiscardValue, best first
 
 ml/discard_values.py is the exact way: it plays hundreds of hands to the end, every time it is asked. The hint network has
-learned from millions of such hands beforehand (ml/train_hints.py), so it answers at once. Both give the same kind of list, so
+learned from very many such hands beforehand (ml/train_hints.py), so it answers at once. Both give the same kind of list, so
 the table and the sentences of tools/explain_discards.py work for both.
 
-It is a little less exact. How much is measured against the exact way and saved with the network: the `margin` and
-`gap_margin` it gives cover 95% of its errors, not luck.
+It is less exact. How much is measured against the exact way (tools/check_hints.py) and saved with the network: the `margin`
+and `gap_margin` it gives cover 95% of its errors. They are not about luck.
 
 No peeking: the only input is a PlayerView, which holds what one player may see.
 """
 
-import math
+import itertools
 import os
 import sys
 
@@ -29,8 +29,20 @@ from ml.discard_values import DiscardValue                 # noqa: E402
 from ml.model import HINTS, MAX_TAI, VALUE_SCALE, HintNet  # noqa: E402
 from ml.playouts import in_chunks, input_grids             # noqa: E402
 
+TILE_LINES = 43                    # lines 0-42 of the input grid are about tiles, the others about the wall, bonus and dealer
 
-UNKNOWN = {"value": math.inf, "gap": math.inf}              # margins of a network that wasn't checked yet: nothing is clear
+
+def suit_swaps():
+    """
+    The 12 ways to turn a hand into another one that is worth just as much: the three suits change places (6 ways), and the numbers
+    stay or are turned round (1 becomes 9, 2 becomes 8, ...). The rules treat them all the same, except for the very rare pure green
+    hand. Returns [12, 34]: which tile comes in this place? The first way changes nothing.
+    """
+    return torch.tensor([[suit * 9 + number for suit in suits for number in numbers] + list(range(27, 34))          # honours stay
+                         for suits in itertools.permutations(range(3)) for numbers in (range(9), range(8, -1, -1))])
+
+
+SWAPS = suit_swaps()
 
 
 def load_hint_net(path, device="cpu"):
@@ -38,24 +50,41 @@ def load_hint_net(path, device="cpu"):
     saved = torch.load(path, map_location=device)
     hint_net = HintNet(saved["num_planes"], **saved["size"])
     hint_net.load_state_dict(saved["state_dict"])
-    hint_net.margins = saved.get("margins", UNKNOWN)
+    hint_net.margins = saved.get("margins")                # None until tools/check_hints.py has measured them
     return hint_net.to(device).eval()
 
 
-def quick_values(view, hint_net, favourite=None):
+def ask(hint_net, states):
+    """What the network says about these grids: [n, 49, 34] -> [n, 10, 34]. It is asked about all 12 versions of every hand (see
+    suit_swaps). The right answer is the same for all of them, so the average is closer to it than a single answer."""
+    total = 0
+    for way in SWAPS:
+        version = states.clone()
+        version[:, :TILE_LINES] = states[:, :TILE_LINES, way]
+        total = total + in_chunks(hint_net, version).float()[:, :, way.argsort()]           # argsort: put the tiles back
+    return total / len(SWAPS)
+
+
+def quick_values(view, hint_net, favourite=None, tiles=None):
     """What every discard is worth for the player who is about to discard: a list of DiscardValue, best first.
-    favourite: the tile the bot would throw, if you want it marked."""
+    favourite: the tile the bot would throw, if you want it marked. tiles: only compare these."""
     if not isinstance(view, PlayerView):
         raise TypeError("quick_values needs a PlayerView (what one player can see), not the whole game")
-    numbers = in_chunks(hint_net, input_grids([view]))[0].float()                              # [10, 34]
-    return values_from(view, numbers.tolist(), hint_net.margins, favourite)
+    if hint_net.margins is None:
+        raise ValueError("Nobody knows how exact this hint network is. Run tools/check_hints.py first: it measures that.")
+    return values_from(view, ask(hint_net, input_grids([view]))[0].tolist(), hint_net.margins, favourite, tiles)
 
 
-def values_from(view, numbers, margins, favourite=None):
+def margins_at(margins, wall_left):
+    """The margins of error for this moment of the hand. margins: a list for different moments, the earliest in the hand first."""
+    return next(m for m in margins if wall_left >= m["wall_left"])
+
+
+def values_from(view, numbers, margins, favourite=None, tiles=None):
     """Turn the numbers of the hint network (10 lists of 34, see HINTS in ml/model.py) into a list of DiscardValue.
-    No PyTorch in here, so the web demo can use it as well."""
-    said = {}
-    for tile in sorted(set(view.hand)):
+    This part doesn't need PyTorch, so the web demo can use it as well."""
+    said, margins = {}, margins_at(margins, view.wall_left)
+    for tile in tiles or sorted(set(view.hand)):
         about = {name: numbers[i][tile] for i, name in enumerate(HINTS)}
         for name in ("won", "dealt_in", "paid"):
             about[name] *= VALUE_SCALE
