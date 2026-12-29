@@ -227,6 +227,57 @@ def test_measuring_only_a_sample_changes_nothing_about_the_lesson(played_claims,
     assert logs[1]["kl"] == pytest.approx(logs[0]["kl"], rel=0.5)
 
 
+def test_the_rows_say_how_likely_each_answer_was(played, played_claims, played_chows):
+    """The probabilities noted while playing are the ones we would work out afterwards. So the lesson is the same with both."""
+    for (rows, _), network in ((played, small_network()), (played_claims, small_network(claim_head=True)),
+                               (played_chows, small_network(True, True))):
+        worked_out = all_log_probs(network, rows, 1.0).gather(1, rows["actions"][:, None])[:, 0]      # (played at temperature 1)
+        assert torch.allclose(rows["log_prob"], worked_out, atol=1e-4) and (rows["log_prob"] < -0.1).any()
+        assert torch.allclose(rows["sure"], all_log_probs(network, rows, 1.0).exp().max(1).values, atol=1e-4)
+    rows, _ = played_claims
+    networks, advantage = [], torch.randn(len(rows["actions"]))
+    for old in (None, rows["log_prob"]):
+        torch.manual_seed(3)                                   # the same order of the rows
+        model = small_network(claim_head=True)
+        ppo_update(model, model, torch.optim.SGD(model.parameters(), lr=0.1), rows, advantage, 1.0, minibatch=64,
+                   target_kl=1.0, kl_weight=0.0, old=old)
+        networks.append(model.state_dict())
+    start = small_network(claim_head=True).state_dict()
+    for name, weight in networks[0].items():
+        assert torch.allclose(weight, networks[1][name], atol=1e-5), name
+    assert max((weight - start[name]).abs().max() for name, weight in networks[0].items()) > 1e-3
+
+
+def test_skipped_answers_teach_nothing(played_claims):
+    """However good or bad the skipped answers look, the lesson stays the same. The others still teach as before."""
+    rows, _ = played_claims
+    useful = rows["sure"] <= rows["sure"].median()
+    advantage = torch.randn(len(useful))
+    networks = []
+    for seen, chosen in ((advantage, useful), (torch.where(useful, advantage, 100.0), useful),       # skipped: +100 chips
+                         (torch.where(useful, advantage, 0.0), None)):                               # all rows, the others teach 0
+        torch.manual_seed(3)                                   # the same order of the rows
+        model = small_network(claim_head=True)
+        stats = ppo_update(model, model, torch.optim.SGD(model.parameters(), lr=0.1), rows, seen, 1.0, minibatch=64,
+                           target_kl=1.0, kl_weight=0.0, useful=chosen)
+        networks.append((model.state_dict(), stats["steps"]))
+    for weights, steps in networks[1:]:
+        assert steps == networks[0][1]
+        for name, weight in networks[0][0].items():
+            assert torch.allclose(weight, weights[name], atol=1e-6), name
+    start = small_network(claim_head=True).state_dict()
+    assert max((weight - start[name]).abs().max() for name, weight in networks[0][0].items()) > 1e-3
+
+
+def test_skipping_needs_training_without_a_rope(tmp_path):
+    init = save_small_network(tmp_path / "tiny.pt", True)
+    options = ["--init", init, "--deals", "2", "--repeats", "2", "--workers", "0", "--baseline", "critic", "--iterations", "1",
+               "--skip-sure", "0.9", "--out", str(tmp_path / "o.pt")]
+    main(options + ["--kl-weight", "0"])
+    with pytest.raises(SystemExit):
+        main(options + ["--kl-weight", "0.02"])
+
+
 def test_short_numbers_teach_almost_the_same_lesson(played_claims):
     """The body may calculate with 16-bit numbers. That gives nearly the same scores, and one step moves every part of the
     network in nearly the same direction."""
@@ -277,6 +328,24 @@ def test_claim_numbers_in_the_log_only_count_the_questions(played_claims):
     assert abs(stats["claims"] - ask.float().mean().item()) < 1e-6
     assert stats["takes"] >= kong > 0 and stats["claims_kl"] == 0
     assert 0 < stats["rule_takes"] < 1
+
+
+def test_the_log_compares_with_the_rule_where_its_answer_is_known(played_claims):
+    """Most hands come without the rule's answers (-1). They count for everything else in the log."""
+    rows, _ = played_claims
+    model = small_network(claim_head=True)
+
+    def log(rows):
+        return ppo_update(model, model, torch.optim.SGD(model.parameters(), lr=0.0), rows,
+                          torch.zeros(len(rows["actions"])), 1.0, epochs=1)
+
+    known = rows["game"] % 3 == 0
+    everything, some = log(rows), log(dict(rows, rule=torch.where(known, rows["rule"], -1)))
+    only_known = log({name: column[known] for name, column in rows.items()})
+    assert some["claims"] == everything["claims"] and some["takes"] == everything["takes"]
+    assert (some["rule_takes"], some["unlike_rule"]) == (only_known["rule_takes"], only_known["unlike_rule"])
+    nothing = log(dict(rows, rule=torch.full_like(rows["rule"], -1)))
+    assert nothing["rule_takes"] == nothing["unlike_rule"] == 0         # not "nan": the queue would stop such a run
 
 
 @pytest.mark.parametrize("chow_head", [False, True])
@@ -357,6 +426,8 @@ def test_each_kind_of_question_has_its_own_lambda(played_chows):
     chow, claim = chow_questions(rows), (rows["rule"] >= 0) & ~chow_questions(rows)
     for kind, lam in ((rows["rule"] < 0, 0.5), (claim, 0.8), (chow, 1.0)):
         assert kind.any() and torch.equal(result[kind], gae(rows, values, returns, lam)[kind])
+    without_rule = dict(rows, rule=torch.full_like(rows["rule"], -1))       # most hands come without the rule's answers
+    assert torch.equal(advantages(without_rule, values, returns, 0.5, 0.8, 1.0), result)
 
 
 def test_a_network_with_a_fixed_chow_rule_keeps_that_rule(tmp_path, capsys):

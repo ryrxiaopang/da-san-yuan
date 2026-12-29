@@ -63,6 +63,9 @@ from tools.evaluate import evaluate                        # noqa: E402
 # The 16-bit numbers of --short-numbers. There are two kinds. bfloat16 is easier to use, but it rounds ten times more
 # coarsely, and that showed in the lessons. float16 is as fast and gives nearly the same lessons as 32-bit numbers.
 SHORT_NUMBERS = torch.float16
+# The log compares the network's pongs, kongs and chows with the fixed rule's. Working out the rule's answers takes a fifth of
+# the playing time, so only every ninth hand has them. (Not every eighth: half of 14 workers would get all of those.)
+RULE_EVERY = 9
 
 
 def gae(rows, values, returns, lam):
@@ -90,9 +93,9 @@ def gae(rows, values, returns, lam):
 def advantages(rows, values, returns, discard_lambda, claim_lambda, chow_lambda):
     """GAE with a lambda of its own for the discards, the pong/kong questions and the chow questions."""
     result = gae(rows, values, returns, discard_lambda)
-    if "rule" in rows:
+    if "tile" in rows:
         chow = chow_questions(rows)
-        for ask, lam in (((rows["rule"] >= 0) & ~chow, claim_lambda), (chow, chow_lambda)):
+        for ask, lam in ((claim_questions(rows) & ~chow, claim_lambda), (chow, chow_lambda)):
             if lam != discard_lambda and ask.any():
                 result = torch.where(ask, gae(rows, values, returns, lam), result)
     return result
@@ -119,9 +122,19 @@ def clipped_objective(new_log_prob, old_log_prob, advantage, clip):
     return torch.min(ratio * advantage, ratio.clamp(1 - clip, 1 + clip) * advantage)
 
 
+def claim_questions(rows):
+    """True for the rows with a question about a pong, a kong or a chow. (The other rows are discards: nobody can pass there.)"""
+    return rows["masks"][:, PASS_CHOICE]
+
+
 def chow_questions(rows):
     """True for the rows where a chow was possible (it may have been a possible pong too)."""
     return rows["masks"][:, FIRST_CHOW:].any(dim=1)
+
+
+def share(yes_or_no):
+    """How often it is True, from 0 to 1 (0 if there is nothing to count)."""
+    return yes_or_no.float().mean().item() if len(yes_or_no) else 0.0
 
 
 def some_rows(rows, pick):
@@ -138,16 +151,18 @@ def all_log_probs(network, rows, temperature, chunk=32768):
 
 
 def ppo_update(model, clone, optimizer, rows, advantage, temperature, epochs=3, minibatch=8192,
-               clip=0.2, target_kl=0.01, kl_weight=0.02, entropy_weight=0.0, sample=32768):
+               clip=0.2, target_kl=0.01, kl_weight=0.02, entropy_weight=0.0, sample=32768, old=None, useful=None):
     """Learn from one batch of hands. Returns numbers for the log. They come from a sample of the rows, spread
-    evenly over the batch: measuring all of them would take a fifth of the time."""
+    evenly over the batch: measuring all of them would take a fifth of the time.
+    old: the logarithm of how likely each answer was when it was played. If it isn't given, it is worked out here.
+    useful: True for the rows to learn from, False for those to skip (default: learn from all)."""
     n = len(rows["actions"])
     chosen = rows["actions"][:, None]
-    old_all = all_log_probs(model, rows, temperature)         # the network that played these hands
-    old = old_all.gather(1, chosen)[:, 0]
+    if old is None:
+        old = all_log_probs(model, rows, temperature).gather(1, chosen)[:, 0]
     some = torch.arange(0, n, max(1, n // sample), device=old.device)
     some_of = some_rows(rows, some)
-    old_all = old_all[some]
+    old_all = all_log_probs(model, some_of, temperature)      # the network that played these hands
     clone_all = all_log_probs(clone, rows if kl_weight else some_of, temperature)       # the rope needs every row
     # float16 can't hold very small numbers. So the loss is made bigger for the way back, and the result smaller again.
     # If a number gets too big that way, the scaler leaves this step out and makes the loss less big from then on.
@@ -156,9 +171,12 @@ def ppo_update(model, clone, optimizer, rows, advantage, temperature, epochs=3, 
     steps, grad, left_out = 0, 0.0, 0
     for epoch in range(1, epochs + 1):
         for pick in torch.randperm(n, device=old.device).split(minibatch):
+            count = len(pick)
+            if useful is not None:
+                pick = pick[useful[pick]]
             log_probs = F.log_softmax(choice_scores(model, some_rows(rows, pick)) / temperature, dim=1)
             new = log_probs.gather(1, chosen[pick])[:, 0]
-            objective = clipped_objective(new, old[pick], advantage[pick], clip).mean()
+            objective = clipped_objective(new, old[pick], advantage[pick], clip).sum() / count
             loss = -objective
             if kl_weight:
                 loss = loss + kl_weight * (log_probs.exp() * (log_probs - clone_all[pick])).sum(1).mean()
@@ -189,16 +207,16 @@ def ppo_update(model, clone, optimizer, rows, advantage, temperature, epochs=3, 
     def about(ask):
         """The same numbers for some of the questions only. "takes" = how often it doesn't pass."""
         favourite, rule = now[ask].argmax(1), some_of["rule"][ask]
+        known = rule >= 0                                      # only some hands have the rule's answers (RULE_EVERY)
         return {"claims": ask.float().mean().item(), "claims_kl": kl[ask].mean().item(),
                 "claims_entropy": unsure[ask].mean().item(), "claims_changed": changed[ask].mean().item(),
                 "claims_moved": (old_all.exp() * (old_all - now)).sum(1)[ask].mean().item(),
-                "takes": (favourite != PASS_CHOICE).float().mean().item(),
-                "rule_takes": (rule != PASS_CHOICE).float().mean().item(),
-                "unlike_rule": (favourite != rule).float().mean().item()}
+                "takes": share(favourite != PASS_CHOICE), "rule_takes": share(rule[known] != PASS_CHOICE),
+                "unlike_rule": share((favourite != rule)[known])}
 
-    if "rule" in rows:
+    if "tile" in rows:
         chow = chow_questions(some_of)
-        pong = (some_of["rule"] >= 0) & ~chow
+        pong = claim_questions(some_of) & ~chow
         if pong.any():
             stats.update(about(pong))
         if chow.any():
@@ -279,6 +297,10 @@ def main(argv=None):
                     "slowly than the rest")
     ap.add_argument("--epochs", type=int, default=3, help="passes over each batch")
     ap.add_argument("--minibatch", type=int, default=8192)
+    ap.add_argument("--skip-sure", type=float, default=1.0,
+                    help="don't learn from answers where the network was surer of its favourite than this. 0.99 = 99%%: that "
+                    "leaves out more than half of all answers, and about 1%% of what there is to learn. Default 1: learn "
+                    "from every answer. Only without a KL rope and entropy bonus, because those need all of them")
     ap.add_argument("--clip", type=float, default=0.2)
     ap.add_argument("--target-kl", type=float, default=0.01)
     ap.add_argument("--entropy-weight", type=float, default=0.0)
@@ -290,8 +312,8 @@ def main(argv=None):
                     "table, e.g. balanced,hightai,defensive (default: only self-play)")
     ap.add_argument("--opponent-share", type=float, default=0.5, help="share of games with opponent bots")
     ap.add_argument("--short-numbers", action="store_true",
-                    help="the body of the network calculates with 16-bit numbers while it plays and learns: faster on a "
-                    "graphics card. The weights, the checks and the saved network keep the normal 32-bit numbers")
+                    help="the body of the network calculates with 16-bit numbers while it learns: faster on a graphics "
+                    "card. The weights, the playing and the saved network keep the normal 32-bit numbers")
     ap.add_argument("--workers", type=int, default=1)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--check-every", type=int, default=0,
@@ -303,6 +325,8 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if args.baseline == "deal" and args.repeats < 2:
         ap.error("--baseline deal needs --repeats of at least 2")
+    if args.skip_sure < 1 and (args.kl_weight or args.entropy_weight):
+        ap.error("--skip-sure needs --kl-weight 0 and --entropy-weight 0")
     if args.baseline == "deal" and args.opponents:
         ap.error("--baseline deal compares plays of the same deal, which differ once bots sit in different seats")
 
@@ -326,9 +350,14 @@ def main(argv=None):
     if args.critic_head:
         critic.value_head.load_state_dict(torch.load(args.critic_head, map_location=device,
                                                      weights_only=False)["value_head"])
+    player = model                                             # the network that plays the hands
     if args.short_numbers:
         if not hasattr(model, "body_type"):
             ap.error("--short-numbers only works with a suitgrid network")
+        # It learns with 16-bit numbers, but a copy with the normal 32-bit numbers plays: while playing, it only gets a few
+        # hundred questions at a time, and for so few the 16-bit numbers are slower.
+        player = load_model(args.init, device)
+        player.value_head = None
         for network in (model, clone, critic):
             network.body_type = SHORT_NUMBERS
             # Store all numbers of one tile next to each other. A graphics card likes that together with 16-bit numbers.
@@ -403,9 +432,13 @@ def main(argv=None):
         # The same seats for the same iteration after a resume: the choice only depends on seed + iteration.
         seats = choose_seats(args.deals * args.repeats, [o for o in args.opponents.split(",") if o],
                              args.opponent_share, random.Random(args.seed * 1_000_003 + iteration))
-        rows, chips = selfplay.play(model, deals, args.repeats, args.temperature, device, seats, claims,
-                                    model.claim_rule, chows=chows, chow_rule=model.chow_rule)
+        if player is not model:
+            player.load_state_dict(model.state_dict())         # what it has learned in the last round
+        rows, chips = selfplay.play(player, deals, args.repeats, args.temperature, device, seats, claims,
+                                    model.claim_rule, chows=chows, chow_rule=model.chow_rule, rule_every=RULE_EVERY)
         play_time = time.time() - start
+        played, sure = rows.pop("log_prob"), rows.pop("sure")
+        useful = sure <= args.skip_sure if args.skip_sure < 1 else None
 
         returns = chips[rows["game"], rows["seat"]] / VALUE_SCALE
         if args.baseline == "deal":
@@ -419,7 +452,7 @@ def main(argv=None):
         spread = advantage.std().item()
         advantage = scale_advantage(advantage, args.normalize_advantage, args.advantage_cap)
         stats = ppo_update(model, clone, optimizer, rows, advantage, args.temperature, args.epochs,
-                           args.minibatch, args.clip, args.target_kl, args.kl_weight, args.entropy_weight)
+                           args.minibatch, args.clip, args.target_kl, args.kl_weight, args.entropy_weight, old=played, useful=useful)
         note(iteration=iteration, seconds=time.time() - start, advantage_spread=spread, **stats)
         if iteration % 10 == 0 or iteration <= 3:
             print(f"iter {iteration:4d}  play {play_time:4.1f}s  all {time.time() - start:4.1f}s  "

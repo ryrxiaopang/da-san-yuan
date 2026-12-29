@@ -49,7 +49,7 @@ class NetSeat(NamedTuple):
     rule: str = None             # ... of this rule-based bot (None = the rule is "never")
     chows: bool = False          # who decides its chows? True = the main process, False = the fixed rule ...
     chow_rule: str = None        # ... of this one (None = "never"), whenever the player doesn't want a pong or a kong
-                                 # When the main process decides, it also hears what these rules would answer.
+    tell_rule: bool = True       # when the main process decides: also tell it what these rules would answer (takes time)
     compare: bool = False        # also tell the main process which tile GreedyBot would throw
 
 
@@ -109,11 +109,12 @@ class Table:
 
     def rule_answer(self):
         """What the fixed rules would answer to a question about a pong, kong or chow. For a discard: the tile GreedyBot
-        would throw, or -1 if nobody wants to know."""
+        would throw. -1 if nobody wants to know."""
         seat, question = self.view.seat, self.todo[0]
+        player = self.players[seat]
         if question.is_claim():
-            return rule_choice(self.rules[seat], self.view, question)
-        return GreedyBot().choose_discard(self.view) if self.players[seat].compare else -1
+            return rule_choice(self.rules[seat], self.view, question) if player.tell_rule else -1
+        return GreedyBot().choose_discard(self.view) if player.compare else -1
 
 
 def play_hands(hands, conn):
