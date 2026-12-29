@@ -68,7 +68,7 @@ def random_hand(dice, n_melds):
 
 
 def test_quick_look_at_the_suits_never_misses_a_win():
-    """is_winning_shape first counts the tiles of every suit, because that is quick. readings() doesn't: it tries every
+    """is_winning_shape looks at one suit after the other, because that is quick. readings() doesn't: it tries every
     way to split the hand. Both must agree, on hands that win and on hands that just miss."""
     dice, wins = random.Random(0), 0
     for _ in range(5000):

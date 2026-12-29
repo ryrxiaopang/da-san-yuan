@@ -39,15 +39,13 @@ this file, so the network is asked exactly the same questions in training and in
 from dataclasses import replace
 from typing import NamedTuple
 
-from engine.game import PASS, WIN, Action
+from engine.game import CHOW, DISCARD, KONG, PASS, PONG, TABLE_KONG, WIN
 from engine.tiles import NUM_TILE_TYPES
 
 PASS_CHOICE, PONG_CHOICE, KONG_CHOICE = 34, 35, 36
 FIRST_CHOW = 37                      # 37, 38, 39 = the offered tile is the lowest, middle, highest of the run
 NUM_CHOICES = 40
 WITHOUT_CHOW = FIRST_CHOW            # how many choices there are for a network that never chows
-
-PONG, TABLE_KONG = Action("pong"), Action("exposed_kong")
 
 
 class Question(NamedTuple):
@@ -65,7 +63,10 @@ class Question(NamedTuple):
 
 
 def _question(choices, tile=0, giver=0):
-    return Question([c in choices for c in range(NUM_CHOICES)], tile, giver)
+    allowed = [False] * NUM_CHOICES
+    for choice in choices:
+        allowed[choice] = True
+    return Question(allowed, tile, giver)
 
 
 def chow_choice(action, tile):
@@ -104,12 +105,12 @@ def questions(view, chow=False):
 def move(view, question, choice):
     """The engine's move for an answer, or None after "no kong" on my own turn (ask the next question)."""
     if choice < NUM_TILE_TYPES:
-        return Action("discard", choice)
+        return DISCARD[choice]
     if view.phase == "claim":
         if choice >= FIRST_CHOW:
-            return Action("chow", question.tile - (choice - FIRST_CHOW))
+            return CHOW[question.tile - (choice - FIRST_CHOW)]
         return {PASS_CHOICE: PASS, PONG_CHOICE: PONG, KONG_CHOICE: TABLE_KONG}[choice]
-    return Action("kong", question.tile) if choice == KONG_CHOICE else None
+    return KONG[question.tile] if choice == KONG_CHOICE else None
 
 
 def rule_choice(bot, view, question):
