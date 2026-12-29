@@ -79,7 +79,7 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 
 ## Log
 
-### 2026-12-29: Quick chip values for a hint button, first small trial (branch `hint-network`, not finished)
+### 2026-12-29: Quick chip values for a hint button, first small trial (branch `hint-network`)
 
 **Goal.** `ml/discard_values.py` plays hundreds of hands to the end for every question. That is too slow for the hint button of the web demo. A
 second network (`HintNet`) learns from such hands beforehand and gives the chips of every discard at once, from what the player sees.
@@ -87,27 +87,37 @@ second network (`HintNet`) learns from such hands beforehand and gives the chips
 **How.** The bot (`bppo_s0`) plays itself. At some moments every possible discard is thrown once and played to the end with the real hidden tiles
 (`ml/train_hints.py`). The network only sees what the player saw, so it learns the average over everything that could be hidden.
 
-**Results.** Trained on one CPU core and compared with the 2,000 positions of the big check. "Explains" = share of the gaps between discards, 100% = the
-exact way without luck. One seed each, and all variants were compared on the same 2,000 positions.
+**How we measure.** Against the exact tool on 2,000 other positions. "Explains" = the share of the gaps between discards that the network knows:
+0% = calls all discards equal, 100% = as good as the exact tool with endlessly many worlds. The typical gap is 4.5 chips. Everything here ran on one CPU
+core, with one training run per line.
 
-| Network | Explains |
-|---|---|
-| The bot's own scores, turned into chips (no training) | 17% ± 3% |
-| 2,137 positions | 23% ± 3% |
-| 4,243 positions | 29% ± 4% |
-| **10,775 positions** | **40% ± 5%** (typical error of a gap 3.6 chips) |
-| ... with the ordinary squared error (luck shared by all discards counts fully) | 19% ± 4% |
-| ... without swapping the suits | 31% ± 4% |
-| ... 20 passes instead of 6 | 44% ± 11% |
-| ... 20 passes, answers averaged over 12 swapped versions of the hand | 52% ± 8% (typical error 3.1 chips) |
+| Network | Positions | Explains | Averaged over 12 versions |
+|---|---|---|---|
+| The bot's own scores, turned into chips (no training) | - | 17% ± 3% | |
+| First try | 2,137 | 23% ± 3% | |
+| First try | 4,243 | 29% ± 4% | |
+| First try | 10,775 | 40% ± 5% | 41% ± 5% |
+| ... ordinary squared error (luck that all discards share counts fully) | 10,775 | 19% ± 4% | |
+| ... without swapping the suits | 10,775 | 31% ± 4% | |
+| Trained longer (12 passes) | 10,775 | 42% ± 9% | 46% ± 8% |
+| + also learns from the player's later turns | 10,775 | 49% ± 9% | 56% ± 8% |
+| **+ judges a discard by how the next turns look, lambda 0.7** | 10,775 | **55% ± 7%** | **58% ± 6%** |
+| ... lambda 0.4 | 10,775 | 47% ± 6% | 49% ± 5% |
 
-So the idea works and more positions keep helping, but this small network is not exact enough for hints yet.
+**What helped**
+- **More positions**, as expected.
+- **Counting the shared luck less.** All discards of a position are tried with the same hidden tiles, so most of the luck is the same for all of them.
+  The error is split into a shared part (weight 0.1) and what is left for each discard.
+- **12 equal versions of every hand:** the suits change places and the numbers are turned round. Used in training, and also when asking: the average
+  of the 12 answers is better than one answer (on the same positions +5 ± 3 points for the network with 12 passes).
+- **The player's later turns** in the hands that were played out anyway: about 49 more examples per position, for free.
+- **Lambda, like GAE in PPO** (`better_answers()`): most of the luck comes long after the discard. So a discard is also judged by what the network itself
+  says about this player's next turns. Together with the later turns: +14 ± 6 points on the same positions. Lambda 0.4 trusts the network too much.
 
-**Not done yet**
-- Judging a discard also by the player's next turns, like GAE in PPO (`better_answers()`), is written and has a test, but no network was trained with it.
-- `tools/check_hints.py` and `--quick` in `tools/explain_discards.py` are written but never ran. The full test suite was not run on this branch
-  (only `ml/test_hints.py`: 9 passed).
-- Full training: 100,000 hands (about 430,000 positions). Estimate from the speed of one core: 1 to 1.5 hours with 14 workers, plus the GPU training.
+**Can it improve the bot?** No. In a duplicate match (2,048 deals, one player with the hint network against three normal bots, walls from 7,500,000),
+always throwing the tile with the highest quick value lost 1.17 ± 0.35 chips per hand. Only following it when it saw more than 1 chip was level
+(−0.01 ± 0.29). So `quick_values()` calls the bot's own choice the best one, unless another tile is clearly better. The quick values are for
+explaining, not for playing.
 
 ### 2026-12-29: Chip values for bots that decide pongs and kongs themselves (branch `discard-values-pong-kong`)
 

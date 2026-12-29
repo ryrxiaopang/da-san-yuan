@@ -186,6 +186,9 @@ The old Rust project lives on the `old` branch.
     about the same for every discard of the hand.
   - All of this plays hands with `ml/playouts.py`, which must play exactly like `NetworkBot`: it asks the network about pongs and
     kongs too if the bot decides those itself. **When the bot learns to decide more (chow), change it there too.** Its test compares the two.
+  - **Quick version for a hint button (`ml/hints.py`, small trial only):** a "hint network" learns from hands in which every discard was played out with
+    the real hidden tiles, and answers at once. Less exact, and no better than the bot at choosing. So a hint names the bot's own choice as the best one,
+    unless another discard is clearly better.
   - `Game.log` / `PlayerView.history` = everything the table has seen, in order (absolute seats). It must
     only ever hold public information.
   - Walls: the reader trains on 700,000,000 up (tests from 750,000,000), example positions and checks use
@@ -399,6 +402,13 @@ python ml/train_reader.py --bot net:runs/bppo_s0.pt --hands 100000 --test-hands 
 python ml/train_reader.py --bot net:runs/bppo_s0.pt --hands 10000 --channels 64 --blocks 4 --passes 8 --out runs/reader_small.pt      # small one, 25 minutes on one CPU core
 python tools/explain_discards.py --bot net:runs/bppo_s0.pt --reader runs/reader.pt --deal 800000029 --seat 1 --turn 12 --worlds 1000 --workers 14
 python tools/check_discard_values.py --bot net:runs/bppo_s0.pt --reader runs/reader.pt --positions 2000 --worlds 64 --workers 14      # are the values honest?
+```
+Quick chip values for a hint button (one small trial so far, see PROGRESS.md):
+```bash
+python ml/train_hints.py --bot net:runs/bppo_s0.pt --hands 2500 --part 500 --test-hands 300 --passes 12 --batch 256 --first-passes 3 --refresh 3 --out runs/hints.pt      # small one, 45 minutes on one CPU core
+python tools/check_discard_values.py --bot net:runs/bppo_s0.pt --reader runs/reader.pt --positions 2000 --worlds 64 --workers 14 --out runs/check.pt      # the exact way, to compare with
+python tools/check_hints.py runs/hints.pt runs/check.pt      # how exact is it? Also saves its margins of error
+python tools/explain_discards.py --quick runs/hints.pt --deal 800000029 --seat 1 --turn 12
 ```
 Don't edit the training or evaluation scripts while a run is going: the checks start new
 processes, which would load the edited code.
