@@ -11,9 +11,9 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 | Task | Status |
 |---|---|
 | The network can answer "pass, pong or kong?" (claim head), in self-play, PPO and at the table | Done: `ml/decisions.py`, `ml/model.py` |
-| Copy a fixed pong/kong rule first, so PPO starts from the level we have (`tools/make_claim_clone.py`) | Code done and tested on tiny data. On hold since 29 Dec: PPO is tuned on discards first (see below) |
-| Short check run of PPO on discards + claims (60 rounds) | After the copy |
-| Long runs, 3 seeds, then 10,000-deal tests against the parent and against its own fixed-rule version | After the check run |
+| Copy a fixed pong/kong rule first, so PPO starts from the level we have (`tools/make_claim_clone.py`) | Done: 94.6% the same answer as the balanced bot's rule, almost as strong (see below) |
+| Short check run of PPO on discards + claims (60 rounds) | Done: healthy, its own answers are at least as good as the rule's (see below) |
+| Long runs, 3 seeds, then 100,000-deal tests against the bot they start from and against its own fixed-rule version | Running since 29 Dec |
 | Control: the same training with the fixed rule | After the long runs |
 
 ### Clone of the balanced bot (from 2026-12-23): a stronger start for RL
@@ -67,6 +67,44 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 | Save the work on a branch + PR, update docs for teammates | Done: branch `week1-clone` |
 
 ## Log
+
+### 2026-12-29: The pong/kong training starts: a better rule, a good copy, a healthy check run (branch `train-pong-kong`)
+
+**The start.** The tuning of PPO is done, so pongs and kongs are next. All 26 jobs (the copy, a short check run, three long
+runs, a control run and the matches) run one after another through `tools/run_queue.py`. They start from the best discard bot
+`r3_s2.pt` and use the tuned settings: KL weight 0, temperature 8. Every match between networks now has 100,000 deals (margin
+about ±0.05 chips per hand).
+
+**1. The better fixed rule helps the new best bot too.** With the balanced bot's pong/kong rule, `r3_s2` beats itself with
+GreedyBot's rule by **+0.343** chips per hand (95% CI +0.312 to +0.374). That is twice as much as the last 300 rounds of PPO
+brought, and it needs no training. So there are two bots to compare with from now on:
+- *parent* = `r3_s2` as it was, with GreedyBot's rule. Beating it is easy now: the new rule alone does it.
+- *start* = `r3_s2` with the balanced rule. **Only beating this one shows that the training itself helps.**
+
+**2. The copy of that rule** (the new head learns it from 81,920 hands, the discards stay exactly the same)
+
+| Check | Result |
+|---|---|
+| Same answer as the rule on about 39,000 questions from other hands | 94.6% |
+| ... where the rule passes / where it pongs / my own kongs | 92.6% / 96.2% / 93.3% |
+| Tries another answer while training (needed to learn anything) | 17% of the questions |
+| Lambda for pongs, measured again: how much of what happens later counts | 0.5, the same as for discards |
+| The copy against the rule itself, 100,000 deals | −0.020 (95% CI −0.039 to +0.000): almost as strong |
+
+**3. The check run: 60 rounds of PPO on discards, pongs and kongs.** With KL weight 0 nothing holds the answers near the copied
+rule any more. So this run had to show whether they run away.
+
+| Rounds | 1 | 2 to 6 | 7 to 15 | 16 to 30 | 31 to 45 | 46 to 60 |
+|---|---|---|---|---|---|---|
+| Answers that differ from the rule | 5.7% | 8.1% | 11.2% | 13.2% | 14.1% | 13.6% |
+| Takes the tile (the rule on the same questions) | 60% (60%) | 57% (57%) | 54% (57%) | 52% (57%) | 52% (56%) | 54% (57%) |
+| Distance from the copy (KL) | 0.01 | 0.06 | 0.14 | 0.20 | 0.22 | 0.22 |
+| How unsure it is (entropy) | 0.34 | 0.26 | 0.19 | 0.15 | 0.14 | 0.13 |
+
+They don't run away: the answers change quickly for about 30 rounds and then settle. And are they better or worse than the rule's?
+The network plays against the same network with the fixed rule deciding its pongs again, so only the pongs and kongs differ:
+**+0.029 chips per hand for its own answers (95% CI −0.001 to +0.058, 100,000 deals)**. So they are at least as good after only
+60 rounds. The long runs keep KL weight 0.
 
 ### 2026-12-29: PPO round 3: the tuned settings confirmed, a new best bot (branch `ppo-tuning`)
 
