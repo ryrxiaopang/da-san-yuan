@@ -134,41 +134,53 @@ def all_log_probs(network, rows, temperature, chunk=32768):
 
 
 def ppo_update(model, clone, optimizer, rows, advantage, temperature, epochs=3, minibatch=8192,
-               clip=0.2, target_kl=0.01, kl_weight=0.02, entropy_weight=0.0):
-    """Learn from one batch of hands. Returns numbers for the log."""
+               clip=0.2, target_kl=0.01, kl_weight=0.02, entropy_weight=0.0, sample=32768):
+    """Learn from one batch of hands. Returns numbers for the log. They come from a sample of the rows, spread
+    evenly over the batch: measuring all of them would take a third of the time."""
     n = len(rows["actions"])
     chosen = rows["actions"][:, None]
     old_all = all_log_probs(model, rows, temperature)         # the network that played these hands
     old = old_all.gather(1, chosen)[:, 0]
-    clone_all = all_log_probs(clone, rows, temperature)
+    some = torch.arange(0, n, max(1, n // sample), device=old.device)
+    some_of = some_rows(rows, some)
+    old_all = old_all[some]
+    clone_all = all_log_probs(clone, rows if kl_weight else some_of, temperature)       # the rope needs every row
+    # float16 can't hold very small numbers. So the loss is made bigger for the way back, and the result smaller again.
+    scaler = torch.amp.GradScaler(old.device.type, init_scale=4096, enabled=model.body_type == torch.float16)
     steps, grad = 0, 0.0
     for epoch in range(1, epochs + 1):
         for pick in torch.randperm(n, device=old.device).split(minibatch):
             log_probs = F.log_softmax(choice_scores(model, some_rows(rows, pick)) / temperature, dim=1)
             new = log_probs.gather(1, chosen[pick])[:, 0]
             objective = clipped_objective(new, old[pick], advantage[pick], clip).mean()
-            entropy = -(log_probs.exp() * log_probs).sum(1).mean()
-            kl_clone = (log_probs.exp() * (log_probs - clone_all[pick])).sum(1).mean()
-            loss = -objective + kl_weight * kl_clone - entropy_weight * entropy
+            loss = -objective
+            if kl_weight:
+                loss = loss + kl_weight * (log_probs.exp() * (log_probs - clone_all[pick])).sum(1).mean()
+            if entropy_weight:
+                loss = loss + entropy_weight * (log_probs.exp() * log_probs).sum(1).mean()
             optimizer.zero_grad()
-            loss.backward()
-            grad += torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0).item()     # size before clipping
-            optimizer.step()
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            grad = grad + torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)      # size before clipping
+            scaler.step(optimizer)
+            scaler.update()
             steps += 1
         # How far has it moved from the network that played? Too far = stop using this batch.
-        now = all_log_probs(model, rows, temperature)
+        now = all_log_probs(model, some_of, temperature)
         kl_old = (old_all.exp() * (old_all - now)).sum(1).mean().item()
         if kl_old > target_kl:
             break
-    ratio = (now.gather(1, chosen)[:, 0] - old).exp()
+    if kl_weight:
+        clone_all = clone_all[some]
+    ratio = (now.gather(1, chosen[some])[:, 0] - old[some]).exp()
     kl, unsure = (now.exp() * (now - clone_all)).sum(1), -(now.exp() * now).sum(1)
     changed = (now.argmax(1) != clone_all.argmax(1)).float()
-    stats = {"epochs": epoch, "steps": steps, "kl_old": kl_old, "grad": grad / steps,
+    stats = {"epochs": epoch, "steps": steps, "kl_old": kl_old, "grad": float(grad) / steps,
              "clipped": ((ratio - 1).abs() > clip).float().mean().item(),
              "kl": kl.mean().item(), "entropy": unsure.mean().item(), "changed": changed.mean().item()}
     def about(ask):
         """The same numbers for some of the questions only. "takes" = how often it doesn't pass."""
-        favourite, rule = now[ask].argmax(1), rows["rule"][ask]
+        favourite, rule = now[ask].argmax(1), some_of["rule"][ask]
         return {"claims": ask.float().mean().item(), "claims_kl": kl[ask].mean().item(),
                 "claims_entropy": unsure[ask].mean().item(), "claims_changed": changed[ask].mean().item(),
                 "claims_moved": (old_all.exp() * (old_all - now)).sum(1)[ask].mean().item(),
@@ -177,8 +189,8 @@ def ppo_update(model, clone, optimizer, rows, advantage, temperature, epochs=3, 
                 "unlike_rule": (favourite != rule).float().mean().item()}
 
     if "rule" in rows:
-        chow = chow_questions(rows)
-        pong = (rows["rule"] >= 0) & ~chow
+        chow = chow_questions(some_of)
+        pong = (some_of["rule"] >= 0) & ~chow
         if pong.any():
             stats.update(about(pong))
         if chow.any():

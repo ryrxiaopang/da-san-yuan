@@ -209,6 +209,43 @@ def test_learns_the_rewarded_answer_to_pong_questions(played_claims, wanted):
     assert (stats["takes"] > 0.8) == (wanted == PONG_CHOICE)
 
 
+@pytest.mark.parametrize("kl_weight", [0.0, 0.02])
+def test_measuring_only_a_sample_changes_nothing_about_the_lesson(played_claims, kl_weight):
+    rows, _ = played_claims
+    advantage = torch.randn(len(rows["actions"]))
+    networks, logs = [], []
+    for sample in (10**9, 40):                                 # every row, or about 40 of them
+        torch.manual_seed(3)                                   # the same order of the rows
+        model = small_network(claim_head=True)
+        logs.append(ppo_update(model, small_network(claim_head=True), torch.optim.Adam(model.parameters(), lr=1e-3),
+                               rows, advantage, 2.0, minibatch=64, target_kl=1.0, kl_weight=kl_weight, sample=sample))
+        networks.append(model.state_dict())
+    assert all(torch.equal(weight, networks[1][name]) for name, weight in networks[0].items())
+    assert logs[0]["steps"] == logs[1]["steps"] and logs[0]["kl"] != logs[1]["kl"]
+    assert logs[1]["kl"] == pytest.approx(logs[0]["kl"], rel=0.5)
+
+
+def test_short_numbers_teach_almost_the_same_lesson(played_claims):
+    """The body may calculate with 16-bit numbers. That gives nearly the same scores, and one step moves every part of the
+    network in nearly the same direction."""
+    rows, _ = played_claims
+    advantage = torch.randn(len(rows["actions"]))
+    moves, scores = [], []
+    for body_type in (None, torch.bfloat16):
+        model = small_network(claim_head=True)
+        model.body_type = body_type
+        scores.append(all_log_probs(model, rows, 1.0))
+        ppo_update(model, small_network(claim_head=True), torch.optim.SGD(model.parameters(), lr=1.0), rows, advantage,
+                   2.0, epochs=1, minibatch=10**9, kl_weight=0.0)
+        start = small_network(claim_head=True).state_dict()
+        moves.append({name: weight - start[name] for name, weight in model.state_dict().items()})
+    allowed = rows["masks"]
+    assert scores[1].dtype == torch.float32 and 0 < (scores[0] - scores[1])[allowed].abs().max() < 0.05
+    for name, move in moves[0].items():
+        if move.norm() > 1e-6:                                 # the value head doesn't learn here
+            assert torch.cosine_similarity(move.flatten(), moves[1][name].flatten(), dim=0) > 0.99, name
+
+
 def test_claim_numbers_in_the_log_only_count_the_questions(played_claims):
     rows, _ = played_claims
     model = small_network(claim_head=True)
