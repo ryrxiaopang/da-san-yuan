@@ -10,10 +10,12 @@ import sys
 import torch
 
 from bots.greedy_bot import GreedyBot
+from bots.random_bot import RandomBot
 from engine.game import Game
 from engine.tiles import EAST, SOUTH, parse_tiles
 from engine.view import view_for
-from ml.encode import NUM_PLANES, encode
+from ml.encode import NUM_PLANES, encode, encode_bytes
+from ml.packed import pack_states
 
 
 def views_from_a_hand(seed=3, stop_after=40):
@@ -42,6 +44,21 @@ def test_shape_and_range():
         assert state.shape == (NUM_PLANES, 34) and state.dtype == torch.float16
         assert mask.shape == (34,) and mask.dtype == torch.bool
         assert state.min() >= 0 and state.max() <= 1
+
+
+def test_encode_bytes_is_the_same_grid():
+    """The fast way must give exactly the bytes that packing the slow grid gives. Every view of whole hands, also when
+    someone else throws a tile. The random bots pong, chow and kong a lot."""
+    checked, melds = 0, 0
+    for seed in range(16):
+        game = Game(dealer=seed % 4, prevailing=seed % 3, seed=seed)
+        bot = RandomBot(seed) if seed % 2 else GreedyBot()
+        while not game.is_over():
+            view = view_for(game, game.to_act())
+            assert encode_bytes(view) == pack_states(encode(view)[0][None]).numpy().tobytes()
+            checked, melds = checked + 1, max(melds, len(sum(view.melds, [])))
+            game.apply(view.seat, bot.choose_action(view))
+    assert checked > 1000 and melds > 20
 
 
 def test_every_line_says_what_claude_md_says():

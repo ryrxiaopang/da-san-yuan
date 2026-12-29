@@ -137,6 +137,8 @@ def chips_after(game, bot, view, todo, choice):
 
 def study(job):
     """Run by each worker: play some hands. Returns one record per question."""
+    import torch
+    torch.set_num_threads(1)                               # one core per worker: together they use all cores
     first, count, network, chows = job
     bot = make_bot("net", network)
     rules = {name: rule() for name, rule in RULES.items() if chows or name != "bal.chow"}

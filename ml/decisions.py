@@ -133,7 +133,10 @@ class FixedRules:
 
     def choose_action(self, view):
         action = self.claims.choose_action(view) if self.claims else PASS
-        if action == PASS and self.chows and can_chow(view):
-            only_chows = [a for a in view.legal if a.kind in ("chow", "pass")]
-            action = self.chows.choose_action(replace(view, legal=only_chows))
-        return action
+        return self.chow_or_pass(view) if action == PASS else action
+
+    def chow_or_pass(self, view):
+        """What the chow rule does when this player doesn't want a pong or a kong."""
+        if self.chows is None or not can_chow(view):
+            return PASS
+        return self.chows.choose_action(replace(view, legal=[a for a in view.legal if a.kind in ("chow", "pass")]))

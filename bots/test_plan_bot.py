@@ -8,13 +8,13 @@ import random
 
 from bots.greedy_bot import GreedyBot
 from bots.plan_bot import (
-    BalancedBot, BalancedChowBot, BalancedDiscardBot, HighTaiBot, flush_distance, pongs_distance,
+    BalancedBot, BalancedChowBot, BalancedDiscardBot, HighTaiBot, closer_to_plan, flush_distance, pongs_distance,
     runs_distance, win_tai,
 )
 from bots.test_bots import discards_for, make_view, play, tile
 from engine.game import PASS, WIN, Action, Game
 from engine.scoring import Meld
-from engine.shanten import shanten
+from engine.shanten import orphans_shanten, shanten
 from engine.tiles import counts_of, parse_tiles, suit
 from engine.view import view_for
 
@@ -59,6 +59,57 @@ def test_special_plans_are_never_closer_than_any_hand():
         assert runs_distance(c, (27, 31, 32, 33)) >= base
         for s in range(3):
             assert flush_distance(c, 0, s, False) >= flush_distance(c, 0, s, True) >= base
+
+
+# ------------------------------------------------------------ which tiles help? (the short cuts must be exact)
+def tiles_that_help(counts, helps):
+    """The slow way: add every tile in turn (there is no fifth copy) and see whether it helps."""
+    counts, found = list(counts), []
+    for t in range(34):
+        if counts[t] < 4:
+            counts[t] += 1
+            if helps(tuple(counts)):
+                found.append(t)
+            counts[t] -= 1
+    return found
+
+
+def test_closer_to_plan_finds_the_same_tiles_as_trying_them_all():
+    rng = random.Random(1)
+    wall = [t for t in range(34) for _ in range(4)]
+    one_suit = [t for t in wall if t < 9 or t >= 27]          # hands that are close to a flush
+    valued = (27, 31, 32, 33)
+    for i in range(150):
+        n = i % 4                                             # melds on the table
+        c = tuple(counts_of(rng.sample(one_suit if i % 3 == 0 else wall, 13 - 3 * n)))
+        distances = {"any hand": lambda c: shanten(c, n), "all pongs": lambda c: pongs_distance(c, n),
+                     "half flush 0": lambda c: flush_distance(c, n, 0, True),
+                     "full flush 2": lambda c: flush_distance(c, n, 2, False),
+                     "ping hu": lambda c: runs_distance(c, valued, n)}
+        if n == 0:                                            # this one needs a closed hand
+            distances["thirteen orphans"] = orphans_shanten
+        for name, distance in distances.items():
+            now = distance(c)
+            assert sorted(closer_to_plan(name, c, n, valued)) == tiles_that_help(c, lambda c: distance(c) < now)
+
+
+def test_better_draws_finds_the_same_tiles_as_trying_them_all():
+    for bot in (BalancedBot(), HighTaiBot(), BalancedChowBot()):
+        some = 0
+        for seed in range(3):
+            game = Game(seed=seed)
+            while not game.is_over():
+                view = view_for(game, game.to_act())
+                if view.phase == "turn":
+                    for thrown in {bot.choose_discard(view), min(view.hand)}:
+                        c, melds = counts_of(view.hand), view.my_melds
+                        c[thrown] -= 1
+                        now = bot.best_value(c, melds, view)
+                        slow = tiles_that_help(c, lambda c: bot.best_value(c, melds, view) > now)
+                        assert sorted(bot._better_draws(c, melds, view)) == slow
+                        some += len(slow) > 0
+                game.apply(view.seat, bot.choose_action(view))
+        assert some > 50
 
 
 # ------------------------------------------------------------ playstyle: one decision each

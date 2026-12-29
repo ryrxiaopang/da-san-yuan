@@ -10,7 +10,7 @@ A bot that learns Singapore mahjong: first by copying a rule-based greedy bot (b
 
 ```bash
 pip install -r requirements.txt
-python -m pytest engine bots ml tools -q   # should print "226 passed"
+python -m pytest engine bots ml tools -q   # should print "249 passed, 1 skipped", or "250 passed" with an NVIDIA graphics card
 ```
 
 To train on an NVIDIA GPU, install the CUDA build of PyTorch (see "GPU setup"
@@ -49,5 +49,5 @@ it favoured each tile. It only reads the training files, so it can stay open whi
 | 2. Rule-based bots | Built and tested. GreedyBot (fast), plus three other playstyles: balanced (strongest so far, +0.986 chips per hand vs GreedyBot), high tai and defensive |
 | 3. Data collection | Built and tested |
 | 4. Behavioural cloning | Copies GreedyBot on 98.4% (ResNet) / 99.2% (suitgrid) of discards in fresh hands |
-| 5. Reinforcement learning | REINFORCE (`ml/train_reinforce.py`) and PPO (`ml/train_ppo.py`) from the clone both beat GreedyBot: PPO +0.152 to +0.159 chips per hand over 3 seeds, REINFORCE +0.120 to +0.148, level with each other; PPO with a weaker pull to the clone +0.386 to +0.474, and it beats the first PPO bots. **PPO from a clone of the balanced bot beats the balanced bot by +0.43 to +0.47 and GreedyBot by +1.27 to +1.35** (3 seeds). 300 more rounds of self-play: +0.69 vs the balanced bot (1 seed), the best bot so far. Next steps: the network also decides pongs and kongs, then chows (`ml/decisions.py`, code ready for both, training to come) |
+| 5. Reinforcement learning | REINFORCE (`ml/train_reinforce.py`) and PPO (`ml/train_ppo.py`) from the clone both beat GreedyBot: PPO +0.152 to +0.159 chips per hand over 3 seeds, REINFORCE +0.120 to +0.148, level with each other; PPO with a weaker pull to the clone +0.386 to +0.474, and it beats the first PPO bots. **PPO from a clone of the balanced bot beats the balanced bot by +0.43 to +0.47 and GreedyBot by +1.27 to +1.35** (3 seeds). 300 more rounds of self-play: +0.69 vs the balanced bot (1 seed). 300 more with tuned settings: another +0.12 to +0.16 against that bot (3 seeds), the best so far. Next steps: the network also decides pongs and kongs, then chows (`ml/decisions.py`, code ready for both, training to come) |
 | 6. Evaluation | Duplicate matches built (`tools/evaluate.py`); both clones level with GreedyBot over 10,000 deals |

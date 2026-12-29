@@ -7,11 +7,11 @@ import torch
 
 from ml.decisions import FIRST_CHOW, KONG_CHOICE, PASS_CHOICE, PONG_CHOICE
 from ml.encode import NUM_PLANES
-from ml.model import build_model
+from ml.model import build_model, load_model
 from ml.packed import unpack_states
-from ml.train_ppo import (advantages, all_log_probs, chow_questions, clipped_objective, gae, main, ppo_update,
-                          train_critic)
-from ml.train_reinforce import SelfPlay, reinforce_step
+from ml.train_ppo import (advantages, all_log_probs, chow_questions, clipped_objective, critic_summaries, gae, main,
+                          ppo_update, scale_advantage, train_critic, train_value_head)
+from ml.train_reinforce import SelfPlay, critic_values, reinforce_step
 
 
 def small_network(claim_head=False, chow_head=False):
@@ -122,6 +122,17 @@ def test_critic_training_only_moves_the_value_head(played):
     assert moved and all(k.startswith("value_head.") for k in moved)
 
 
+def apart(one, other, start):
+    """How far apart are two networks that were trained from the same `start`? 0 = equal. 0.5 = the gap between them is half
+    as big as the way they moved. Measured for each part of the network (its body, each head); returns the largest."""
+    gap, way = {}, {}
+    for name in one:
+        part = name.split(".")[0]
+        gap[part] = gap.get(part, 0) + (one[name] - other[name]).pow(2).sum().item()
+        way[part] = way.get(part, 0) + (one[name] - start[name]).pow(2).sum().item()
+    return max((gap[part] / way[part]) ** 0.5 for part in gap)
+
+
 @pytest.mark.parametrize("claim_head, chow_head", [(False, False), (True, False), (True, True)])
 def test_resume_carries_on_exactly(tmp_path, claim_head, chow_head):
     """3 iterations in one go must give the same network as 2 iterations, a 'power cut', and a
@@ -136,10 +147,10 @@ def test_resume_carries_on_exactly(tmp_path, claim_head, chow_head):
     straight = torch.load(tmp_path / "straight.pt", map_location="cpu")["state_dict"]
     resumed = torch.load(tmp_path / "cut.pt", map_location="cpu")["state_dict"]
     start = small_network(claim_head, chow_head).state_dict()
-    # The GPU adds numbers up in a slightly different order from run to run, so allow a tiny
-    # difference (1e-5). Training itself moved the weights about 100 times further than that.
-    for name in straight:
-        assert torch.allclose(straight[name], resumed[name], atol=1e-5), name
+    # On the CPU the two are exactly equal. The GPU adds numbers up in a slightly different order from run to run, so allow
+    # a small gap: 1% of the way they moved. Tried out with mistakes made on purpose: rounding-sized noise gives up to 0.6%,
+    # forgetting the critic's progress 4% or more, forgetting Adam's memory, the random numbers or the next deals 27% or more.
+    assert apart(straight, resumed, start) < 0.01
     assert max((straight[k] - start[k]).abs().max().item() for k in straight) > 1e-3
     lines = [json.loads(line) for line in open(tmp_path / "cut.jsonl")]
     assert [line["iteration"] for line in lines] == [1, 2, 3]
@@ -154,6 +165,17 @@ def test_choose_seats_keeps_two_network_seats():
     assert 400 < len(seats) < 600                                          # about half the games
     assert all(names.count("net") == 2 for names in seats.values())
     assert choose_seats(10, [], 0.5, random.Random(0)) == {}               # no opponents: self-play only
+
+
+def test_scale_advantage():
+    raw = torch.tensor([0.0, 1.0, -1.0, 0.5, -0.5] * 20 + [30.0])
+    assert torch.equal(scale_advantage(raw), raw)                          # both options off: nothing changes
+    scaled = scale_advantage(raw, normalize=True)
+    assert abs(scaled.mean()) < 1e-5 and abs(scaled.std() - 1) < 1e-5
+    assert torch.equal(scaled.argsort(stable=True), raw.argsort(stable=True))      # same order as before
+    capped = scale_advantage(raw, cap=3.0)
+    assert torch.equal(capped[:-1], raw[:-1])                              # normal hands are untouched
+    assert torch.isclose(capped[-1], raw.mean() + 3 * raw.std())           # the freak hand is pulled in
 
 
 # ------------------------------------------------------------ pongs and kongs
@@ -283,8 +305,26 @@ def test_each_kind_of_question_has_its_own_lambda(played_chows):
         assert kind.any() and torch.equal(result[kind], gae(rows, values, returns, lam)[kind])
 
 
-def test_a_network_with_a_fixed_chow_rule_cannot_be_trained(tmp_path):
-    """Nobody would chow in training, but it would at the table."""
+def test_a_network_with_a_fixed_chow_rule_keeps_that_rule(tmp_path, capsys):
+    """It chows by the rule in training too, and it learns everything else."""
     init = save_small_network(tmp_path / "ruled.pt", True, chow_rule="balanced")
-    with pytest.raises(SystemExit):
-        main(["--init", init, "--out", str(tmp_path / "x.pt")])
+    main(["--init", init, "--deals", "4", "--repeats", "2", "--workers", "0", "--baseline", "critic", "--iterations", "1",
+          "--out", str(tmp_path / "x.pt")])
+    log = capsys.readouterr().out
+    assert "chows by the fixed rule (balanced)" in log and "pong/kong questions" in log and "chow questions" not in log
+    trained = load_model(tmp_path / "x.pt")
+    assert trained.chow_rule == "balanced" and trained.chow_head is None and trained.claim_head is not None
+
+
+def test_training_the_value_head_from_summaries_is_the_same_lesson(played):
+    rows, chips = played
+    returns = chips[rows["game"], rows["seat"]] / 16
+    slow, fast = small_network(), small_network()
+    summaries = critic_summaries(fast, rows)
+    assert torch.allclose(fast.value_head(summaries)[:, 0], critic_values(slow, rows), atol=1e-6)
+    for network, lesson in ((slow, lambda o: train_critic(slow, o, rows, returns, minibatch=32)),
+                            (fast, lambda o: train_value_head(fast.value_head, o, summaries, returns, minibatch=32))):
+        torch.manual_seed(0)                                               # the same minibatches
+        lesson(torch.optim.Adam(network.value_head.parameters(), lr=1e-3))
+    for a, b in zip(slow.value_head.parameters(), fast.value_head.parameters()):
+        assert torch.allclose(a, b, atol=1e-5)

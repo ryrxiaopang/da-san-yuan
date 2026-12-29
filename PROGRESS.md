@@ -18,15 +18,17 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 |---|---|
 | Find out on practice hands when a chow pays, and make that the starting rule (`BalancedChowBot`) | Done: `bots/plan_bot.py` |
 | The network can answer "chow, and which run?" (chow head), in self-play, PPO and at the table | Done: `ml/decisions.py`, `ml/model.py` |
-| Copy the rule (`tools/make_claim_clone.py --chow`), check run, 3 long runs, 10,000-deal tests, control run | Commands written and rehearsed, not started. The pong/kong bots have to be checked first |
+| Is that rule right, and does the network copy it well? | Done 29 Dec: the rule stays, and the copy learns from 3.5 times as many hands |
+| Training that keeps the fixed chow rule, for a fair control run | Done 29 Dec: `ml/train_ppo.py` |
+| Copy the rule (`tools/make_claim_clone.py --chow`), check run, 3 long runs, 100,000-deal tests, control run | Commands written and rehearsed, not started. The pong/kong bots have to be checked first |
 
 ### Learned pongs and kongs (from 2026-12-28): step 3 of the roadmap
 
 | Task | Status |
 |---|---|
 | The network can answer "pass, pong or kong?" (claim head), in self-play, PPO and at the table | Done: `ml/decisions.py`, `ml/model.py` |
-| Copy a fixed pong/kong rule first, so PPO starts from the level we have (`tools/make_claim_clone.py`) | Code done and tested on tiny data; the real run is next |
-| Short check run of PPO on discards + claims (60 rounds) | Waiting for the PC |
+| Copy a fixed pong/kong rule first, so PPO starts from the level we have (`tools/make_claim_clone.py`) | Code done and tested on tiny data. On hold since 29 Dec: PPO is tuned on discards first (see below) |
+| Short check run of PPO on discards + claims (60 rounds) | After the copy |
 | Long runs, 3 seeds, then 10,000-deal tests against the parent and against its own fixed-rule version | After the check run |
 | Control: the same training with the fixed rule | After the long runs |
 
@@ -58,6 +60,7 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 | PPO with a weaker pull toward the clone (KL weight 0.005) | Done: +0.39 to +0.47 vs GreedyBot, beats the first PPO bots (see below) |
 | PPO from the balanced-bot clone, new scoring | Done: beats the balanced bot by +0.43 to +0.47 over 3 seeds (see below) |
 | PPO training resumes after a power cut | Done: `--resume` |
+| PPO tuning (KL penalty, exploration, reward scaling) and round 3 | Done: no big win from settings; 300 more rounds give +0.12 to +0.16 vs the round 2 bot (see below) |
 | PPO round 2: carry on from the round 1 bots, with style bots at the table or self-play only | Done: a small gain (+0.09 to +0.22 vs round 1); self-play only is the best bot (see below) |
 
 ### Winter Week 2 (from 2026-12-14): fair evaluation, and a critic for RL
@@ -80,6 +83,250 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 | Save the work on a branch + PR, update docs for teammates | Done: branch `week1-clone` |
 
 ## Log
+
+### 2026-12-29: Training can keep the fixed chow rule (branch `learn-chow`)
+
+**Why.** The chow plan ends with a control run: the same training without the new thing, to see what the new thing brings.
+In the first plan nobody ever chowed in that run. That comparison is too easy, because we know already that chowing by the fixed
+rule is worth about 0.3 chips per hand. The real question is whether *learned* chows are better than that rule. And because
+the network copies the rule badly, a bot that keeps the fixed rule might even be the stronger one.
+
+**What changed.** `ml/train_ppo.py` can now start from a network that chows by a fixed rule (`chow_rule: balanced` in its
+file). The network first says whether it wants a pong or a kong. If not, the rule decides about the chow. Before, training refused
+such a network, because nobody would have chowed. The control run now starts from the same bot as the long runs, with the same
+settings. The only difference is who decides the chows.
+
+Matches use the same code: a fixed chow rule now works in the processes that play the hands, without asking the network again.
+
+**Checked.** Training games with the fixed chow rule are exactly the games of four such bots at a table, both with the
+network's own pongs and with a fixed pong rule. Two matches with a real network (200 hands) gave exactly the same hands as
+before the change.
+
+**How to check:** `python -m pytest ml/test_chow.py ml/test_ppo.py ml/test_tables.py -q`
+
+### 2026-12-29: The fixed chow rule is right, but the network copied it badly (branch `learn-chow`)
+
+**Why.** The chow training will start from a copy of a fixed rule: chow only if that brings the hand a full step closer
+without losing a tai (`BalancedChowBot`). While the PC tuned PPO, one processor core checked two things: is that rule right,
+and does the network copy it well?
+
+**Is the rule right? Yes.** One of the round 3 bots (`r3_s0`, with quick copies of the better pong rule and of this chow rule)
+played 25,000 practice hands against itself. Each of its 204,000 chances to chow was played to the end both ways on the same
+wall (with the tool of pull request 15). Worth = chips after the chow minus chips after passing.
+
+| The bot could chow, and ... | Per 100 hands | Worth of the chow |
+|---|---|---|
+| **the rule chows** | 60 | **+2.30 ± 0.45** |
+| ... my hand is open already | 49 | +2.49 ± 0.49 |
+| ... my hand is still closed | 11 | +1.27 ± 1.14 |
+| **the rule passes** | 753 | **−3.20 ± 0.15** |
+| ... closed hand, a step closer, but a tai lost (the closest call) | 220 | −0.70 ± 0.24 |
+| ... open hand, no step closer | 70 | −1.36 ± 0.40 |
+
+A looser rule that also takes those closest calls would cost 0.38 ± 0.13 chips per hand for each player, and never chowing
+0.34 ± 0.07. So the limit of 1.5 in `bots/plan_bot.py` stays.
+
+**Can the network learn better chows from these results? No.** Learning which answer brought more chips (the extra step of
+pull request 15) made its chows worse than the rule: −0.09 ± 0.04 chips per question, and still −0.07 ± 0.04 if it could also see
+the rule's own estimate of the hand. It is the same as with pongs, so that step stays out of this plan too.
+
+**Does the network copy the rule well? No, and that was easy to miss.** After learning from 177,000 questions the new head gave
+the rule's answer 95.7% of the time. That sounds good, but the rule chows at only 7 of 100 chances: a network that never chows
+would score 92.6%. Of the rule's chows it found only 57%. (For pongs and kongs the same check is fine: 95% of the rule's
+answers, and the few other answers cost nothing.)
+
+| Way of copying | Finds of the rule's chows | Chows where the rule passes |
+|---|---|---|
+| as planned until now | 57% | 1.2% |
+| bigger steps at the start, then smaller and smaller ones | 62% | 1.4% |
+| ... with a quarter of the hands | 52% | 1.8% |
+| ... and the whole network learns, pulled back to its old discards and pongs | 70% | 1.0% |
+
+A bigger head, or learning the rule's own estimate first, brought almost nothing (57% to 65%).
+
+**Changed in `tools/make_claim_clone.py`**
+- The steps (the learning rate) start 3 times bigger and shrink toward 0. This is also for pongs and kongs.
+- `--chow` learns from 100 more batches: 287,000 hands instead of 82,000. Only the chow questions of the extra hands are kept, so
+  they need little memory. That takes about 10 minutes more, an estimate from the speed of the PPO runs.
+
+Every time the hands doubled, the copy lost about a sixth of its mistakes. If that goes on, it will find about 80% of the
+chows. That is a guess: `copy.json` will show the real number ("rule chows"). Letting the whole network learn stays out for now.
+It would change 1% of the discards before the training has even started, more hands should bring as much, and PPO trains
+the whole network anyway.
+
+**How to check:** `python -m pytest tools/test_claims.py -q`. A new test makes sure that the extra hands bring exactly the same
+questions as normal ones.
+
+### 2026-12-29: PPO round 3: the tuned settings confirmed, a new best bot (branch `ppo-tuning`)
+
+**Runs.** 300 more rounds from the best bot (`r2_selfplay_s0.pt`), self-play only. Three seeds with the best pair of the
+tuning (KL weight 0, temperature 8) and one control run with the old settings (KL weight 0.005, temperature 5). All runs
+were healthy, about 55 minutes each.
+
+**Final scores** (chips per hand; the first two columns are 100,000 deals with a margin of ±0.05, on deals never used before;
+the others 10,000 deals with a margin of ±0.16 to ±0.24):
+
+| Network | 3 of the bot it started from | 3 of the control run | 3 balanced | mixed table | 3 defensive | 3 GreedyBots | 3 hightai |
+|---|---|---|---|---|---|---|---|
+| New settings, `r3_s0` | +0.126 | +0.043 | +0.714 | +1.668 | +1.611 | +1.610 | +2.925 |
+| New settings, `r3_s1` | +0.118 | +0.057 | +0.701 | +1.741 | +1.680 | +1.640 | +3.072 |
+| **New settings, `r3_s2`** | **+0.163** | −0.002 | +0.652 | +1.725 | +1.594 | +1.575 | +3.056 |
+| Old settings, `r3_old` | +0.086 | | +0.747 | +1.692 | +1.674 | +1.613 | +2.991 |
+
+**What this shows**
+- **All four bots beat the bot they started from**, by about 0.09 to 0.16 chips per hand. PPO still improves on discards.
+- **Most of that comes from training longer, not from the new settings.** The new settings lead the old ones by 0.03 to 0.05
+  on average, one of the three direct matches is level, and there is only one control run. So: not worse, perhaps
+  slightly better. The +0.078 of the tuning was partly luck.
+- **Against the balanced bot nothing changed that these tests can see** (+0.65 to +0.75, was +0.69).
+- Best bot now: `runs/r3_s2.pt`, picked by the match against the starting bot. The three seeds are nearly equal.
+
+**Decision:** use KL weight 0 and temperature 8 from now on. The gains per round are getting small, so the next step is letting
+the network decide pongs and kongs.
+
+### 2026-12-29: Tuning PPO on discards: KL penalty, exploration, reward scaling (branch `ppo-tuning`)
+
+**Question:** round 2 gained little (+0.09 to +0.22). Are the settings holding PPO back?
+
+**New options in `ml/train_ppo.py`:** `--normalize-advantage` (divide each batch's advantages by their spread) and
+`--advantage-cap 3` (one freak hand cannot count for more than 3 spreads). The history file now also has the size of the
+gradient and the spread of the advantages. The critic learns from ready-made summaries, because its body never changes:
+the same lesson (tested), but 0.1 s a round instead of 4 s.
+
+**How it was compared:** every run starts from `bppo_s0.pt` with seed 13, plays 200 rounds, and changes one thing. Then
+it plays 100,000 deals (from deal 7,000,000, kept for choosing settings) against `r2_selfplay_s0_200.pt`, which is
+today's settings at the same point: KL weight 0.005, temperature 5, no entropy bonus.
+
+| Change | Chips per hand vs today's settings | 95% CI |
+|---|---|---|
+| KL weight 0 and temperature 8 | **+0.078** | +0.026 to +0.129 |
+| normalized advantages, cap 3 | +0.047 | +0.002 to +0.093 |
+| KL weight 0 | +0.044 | −0.005 to +0.094 |
+| temperature 8 | +0.043 | +0.001 to +0.085 |
+| entropy bonus 0.01 | +0.030 | −0.013 to +0.072 |
+| KL weight 0, temperature 8, normalized, cap 3 | +0.014 | −0.037 to +0.065 |
+| learning rate 1.5e-4 (3 times higher) | +0.009 | −0.035 to +0.053 |
+| 2,048 different deals a round (was 256, each played 8 times) | +0.006 | −0.035 to +0.046 |
+| nothing (seed 14 instead of 13) | −0.011 | −0.051 to +0.029 |
+
+**What it says:** no setting makes a big difference, so the settings were not what held PPO back.
+
+**How far to trust it:** the CI covers the luck of the deals, not the luck of the training run, and each row is a single
+run. The best of nine is also partly the luckiest of nine, and adding a change that helped alone made the best pair look
+worse. So the best pair had to prove itself again from another start, with other seeds and on other deals.
+
+Not run: temperature 3 (more exploration was the better direction) and KL weight 0.02 (lost to 0.005 on 2026-12-23).
+
+### 2026-12-29: The faster matches work with chows too (branch `learn-chow`)
+
+The chow code now has `faster-matches` in it (the two entries below). New: a network player at the tables also says whether
+it may chow, and which fixed rule could decide that (`NetSeat` in `ml/tables.py`).
+
+**Checked, with small tests on the processor.** The old and the new chow code give exactly the same
+- training games: 40,303 rows, for every way to decide about chows, with and without worker processes;
+- matches, for all the names of `tools/evaluate.py` (`net-nochow`, `net-balancedchow`, ...);
+- moves of the chow bot in 4,678 positions, and the same value for every possible chow.
+
+All tests pass, except one that needs the graphics card and was skipped.
+
+### 2026-12-29: The rule-based bots think faster, with the same choices (branch `faster-matches`)
+
+**Why.** In a match against the balanced bot, that bot's own thinking took three quarters of the time, and the graphics
+card can't help with it. GreedyBot uses the same calculations, and so does the "balanced" rule for pongs and kongs, which
+is worked out for every pong/kong question during training.
+
+**What changed**
+- *A drawn tile only changes its own suit* (`engine/shanten.py`). To find the tiles that would help a hand, the old code
+  worked out the whole hand again for every tile. Now the rest of the hand is worked out once, and only the suit of the
+  drawn tile is tried again. Small patterns are remembered, because the same ones come up all the time.
+- *The balanced and high-tai bots skip what can't matter* (`_better_draws` in `bots/plan_bot.py`). One tile brings a plan
+  at most one step closer. So they only look at plans that would beat the hand's value now with one step less, and only at
+  the tiles that help one of those plans.
+- *Ping hu* (runs only) had its own copy of the shanten calculation. It now uses the normal one with pongs switched off.
+
+**Checked, on one processor core**
+- Old and new code side by side in 5,490 positions, with random players at some tables for strange hands: the same move
+  every time for all five rule-based bots, and the same value for every plan.
+- 240 whole hands between balanced, high-tai, GreedyBot and defensive: the same chips in every hand.
+- New tests compare both short cuts with the slow way, which tries every tile.
+- Time per decision: balanced from 2.9 to 0.4 milliseconds, GreedyBot from 1.4 to 0.1. A whole hand of rule-based bots:
+  from 126 to 20 milliseconds, with half the memory.
+
+**Checked on the graphics card** too: an old match against the balanced bot gives the same score again, in 95 instead of
+634 seconds (table in the next entry).
+
+### 2026-12-29: Faster test matches and lighter training games (branch `faster-matches`)
+
+**Why.** A match of 10,000 deals takes 10 to 11 minutes, and the tuning of PPO needs many of them. About two thirds
+of that time went into asking the network about one position at a time. But a network needs about as long for one
+position as for hundreds of positions at once.
+
+**What changed**
+- *Hands are played side by side* (`ml/tables.py`). Every worker (one CPU core) plays up to 500 hands at the same time.
+  When a network has to decide something, that hand waits and the worker goes on with the next one. When all its hands
+  are waiting, the worker sends the questions to the main process. That one has the networks and answers the questions
+  of all workers in one go, on the graphics card if there is one.
+- *The workers no longer load PyTorch*. With it, a worker took 0.55 GB of memory (and reserved 1.45 GB) before it had
+  played anything; now that is 0.02 GB. So 14 workers should save about 7 of the 12 GB that a training run took. For
+  that, the input grid can now also be made without PyTorch, straight in its packed form (`encode_bytes` in
+  `ml/encode.py`).
+- *Self-play during training* already asked its questions in batches. It now uses the same tables, so there is only one
+  copy of this code, and training needs less memory too.
+- *"Same tile as GreedyBot"* is now only counted where the tested bot sits in seat 0. Working out GreedyBot's tile took
+  a fifth of the time, and a quarter of the hands is still more than 100,000 discards in a big match.
+
+The commands stay the same. New: `--device cpu` if the graphics card is busy.
+
+**Checked, with small tests on the processor**
+- Matches: hand for hand the same results as the old way, with one or two networks, with learned and fixed pongs and
+  kongs, at a mixed table, and with random bots (`ml/test_tables.py`).
+- Training games: with the same seed, every row (what the network saw, what it answered) is exactly the same as with the
+  old code, for every way of deciding pongs and kongs, and with other bots at the table.
+- The two ways to make the input grid give the same bytes in every position of 16 hands.
+- A worker that makes a mistake or dies is reported. Before, the main process could wait forever.
+
+**Checked on the graphics card.** Two old matches of the best bot (`r2_selfplay_s0`) again, 10,000 deals each, 14 workers:
+
+| Match | Old way | New way |
+|---|---|---|
+| Against its parent `bppo_s0` | +0.222 ± 0.147 in 618 seconds | +0.219 ± 0.148 in 43 seconds |
+| Against the balanced bot | +0.691 ± 0.179 in 634 seconds | +0.692 ± 0.179 in 95 seconds |
+
+- The scores differ a tiny bit, as expected. The graphics card rounds a little differently, so when two answers score
+  almost exactly the same, it can pick the other one. The shares of hands won and dealt in are the same.
+- A training round takes 11.4 instead of 13.5 seconds, because playing takes 2.0 instead of 4.1. The rest is learning.
+- A training run uses 4 GB of memory instead of 12.
+
+**What this allows.** Matches that decide something can use 100,000 deals from now on (7 minutes against another network).
+Ten times as many deals make the margin about three times smaller: ±0.05 instead of ±0.15 chips per hand.
+
+### 2026-12-29: Pongs and kongs wait for the tuning of PPO (branch `learn-pong-kong`)
+
+**On hold.** xiaopang decided that PPO is tuned on discards first (KL penalty, exploration, reward scaling; branch
+`ppo-tuning`). Pongs, kongs and later chows are trained after that. This order makes sense: the pong/kong training
+starts from the best discard bot and uses the same PPO settings, and the tuning may change both. The copy step had
+only just started and was stopped, so nothing is lost. It has to run again from the new best bot, with a new `--out`
+folder (the tool skips steps whose result is already in the folder).
+
+**Two small changes while waiting**
+- *The copy tool knows the temperature* (`tools/make_claim_clone.py --temperature`, default 5). The copy is meant to try
+  another answer 10% of the time during PPO, but that only works out for the temperature it was made for: used at
+  temperature 3, the same copy would try another answer only 2.5% of the time, and at temperature 8 it would be 20%.
+  So if the tuning picks another temperature, the copy step gets the same one.
+- *A calmer test for "training carries on exactly after a power cut"* (`ml/test_ppo.py`). It failed once by chance during
+  the tuning. Carrying on works exactly right: on the processor, a run that is cut and resumed ends up equal to
+  one in one go, down to the last digit. The graphics card adds numbers up in a slightly different order every time, and
+  the old limit (0.00001 per weight) was too close to that rounding. The test now compares the gap between the two
+  networks with the way they moved during the training, and allows 1%. Checked with mistakes made on purpose:
+
+  | What goes wrong | Gap, as a share of the way moved |
+  |---|---|
+  | Nothing (processor) | 0 |
+  | Only rounding-sized noise, as on the graphics card | at most 0.6% |
+  | The critic's progress is forgotten | 4% to 7% |
+  | Adam's memory is forgotten (the optimizer keeps running averages of the past steps) | 27% to 78% |
+  | The random numbers start again | 49% to 70% |
+  | The same deals are played again | 50% to 59% |
 
 ### 2026-12-29: A live view of the training (branch `live-display`)
 

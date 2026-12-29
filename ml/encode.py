@@ -17,9 +17,10 @@ is fixed (see CLAUDE.md, "Input grid"); never change it once data has been colle
 
 "One-hot" means a line of zeros with a single 1 marking one tile.
 Everything in the grid is between 0 and 1.
-"""
 
-import torch
+encode() makes the grid as a PyTorch tensor. encode_bytes() makes the same grid squeezed into 205 bytes, which is
+much faster and doesn't need PyTorch. The workers in ml/tables.py use that one.
+"""
 
 from engine.tiles import FIRST_BONUS, NUM_TILE_TYPES, WALL_SIZE
 
@@ -51,6 +52,7 @@ def encode(view):
       state: tensor [49, 34], float16
       mask:  tensor [34], bool, True where discarding that tile is legal
     """
+    import torch                                     # only here, so that encode_bytes() works without PyTorch
     lines = []
 
     hand_c = counts(view.hand)
@@ -87,3 +89,41 @@ def encode(view):
     # Legal discards: every tile type in my hand (when it's my turn to discard).
     mask = [hand_c[t] > 0 for t in range(NUM_TILE_TYPES)]
     return torch.tensor(lines, dtype=torch.float16), torch.tensor(mask)
+
+
+# --------------------------------------------------------------------------
+# The same grid in 205 bytes
+# --------------------------------------------------------------------------
+# A line of 34 zeros and ones is kept as one whole number with 34 binary digits (bits). This is the bit of each column:
+BIT = [1 << (NUM_TILE_TYPES - 1 - column) for column in range(NUM_TILE_TYPES)]
+
+
+def copies(tiles):
+    """The 4 lines "have >=1, >=2, >=3, 4 copies" for these tiles."""
+    lines = [0, 0, 0, 0]
+    for t in tiles:
+        for k in range(4):
+            if not lines[k] & BIT[t]:                # the first line that doesn't have this tile yet
+                lines[k] |= BIT[t]
+                break
+    return lines
+
+
+def encode_bytes(view):
+    """The same grid as encode(), in the packed form of ml/packed.py: the 48 yes/no lines as bits (204 bytes),
+    then one byte for line 43, the number of tiles left in the wall. unpack_states() turns it back into the grid."""
+    def one_bit(column):
+        return 0 if column is None else BIT[column]
+
+    piles = view.discards + view.melds                                      # 8 lists: 4 players' discards, then melds
+    lines = copies(view.hand)                                               # 0-3
+    for tiles in piles:                                                     # 4-19, 20-35
+        lines += copies(tiles)
+    lines += copies(view.hand + [t for tiles in piles for t in tiles])      # 36-39
+    lines += [one_bit(view.last_discard), one_bit(view.seat_wind), one_bit(view.prevailing_wind)]     # 40-42
+    lines += [sum(BIT[b - FIRST_BONUS] for b in bonus) for bonus in view.bonus]                       # 44-47
+    lines.append(one_bit(view.dealer))                                      # 48
+    bits = 0
+    for line in lines:                                                      # write all lines one after another
+        bits = bits << NUM_TILE_TYPES | line
+    return bits.to_bytes(len(lines) * NUM_TILE_TYPES // 8, "big") + bytes([view.wall_left])

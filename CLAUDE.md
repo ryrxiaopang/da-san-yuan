@@ -70,19 +70,24 @@ The balanced bot was cloned (`tools/make_balanced_clone.py`: 98.3% same discard,
 **PPO from that clone (new scoring, KL weight 0.005, 300 rounds, 3 seeds) beats the balanced bot by +0.43
 to +0.47 chips per hand and GreedyBot by +1.27 to +1.35** (10,000 deals each).
 Round 2 (300 more rounds from those bots, 2026-12-28) gained only +0.09 to +0.22 on them. Style bots at the training
-table did not help: self-play only was at least as good and faster. **Best bot: `runs/r2_selfplay_s0.pt`, +0.69 vs the
-balanced bot.** Checks during training (2,000 deals) are only for spotting broken runs; quote 10,000-deal scores.
+table did not help: self-play only was at least as good and faster. It gave `runs/r2_selfplay_s0.pt`, +0.69 vs the
+balanced bot. Checks during training (2,000 deals) are only for spotting broken runs; quote 10,000-deal scores.
+Tuning PPO (2026-12-29: KL penalty, exploration, reward scaling, learning rate) gave no big win. The best pair, KL weight 0
+and temperature 8, is at most slightly better than KL 0.005 and temperature 5. Round 3 (300 more rounds with it, 3 seeds) beats
+the round 2 bot by +0.12 to +0.16 (100,000 deals each). **Best bot: `runs/r3_s2.pt`.**
 Pong and kong (2026-12-28, step 3 of the roadmap): the code for letting the network decide them is ready and
-tested (`ml/decisions.py`, `tools/make_claim_clone.py`); the training runs come next. Details in PROGRESS.md.
+tested (`ml/decisions.py`, `tools/make_claim_clone.py`). The training runs come next, with the tuned settings. Details in PROGRESS.md.
 Chow (2026-12-28, step 4): the code is ready and tested too. Its training waits until the pong/kong bots have been
-checked, because it starts from the best of them.
+checked, because it starts from the best of them. The fixed chow rule was checked on 204,000 questions played out both ways: it
+is right, and hard to beat. The network copies it badly from few hands, so `--chow` learns from 287,000.
 The old Rust project lives on the `old` branch.
 
 ## Decisions already made
 
 - **Language:** Python for everything, including the engine. Only rewrite hot
   spots (e.g. shanten) in Rust/Numba later, if profiling shows the engine is
-  the bottleneck.
+  the bottleneck. (Dec 2026: working suit by suit made the bots' shanten questions
+  about 10 times faster in plain Python, so that isn't needed now.)
 - **Network decides discards only at first.** Claims follow fixed rules:
   always win if allowed; kong > pong; never chow. Hand claims to the network
   later, one at a time (pong/kong first, chow next, win last), as extra
@@ -99,7 +104,8 @@ The old Rust project lives on the `old` branch.
   other. Choices 37, 38, 39 = the offered tile is the lowest, middle, highest of the run. The head judges one run at a
   time, from what the body knows about its three tiles. Its score means "how much better than passing", so adding it
   changes no discard, pong or kong. It is trained like the claim head (`tools/make_claim_clone.py --chow`, then PPO on
-  everything). A network file without a chow head never chows, unless the file says `chow_rule: balanced`.
+  everything). A network file without a chow head never chows, unless the file says `chow_rule: balanced`: then
+  `BalancedChowBot`'s rule decides whenever the network passes, at the table and in training.
 - **"Greedy"** = picks the discard that keeps the hand closest to winning
   (lowest shanten), no lookahead, no defence, ignores tai.
 - **Model:** start with a simple MLP (`DiscardNet`). Switch to a 1-D/2-D
@@ -139,6 +145,8 @@ The old Rust project lives on the `old` branch.
   with a 95% CI over deals. Deals start at wall number 5,000,000 (never a
   training or BC test hand). Dealer = deal % 4, round wind = (deal // 4) % 4.
   "Level with" a baseline means the CI includes 0.
+  On the PC with the graphics card 10,000 deals take 1 to 2 minutes (margin about ±0.15). Use 100,000 for close
+  calls (±0.05).
 - **No human game data.** All training data comes from bots.
 - **Rules:** RULES.md is the rulebook (min 1 tai, max 5, payment table, draw at
   15 live tiles, no instant kong/animal payments).
@@ -237,7 +245,7 @@ One row per discard, from all 4 bots, each from that bot's own point of view.
 | `engine/tiles.py` | Tile numbers, names, the 148-tile set, `parse_tiles("123m E E f1")`. |
 | `engine/scoring.py` | Win detection, every tai pattern, payments. |
 | `engine/game.py` | One hand step by step (`Game`), and the dealer rule between hands (`TableState`). |
-| `engine/shanten.py` | Shanten (tiles from ready) and useful tiles. |
+| `engine/shanten.py` | Shanten (tiles from ready), which tiles would lower it, and useful tiles. Works suit by suit and remembers its answers, so it is fast. |
 | `engine/view.py` | `PlayerView`: what one seat may see. Bots and the network only get this. |
 | `engine/test_*.py`, `bots/test_bots.py` | Tests. Run before every commit. |
 | `bots/random_bot.py` | `RandomBot`: wins when it can, otherwise random legal moves. Lowest benchmark. |
@@ -246,22 +254,23 @@ One row per discard, from all 4 bots, each from that bot's own point of view.
 | `bots/defensive_bot.py` | `DefensiveBot`: stops throwing risky tiles when someone looks close to winning. Tests in `bots/test_defensive_bot.py`. |
 | `tools/play_bots.py` | Bots play each other; prints points per hand, wins, deal-ins, tai. |
 | `tools/analyze_value.py` | How well a value head predicts chips, early/middle/late in the hand, with a 95% CI (whole hands re-drawn). |
-| `tools/evaluate.py` | Duplicate evaluation: tested bot vs 3 baseline bots on the same deals, seats rotated. Chips per hand with a 95% CI. `--vs a,b,c` plays a mixed table. `net-rule:FILE` = that network with the fixed rules it started from, `net-nochow:FILE` = the same network without its chows. Tests in `tools/test_evaluate.py`. |
+| `tools/evaluate.py` | Duplicate evaluation: tested bot vs 3 baseline bots on the same deals, seats rotated. Chips per hand with a 95% CI. `--vs a,b,c` plays a mixed table. `net-rule:FILE` = that network with the fixed rules it started from, `net-nochow:FILE` = the same network without its chows. The networks run on the graphics card if there is one (`--device`). Tests in `tools/test_evaluate.py` and `ml/test_tables.py`. |
 | `tools/merge_data.py` | Combine data files (renumbers game_id so the split by game stays honest). |
 | `tools/crosscheck_old_data.py` | One-off check that the engine (and shanten, with `--shanten`) matches the old Rust engine on its recorded games. |
-| `ml/encode.py` | `encode(view)`: the 49 × 34 input grid and the legal-discard mask. |
+| `ml/encode.py` | `encode(view)`: the 49 × 34 input grid and the legal-discard mask. `encode_bytes(view)`: the same grid packed into 205 bytes, faster and without PyTorch. |
 | `data/collect_data.py` | 4 copies of the teacher (`--teacher greedy` or `balanced_discards`) play hands with the real engine; every discard saved as a row. |
 | `tools/make_balanced_clone.py` | Makes the clone of the balanced bot in one command: collect, train, critic, checks, matches. Skips finished steps when run again. |
 | `ml/test_encode.py` | Checks every grid line, no hidden information, and that the data file loads in `train_bc.py`. |
 | `ml/model.py` | The networks: `DiscardNet` ("mlp"), `DiscardResNet` ("resnet") and `SuitGridResNet` ("suitgrid"). `load_model(path)` loads any saved one. Training, bots and RL all import from here. |
 | `ml/train_bc.py` | Behavioral cloning. Loads one or more data files (packed onto the GPU), splits by game or uses a separate `--test-data` file, trains `--model mlp/resnet/suitgrid`, saves the best model by test accuracy. Also `--seed` and `--shuffle-labels` (sanity check). Value head: `--value-weight` (both heads together) or `--init clone.pt --value-only` (frozen clone, critic only). |
 | `ml/train_reinforce.py` | REINFORCE self-play. `--init bc_model.pt` starts from the clone, `--init scratch` from random weights. Writes a learning-curve file (`runs/NAME.jsonl`) and, with `--check-every`, plays duplicate deals during training. Tests in `ml/test_reinforce.py`. |
-| `ml/train_ppo.py` | PPO self-play from the clone: same self-play as REINFORCE, but each batch is learned from in several passes, with the clip and a `--target-kl` brake. `--baseline critic` (GAE, `--gae-lambda`, default 0.95; 0.5 was used) or `deal`. Also learns pongs and kongs if `--init` has a claim head, and chows if it has a chow head (`--claim-lambda`, `--chow-lambda`, `--claim-lr`, `--only-claims`). Tests in `ml/test_ppo.py`. |
+| `ml/train_ppo.py` | PPO self-play from the clone: same self-play as REINFORCE, but each batch is learned from in several passes, with the clip and a `--target-kl` brake. `--baseline critic` (GAE, `--gae-lambda`, default 0.95; 0.5 was used) or `deal`. `--normalize-advantage` and `--advantage-cap` scale the rewards (tried, no gain). Also learns pongs and kongs if `--init` has a claim head, and chows if it has a chow head; otherwise the fixed rules in its file decide those (`--claim-lambda`, `--chow-lambda`, `--claim-lr`, `--only-claims`). Tests in `ml/test_ppo.py`. |
 | `tools/compare_baselines.py` | Measures which way of scoring discards (same deal, critic with different GAE lambdas) gives a learning direction closest to the true one. `--claims`: the same for pongs and kongs, `--chows`: for chows. Trains nothing. |
 | `tools/run_queue.py` | Runs a list of long jobs one after another, unattended: restarts crashed ones from their last save, stops unhealthy training runs. The queue file format is at the top of the script. Tests in `tools/test_run_queue.py`. |
 | `tools/live_view.py` (`live_view.bat`) | Live view of the training in the browser: a small web server that only reads learning curves, queue files and match logs. The page is `tools/live_view.html`. Tests in `tools/test_live_view.py`. |
 | `tools/live_table.py` | The live view's mahjong table: finds the newest save, plays a practice hand with it (walls from 9,500,000) and notes how strongly it favoured each tile, next to the bot it started from. |
 | `ml/packed.py` | Packs the grid into 205 bytes (bits) so 100k+ hands fit on the GPU while training; unpacks it exactly. |
+| `ml/tables.py` | Plays hundreds of hands side by side in worker processes, so that a network answers many questions in one go. Used by the matches and by self-play. No PyTorch in here or in what it imports: every worker would need about 0.5 GB more memory (and reserve 1.4 GB). Tests in `ml/test_tables.py`. |
 | `tools/verify_bc.py` | Checks a clone's score is real: no test hands in training, baselines (random legal tile 10.0%, untrained 12.4%), 95% confidence interval. |
 | `tools/analyze_bc.py` | Sorts a clone's disagreements with GreedyBot: same quality (tie-break only), fewer useful tiles, worse shanten. |
 | `PROGRESS.md` | Dated log of what was done, results and decisions. Add to it after every step. |
@@ -278,8 +287,9 @@ engine/   tiles.py, game.py, scoring.py, shanten.py, view.py, test_*.py
 bots/     random_bot.py, greedy_bot.py, plan_bot.py, defensive_bot.py, network_bot.py,
           test_bots.py, test_plan_bot.py, test_defensive_bot.py
 data/     collect_data.py
-ml/       encode.py, model.py, decisions.py, packed.py, train_bc.py, train_reinforce.py, train_ppo.py,
-          test_encode.py, test_model.py, test_decisions.py, test_chow.py, test_reinforce.py, test_ppo.py
+ml/       encode.py, model.py, decisions.py, packed.py, tables.py, train_bc.py, train_reinforce.py, train_ppo.py,
+          test_encode.py, test_model.py, test_decisions.py, test_chow.py, test_tables.py, test_reinforce.py,
+          test_ppo.py
 tools/    crosscheck_old_data.py, play_bots.py, merge_data.py, verify_bc.py, analyze_bc.py,
           evaluate.py, test_evaluate.py, analyze_value.py, compare_baselines.py, run_queue.py,
           make_balanced_clone.py, make_claim_clone.py, analyze_claims.py, test_claims.py,
@@ -337,11 +347,16 @@ PPO from the balanced-bot clone (about 70 minutes per seed):
 python ml/train_ppo.py --resume --init runs/balanced_clone/clone_with_critic.pt --baseline critic --gae-lambda 0.5 --kl-weight 0.005 --iterations 300 --seed 0 --workers 14 --check-every 100 --check-vs balanced --out runs/bppo_s0.pt
 python tools/evaluate.py --bot net --model runs/bppo_s0.pt --vs balanced --deals 10000 --workers 14
 ```
-PPO round 2, carrying on from an earlier PPO bot with the critic it trained (about 65 minutes; the best bot so far):
+PPO round 2, carrying on from an earlier PPO bot with the critic it trained (about 65 minutes):
 ```bash
 python ml/train_ppo.py --resume --init runs/bppo_s0.pt --critic runs/balanced_clone/clone_with_critic.pt --critic-head runs/bppo_s0_resume.pt --baseline critic --gae-lambda 0.5 --kl-weight 0.005 --iterations 300 --seed 13 --workers 14 --check-every 100 --check-vs balanced --out runs/r2_selfplay_s0.pt
 ```
-Pong and kong (first the copy of a fixed rule, about 70 minutes; then PPO on discards and claims, about 80 minutes per seed):
+PPO round 3 with the tuned settings (about 55 minutes; the best bot so far):
+```bash
+python ml/train_ppo.py --resume --init runs/r2_selfplay_s0.pt --critic runs/balanced_clone/clone_with_critic.pt --critic-head runs/r2_selfplay_s0_resume.pt --baseline critic --gae-lambda 0.5 --kl-weight 0 --temperature 8 --iterations 300 --seed 32 --workers 14 --check-every 100 --check-vs balanced --out runs/r3_s2.pt
+```
+Pong and kong (first the copy of a fixed rule, about 70 minutes; then PPO on discards and claims, about 80 minutes per seed).
+If PPO uses another `--temperature` than 5, give the copy tool the same one:
 ```bash
 python tools/make_claim_clone.py --parent runs/r2_selfplay_s0.pt --critic runs/balanced_clone/clone_with_critic.pt --out runs/claims --workers 14
 python ml/train_ppo.py --resume --init runs/claims/clone.pt --critic runs/balanced_clone/clone_with_critic.pt --critic-head runs/claims/critic_head.pt --baseline critic --gae-lambda 0.5 --kl-weight 0.005 --claim-lr 2e-4 --iterations 300 --seed 21 --workers 14 --check-every 100 --check-vs net:runs/claims/parent_rule.pt --out runs/claims_s0.pt

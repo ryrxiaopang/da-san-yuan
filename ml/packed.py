@@ -45,6 +45,18 @@ def unpack_states(packed):
     return states
 
 
+def questions_as_tensors(batch, device):
+    """A batch of questions from ml/tables.py as tensors on the CPU or the graphics card: states (packed, see
+    unpack_states) and allowed (True/False per choice) with one line per question, and one number per question
+    for network, hand, seat, tile, giver and rule."""
+    n = len(batch["hand"])
+    columns = {"states": torch.frombuffer(bytearray(batch["states"]), dtype=torch.uint8).view(n, -1),
+               "allowed": torch.frombuffer(bytearray(batch["allowed"]), dtype=torch.bool).view(n, -1)}
+    for name in ("network", "hand", "seat", "tile", "giver", "rule"):
+        columns[name] = torch.tensor(batch[name])
+    return {name: column.to(device) for name, column in columns.items()}
+
+
 def load_packed(path, chunk=100_000):
     """Load a data file from collect_data.py with the states packed.
     The file is memory-mapped (read from disk as needed), so even a file bigger

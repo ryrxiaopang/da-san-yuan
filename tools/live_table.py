@@ -112,16 +112,22 @@ class WatchedBot(NetworkBot):
         super().__init__(file)
         self.start, self.temperature, self.thoughts = start, temperature, []
 
-    def network_answer(self, view, question):
+    def answer(self, view, question):
+        if not question.is_claim() or self.claims == "network":         # otherwise a fixed rule answers, not the network
+            self.note(view, question)
+        return super().answer(view, question)
+
+    def note(self, view, question):
         now = chances(self, view, question, self.temperature)
-        before = chances(self.start, view, question, self.temperature) if self.start else {}
+        # Only comparable if the starting bot's network is asked the same kinds of questions.
+        same = self.start and (self.start.claims, self.start.chows) == (self.claims, self.chows)
+        before = chances(self.start, view, question, self.temperature) if same else {}
         pick = max(now, key=now.get)
         self.thoughts.append({
             "claim": question.is_claim(), "tile": question.tile if question.is_claim() else None,
             "pick": pick, "start_pick": max(before, key=before.get) if before else None,
             "options": [[c, round(p, 4), round(before[c], 4) if before else None]
                         for c, p in sorted(now.items(), key=lambda item: -item[1])]})
-        return pick
 
 
 # --------------------------------------------------------------------------
