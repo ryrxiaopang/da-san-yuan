@@ -35,7 +35,7 @@ import torch
 from engine.imagine import Table, hidden_hand_sizes, unseen_tiles
 from engine.tiles import NUM_TILE_TYPES
 from ml.encode import NUM_PLANES
-from ml.playouts import encode_many, network_scores
+from ml.playouts import in_chunks, input_grids
 
 EXTRA_LINES = 6
 READER_PLANES = NUM_PLANES + EXTRA_LINES
@@ -51,7 +51,7 @@ def opponents_chairs(view):
     table = Table(view.history)
     dealer = (view.seat + view.dealer) % 4
     seats = [(view.seat + k) % 4 for k in (1, 2, 3)]
-    grids, _ = encode_many([table.seen_by(seat, dealer, view.prevailing_wind) for seat in seats])
+    grids = input_grids([table.seen_by(seat, dealer, view.prevailing_wind) for seat in seats])
     timing = np.zeros((3, 5, NUM_TILE_TYPES), dtype=np.uint8)
     for i, seat in enumerate(seats):
         for player in range(4):
@@ -102,7 +102,7 @@ def read_hands(view, reader, worlds, rng):
         for still_to_come in range(size, 0, -1):
             states, possible = reader_input(grid, time, hands[:, player], left)
             states[:, -1] = still_to_come / SCALE
-            log_chance = reader_chances(network_scores(reader, states, possible), left)
+            log_chance = reader_chances(in_chunks(reader, states, possible).float(), left)
             # Pick a tile by chance (the Gumbel trick: add the right kind of noise, take the highest).
             tile = (log_chance + torch.from_numpy(rng.gumbel(size=(worlds, NUM_TILE_TYPES)))).argmax(dim=1)
             hands[rows, player, tile] += 1

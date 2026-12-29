@@ -12,6 +12,7 @@ from ml.encode import NUM_PLANES, encode
 from ml.model import build_model, load_model
 from ml.packed import unpack_states
 from ml.read_hands import READER_PLANES, opponents_chairs, read_hands, reader_chances
+from ml.test_playouts import small_bot
 from ml.train_reader import check, examples_from, make_question, surprise
 
 
@@ -133,11 +134,9 @@ def test_the_reader_learns():
 def test_training_carries_on_after_a_crash(tmp_path, monkeypatch):
     """The whole command on a tiny scale. It stops in the middle of pass 2, and the same command
     then does only passes 2 and 3."""
-    bot = build_model("suitgrid", 49, channels=16, blocks=1)
-    torch.save({"state_dict": bot.state_dict(), "num_planes": 49, "model_type": "suitgrid",
-                "size": {"channels": 16, "blocks": 1}}, tmp_path / "bot.pt")
+    small_bot(tmp_path)                                                # saves small.pt
     out = tmp_path / "reader.pt"
-    command = ["--bot", str(tmp_path / "bot.pt"), "--hands", "3", "--test-hands", "2", "--channels", "16", "--blocks", "1",
+    command = ["--bot", f"net:{tmp_path / 'small.pt'}", "--hands", "3", "--test-hands", "2", "--channels", "16", "--blocks", "1",
                "--passes", "3", "--batch", "16", "--device", "cpu", "--out", str(out)]
     passes = []
 

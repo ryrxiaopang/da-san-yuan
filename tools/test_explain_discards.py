@@ -5,12 +5,10 @@ import json
 
 import numpy as np
 import pytest
-import torch
 
 from engine.tiles import parse_tiles
 from ml.discard_values import DiscardValue
-from ml.encode import NUM_PLANES
-from ml.model import build_model
+from ml.test_playouts import small_bot
 from tools.check_discard_values import slope
 from tools.explain_discards import as_json, find_position, main_reason, show_position, table_of, why
 
@@ -61,13 +59,12 @@ def test_close_calls_are_not_called_worse():
     assert small.startswith("5p is a little worse: 0.3 chips less (+/- 0.1).")
 
 
-def test_a_position_can_be_shown_and_saved():
-    torch.manual_seed(0)
-    network = build_model("suitgrid", NUM_PLANES, channels=16, blocks=1).eval()
-    view = find_position(network, deal=960, seat=2, turn=3)
+def test_a_position_can_be_shown_and_saved(tmp_path):
+    bot = small_bot(tmp_path)
+    view = find_position(bot, deal=960, seat=2, turn=3)
     assert view.seat == 2 and view.phase == "turn"
     assert sum(event.kind == "discard" and event.seat == 2 for event in view.history) == 2      # this is the 3rd
-    assert find_position(network, deal=960, seat=2, turn=60) is None
+    assert find_position(bot, deal=960, seat=2, turn=60) is None
     assert "Your hand:" in show_position(view)[0]
     values = [value("N"), value("5p", gap=1.0, gap_margin=2.0, verdict="too close to call")]
     assert len(table_of(values)) == 2 + 2 + 2                           # two header lines, two discards, two notes

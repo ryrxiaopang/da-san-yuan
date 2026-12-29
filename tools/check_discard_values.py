@@ -1,7 +1,7 @@
 """
 Are the discard values honest? Compare them with the truth, on many real positions.
 
-    python tools/check_discard_values.py --model runs/bppo_s0.pt --reader runs/reader.pt --positions 400 --workers 14
+    python tools/check_discard_values.py --bot net:runs/bppo_s0.pt --reader runs/reader.pt --positions 400 --workers 14
 
 For every deal the bot plays itself, and we stop at one random discard. There we compare:
   estimate   what ml/discard_values.py does: the player only knows what they can see
@@ -35,16 +35,17 @@ from engine.game import Game                               # noqa: E402
 from engine.imagine import wall_for                        # noqa: E402
 from ml.discard_values import DEALT_IN, WON, average_and_margin, imagine_worlds, try_discards  # noqa: E402
 from ml.model import load_model                            # noqa: E402
-from ml.playouts import encode_many, network_scores, play_to_the_end  # noqa: E402
-from tools.evaluate import deal_setup                      # noqa: E402
+from ml.playouts import in_chunks, input_grids, play_to_the_end  # noqa: E402
+from tools.evaluate import deal_setup, make_bot            # noqa: E402
 
 FIRST_DEAL = 800_100_000           # walls for this check: never used for training
 STAGES = [("early", 76), ("middle", 51), ("late", 0)]       # by tiles left in the wall
 
-load_once = lru_cache(load_model)                            # every CPU core loads the networks once
+load_bot = lru_cache(lambda name: make_bot(name, None))      # every CPU core loads the networks only once
+load_reader = lru_cache(load_model)
 
 
-def random_position(network, deal, rng):
+def random_position(bot, deal, rng):
     """Play a deal with the bot in all seats. Returns (view, true hidden hands) of one random discard,
     or None if the hand ends before anyone discards."""
     positions = []
@@ -52,29 +53,30 @@ def random_position(network, deal, rng):
     def remember(game, view):
         positions.append((view, [list(game.players[(view.seat + k) % 4].hand) for k in (1, 2, 3)]))
 
-    play_to_the_end([Game(**deal_setup(deal))], network, at_discard=remember)
+    play_to_the_end([Game(**deal_setup(deal))], bot, at_discard=remember)
     return positions[rng.integers(len(positions))] if positions else None
 
 
 def check_position(job):
     """Returns (tiles left in the wall, {method: chips and endings [worlds, discards, 5]}) for one position."""
-    deal, worlds, model_path, reader_path, with_random = job
+    deal, worlds, bot_name, reader_file, with_random = job
     torch.set_num_threads(1)
-    network, reader = load_once(model_path), load_once(reader_path)
+    bot, reader = load_bot(bot_name), load_reader(reader_file)
     rng = np.random.default_rng(deal)
-    found = random_position(network, deal, rng)
+    found = random_position(bot, deal, rng)
     if found is None:
         return None
     view, true_hands = found
-    scores = network_scores(network, *encode_many([view]))[0].tolist()
+    grid = input_grids([view])
+    scores = in_chunks(bot.model, grid, grid[:, 0] > 0)[0].tolist()
     # The bot's three favourite discards and one random other one.
     tiles = sorted(set(view.hand), key=lambda tile: -scores[tile])
     tiles = tiles[:3] + ([int(rng.choice(tiles[3:]))] if len(tiles) > 3 else [])
     truth = [(true_hands, wall_for(view, true_hands, rng)) for _ in range(worlds)]
-    results = {"estimate": try_discards(view, tiles, imagine_worlds(view, reader, worlds, rng), network),
-               "truth": try_discards(view, tiles, truth, network)}
+    results = {"estimate": try_discards(view, tiles, imagine_worlds(view, reader, worlds, rng), bot),
+               "truth": try_discards(view, tiles, truth, bot)}
     if with_random:
-        results["random"] = try_discards(view, tiles, imagine_worlds(view, None, worlds, rng), network)
+        results["random"] = try_discards(view, tiles, imagine_worlds(view, None, worlds, rng), bot)
     return view.wall_left, results
 
 
@@ -142,7 +144,7 @@ def report(positions, methods):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--model", default="runs/bppo_s0.pt")
+    ap.add_argument("--bot", default="net:runs/bppo_s0.pt", help="the bot in all 4 seats, with the names of tools/evaluate.py")
     ap.add_argument("--reader", default="runs/reader.pt")
     ap.add_argument("--positions", type=int, default=400)
     ap.add_argument("--worlds", type=int, default=64, help="worlds per position (many positions matter more)")
@@ -153,7 +155,7 @@ def main():
     args = ap.parse_args()
 
     start, found = time.time(), []
-    jobs = [(deal, args.worlds, args.model, args.reader, args.with_random)
+    jobs = [(deal, args.worlds, args.bot, args.reader, args.with_random)
             for deal in range(args.first_deal, args.first_deal + args.positions)]
     with multiprocessing.Pool(args.workers) if args.workers > 1 else nullcontext() as pool:
         for result in (pool.imap if pool else map)(check_position, jobs):

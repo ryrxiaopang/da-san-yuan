@@ -1,7 +1,7 @@
 """
 Show what every discard is worth in one position, and explain in words why.
 
-    python tools/explain_discards.py --model runs/bppo_s0.pt --reader runs/reader.pt --deal 800000012 --seat 0 --turn 6 --workers 14
+    python tools/explain_discards.py --bot net:runs/bppo_s0.pt --reader runs/reader.pt --deal 800000012 --seat 0 --turn 6 --workers 14
 
 The bot plays deal number --deal in all 4 seats until the player in --seat is about to make
 discard number --turn. Then every discard is tried many times (see ml/discard_values.py).
@@ -9,7 +9,7 @@ discard number --turn. Then every discard is tried many times (see ml/discard_va
 
 The learning platform can also call this directly from a running game:
     view = view_for(game, seat)
-    values = discard_values(view, network, reader)      # best discard first
+    values = discard_values(view, bot, reader)          # best discard first (bot: a NetworkBot)
     sentence = why(values[3], best=values[0])           # what is wrong with the 4th one?
 """
 
@@ -26,7 +26,7 @@ from engine.tiles import hand_name, parse_tiles, tile_name  # noqa: E402
 from ml.discard_values import discard_values               # noqa: E402
 from ml.model import load_model                            # noqa: E402
 from ml.playouts import play_to_the_end                    # noqa: E402
-from tools.evaluate import deal_setup                      # noqa: E402
+from tools.evaluate import deal_setup, make_bot            # noqa: E402
 
 PLAYERS = ["you", "next", "opposite", "previous"]
 # What the margins don't cover (measured with tools/check_discard_values.py, see PROGRESS.md, 2026-12-29)
@@ -34,8 +34,8 @@ ABOUT_MARGINS = ("The +/- only covers luck. The imagined hands aren't perfect ei
                  "further off (late in a hand 1 chip), about the same for every discard. Trust the gaps more than the chips.")
 
 
-def find_position(network, deal, seat, turn):
-    """Let the bot play a deal in all 4 seats. Returns the PlayerView of `seat` when it is about to
+def find_position(bot, deal, seat, turn):
+    """Let this bot play a deal in all 4 seats. Returns the PlayerView of `seat` when it is about to
     make its `turn`-th discard, or None if the hand ends before that."""
     views = []
 
@@ -43,7 +43,7 @@ def find_position(network, deal, seat, turn):
         if view.seat == seat:
             views.append(view)
 
-    play_to_the_end([Game(**deal_setup(deal))], network, at_discard=remember)
+    play_to_the_end([Game(**deal_setup(deal))], bot, at_discard=remember)
     return views[turn - 1] if len(views) >= turn else None
 
 
@@ -124,7 +124,8 @@ def as_json(view, values):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--model", default="runs/bppo_s0.pt", help="the network that plays all 4 seats")
+    ap.add_argument("--bot", default="net:runs/bppo_s0.pt", help="the bot in all 4 seats, with the names of tools/evaluate.py: "
+                                                                "net:FILE, net-balanced:FILE (with that pong rule), ...")
     ap.add_argument("--reader", default="runs/reader.pt", help="the hand reader (ml/train_reader.py), or 'none' to deal "
                                                               "the hidden tiles at random")
     ap.add_argument("--deal", type=int, default=800_000_000, help="wall number")
@@ -136,9 +137,9 @@ def main():
     ap.add_argument("--json", help="also write the result to this file")
     args = ap.parse_args()
 
-    network = load_model(args.model)
+    bot = make_bot(args.bot, None)
     reader = None if args.reader == "none" else load_model(args.reader)
-    view = find_position(network, args.deal, args.seat, args.turn)
+    view = find_position(bot, args.deal, args.seat, args.turn)
     if view is None:
         sys.exit(f"The hand ends before player {args.seat} makes discard {args.turn}. Try an earlier turn or another deal.")
     print("\n".join(show_position(view)) + "\n")
@@ -146,7 +147,7 @@ def main():
     if tiles and not set(tiles) <= set(view.hand):
         sys.exit("--tiles may only name tiles that are in the hand")
     start = time.time()
-    values = discard_values(view, network, reader, args.worlds, args.workers, tiles=tiles)
+    values = discard_values(view, bot, reader, args.worlds, args.workers, tiles=tiles)
     print("\n".join(table_of(values)) + "\n")
     print("\n".join(why(value, values[0]) for value in values))
     print(f"\n({time.time() - start:.0f}s)")

@@ -182,8 +182,8 @@ The old Rust project lives on the `old` branch.
     Otherwise say "too close to call". **At least 1,000 worlds for advice:** with fewer, the gaps that look big are partly luck.
   - Compare discards by their gaps. The value itself can be off by about half a chip (late in a hand 1 chip) on top of its margin,
     about the same for every discard of the hand.
-  - All of this plays hands with `ml/playouts.py`, which must play exactly like `NetworkBot`. **When the bot learns to decide
-    more than discards (pong/kong, chow), change it there too.** Its test compares the two.
+  - All of this plays hands with `ml/playouts.py`, which must play exactly like `NetworkBot`: it asks the network about pongs and
+    kongs too if the bot decides those itself. **When the bot learns to decide more (chow), change it there too.** Its test compares the two.
   - `Game.log` / `PlayerView.history` = everything the table has seen, in order (absolute seats). It must
     only ever hold public information.
   - Walls: the reader trains on 700,000,000 up (tests from 750,000,000), example positions and checks use
@@ -274,7 +274,7 @@ One row per discard, from all 4 bots, each from that bot's own point of view.
 | `ml/train_bc.py` | Behavioral cloning. Loads one or more data files (packed onto the GPU), splits by game or uses a separate `--test-data` file, trains `--model mlp/resnet/suitgrid`, saves the best model by test accuracy. Also `--seed` and `--shuffle-labels` (sanity check). Value head: `--value-weight` (both heads together) or `--init clone.pt --value-only` (frozen clone, critic only). |
 | `ml/train_reinforce.py` | REINFORCE self-play. `--init bc_model.pt` starts from the clone, `--init scratch` from random weights. Writes a learning-curve file (`runs/NAME.jsonl`) and, with `--check-every`, plays duplicate deals during training. Tests in `ml/test_reinforce.py`. |
 | `ml/train_ppo.py` | PPO self-play from the clone: same self-play as REINFORCE, but each batch is learned from in several passes, with the clip and a `--target-kl` brake. `--baseline critic` (GAE, `--gae-lambda`, default 0.95; 0.5 was used) or `deal`. `--normalize-advantage` and `--advantage-cap` scale the rewards (tried, no gain). Also learns pongs and kongs if `--init` has a claim head (`--claim-lambda`, `--claim-lr`, `--only-claims`). Tests in `ml/test_ppo.py`. |
-| `ml/playouts.py` | Plays many hands to the end, side by side, with one network in all 4 seats, exactly like `NetworkBot` plays. The hand reader and the discard values all play through this file, so it is the one place to change when the bot learns to decide more than discards. Tests in `ml/test_playouts.py`. |
+| `ml/playouts.py` | Plays many hands that have already started to the end, side by side, with one `NetworkBot` in all 4 seats (its discards, and its pongs and kongs if it decides those). The hand reader and the discard values all play through this file, so it is the one place to change when the bot learns to decide more. Tests in `ml/test_playouts.py`. |
 | `ml/discard_values.py` | What every discard is worth in chips, with a margin of error and where the chips come from (won / dealt in / others' self-draws). Tests in `ml/test_discard_values.py`. |
 | `ml/read_hands.py` | The hand reader at work: guesses the three hidden hands, one tile at a time, from a `PlayerView`. Tests in `ml/test_read_hands.py`. |
 | `ml/train_reader.py` | Trains the hand reader on self-play of a bot. Can be stopped and started again. |
@@ -390,10 +390,10 @@ python tools/evaluate.py --bot net --model runs/ppo_s0.pt --vs balanced,hightai,
 ```
 What is each discard worth? (needs a hand reader once per bot, then works for any position)
 ```bash
-python ml/train_reader.py --bot runs/bppo_s0.pt --hands 100000 --test-hands 2000 --workers 14 --passes 10 --out runs/reader.pt      # on the GPU
-python ml/train_reader.py --bot runs/bppo_s0.pt --hands 10000 --channels 64 --blocks 4 --passes 8 --out runs/reader_small.pt      # small one, 25 minutes on one CPU core
-python tools/explain_discards.py --model runs/bppo_s0.pt --reader runs/reader.pt --deal 800000029 --seat 1 --turn 12 --worlds 1000 --workers 14
-python tools/check_discard_values.py --model runs/bppo_s0.pt --reader runs/reader.pt --positions 2000 --worlds 64 --workers 14      # are the values honest?
+python ml/train_reader.py --bot net:runs/bppo_s0.pt --hands 100000 --test-hands 2000 --workers 14 --passes 10 --out runs/reader.pt      # on the GPU
+python ml/train_reader.py --bot net:runs/bppo_s0.pt --hands 10000 --channels 64 --blocks 4 --passes 8 --out runs/reader_small.pt      # small one, 25 minutes on one CPU core
+python tools/explain_discards.py --bot net:runs/bppo_s0.pt --reader runs/reader.pt --deal 800000029 --seat 1 --turn 12 --worlds 1000 --workers 14
+python tools/check_discard_values.py --bot net:runs/bppo_s0.pt --reader runs/reader.pt --positions 2000 --worlds 64 --workers 14      # are the values honest?
 ```
 Don't edit the training or evaluation scripts while a run is going: the checks start new
 processes, which would load the edited code.

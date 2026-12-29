@@ -16,49 +16,54 @@ from engine.view import view_for
 from ml.discard_values import (
     CLEAR, DEALT_IN, WON, WORLDS_PER_JOB, average_and_margin, clearly_worse, discard_values, rounds, try_discards,
 )
-from ml.encode import NUM_PLANES
 from ml.model import build_model
 from ml.playouts import play_to_the_end
 from ml.read_hands import READER_PLANES
+from ml.test_playouts import small_bot
 
 
-def small_network(planes=NUM_PLANES):
+@pytest.fixture(scope="module")
+def bot(tmp_path_factory):
+    """A tiny untrained bot that also decides its own pongs and kongs."""
+    return small_bot(tmp_path_factory.mktemp("bot"), claims="network", seed=6)
+
+
+def small_reader():
     torch.manual_seed(0)
-    return build_model("suitgrid", planes, channels=16, blocks=1).eval()
+    return build_model("suitgrid", READER_PLANES, channels=16, blocks=1).eval()
 
 
-def test_no_peeking():
+def test_no_peeking(bot):
     """Two games with different hidden tiles that look the same to the player must get exactly the
     same estimates. And the whole game is refused as input."""
-    network, reader = small_network(), small_network(READER_PLANES)
+    reader = small_reader()
     game, view = position(900, 24)
     other_game = imagined_game(view, *deal_unseen(view, np.random.default_rng(5)))
     assert other_game.players[(view.seat + 1) % 4].hand != game.players[(view.seat + 1) % 4].hand
     same_view = view_for(other_game, view.seat)
-    assert discard_values(view, network, reader, worlds=20) == discard_values(same_view, network, reader, worlds=20)
+    assert discard_values(view, bot, reader, worlds=20) == discard_values(same_view, bot, reader, worlds=20)
     with pytest.raises(TypeError):
-        discard_values(game, network, reader)
+        discard_values(game, bot, reader)
 
 
-def test_a_playout_with_the_real_tiles_is_the_real_game():
+def test_a_playout_with_the_real_tiles_is_the_real_game(bot):
     """Give try_discards the real hands and wall: it must end exactly like the real game does."""
-    network = small_network()
     for seed, number in ((910, 5), (911, 20), (912, 33), (913, 40)):
         game, view = position(seed, number)
         hands = [list(game.players[(view.seat + k) % 4].hand) for k in (1, 2, 3)]
         world = (hands, game.wall[game.front:game.back])
         tiles = sorted(set(view.hand))
-        results = try_discards(view, tiles, [world, world], network)
+        results = try_discards(view, tiles, [world, world], bot)
         assert np.array_equal(results[0], results[1])                       # nothing random in a playout
         for i, tile in enumerate(tiles):
             real = copy.deepcopy(game)
             real.apply(view.seat, Action("discard", tile))
-            play_to_the_end([real], network)
+            play_to_the_end([real], bot)
             assert results[0, i, 0] == real.result.deltas[view.seat]
             assert (results[0, i, 1] == WON) == (real.result.winner == view.seat)
 
 
-def test_throwing_the_winning_tile_right_now():
+def test_throwing_the_winning_tile_right_now(bot):
     """The next player waits for 9m with a full flush in characters (5 tai). If I throw 9m, I pay the
     highest price on the spot. With West nothing happens right away."""
     mine = parse_tiles("9m 124688p 13579s W W")
@@ -71,16 +76,15 @@ def test_throwing_the_winning_tile_right_now():
     game = Game(dealer=0, wall=mine + ready + others)
     view = view_for(game, 0)
     world = ([list(game.players[seat].hand) for seat in (1, 2, 3)], game.wall[game.front:game.back])
-    results = try_discards(view, parse_tiles("9m W"), [world], small_network())
+    results = try_discards(view, parse_tiles("9m W"), [world], bot)
     chips, kind, _, right_away, _ = results[0, 0]
     assert chips == -64 and kind == DEALT_IN and right_away
     assert not results[0, 1, 3]
 
 
-def test_the_parts_add_up():
-    network = small_network()
+def test_the_parts_add_up(bot):
     _, view = position(930, 30)
-    values = discard_values(view, network, worlds=60)
+    values = discard_values(view, bot, worlds=60)
     assert {v.tile for v in values} == set(view.hand)
     assert values[0].verdict == "best" and values[0].gap == 0
     assert [v.gap for v in values] == sorted(v.gap for v in values)
@@ -94,15 +98,14 @@ def test_the_parts_add_up():
         assert v.gap == pytest.approx(values[0].chips - v.chips)
 
 
-def test_same_worlds_whatever_else_is_tried():
+def test_same_worlds_whatever_else_is_tried(bot):
     """A discard gets the same worlds (and so the same number) alone or together with others, and
     with one core or two."""
-    network = small_network()
     _, view = position(940, 30)
-    everything = {v.tile: v for v in discard_values(view, network, worlds=60)}
+    everything = {v.tile: v for v in discard_values(view, bot, worlds=60)}
     pair = list(everything)[1:3]
     for workers in (1, 2):
-        for v in discard_values(view, network, worlds=60, tiles=pair, workers=workers):
+        for v in discard_values(view, bot, worlds=60, tiles=pair, workers=workers):
             assert v.chips == pytest.approx(everything[v.tile].chips) and v.margin == everything[v.tile].margin
 
 
@@ -132,7 +135,7 @@ def test_equal_discards_are_rarely_called_clearly_worse():
     assert mistakes / 1000 < 0.05
 
 
-def made_up_values(monkeypatch, chips, worlds):
+def made_up_values(monkeypatch, bot, chips, worlds):
     """discard_values() with made-up results for the first three tiles of a hand: chips(world) says what
     the three bring in this world (numbered 0, 1, 2, ...). Returns the three DiscardValues in that order."""
     _, view = position(950, 30)
@@ -147,7 +150,7 @@ def made_up_values(monkeypatch, chips, worlds):
         return results
 
     monkeypatch.setattr("ml.discard_values._job", made_up_job)
-    values = discard_values(view, small_network(), worlds=worlds, tiles=tiles)
+    values = discard_values(view, bot, worlds=worlds, tiles=tiles)
     for v in values:
         assert v.verdict == "best" or (v.verdict == "clearly worse") == (v.gap > CLEAR * v.gap_margin)
         assert v.worlds == worlds or v.verdict == "clearly worse"
@@ -169,17 +172,17 @@ def test_rounds():
         assert last == worlds and all(total % WORLDS_PER_JOB == 0 for total in earlier)
 
 
-def test_time_goes_to_the_close_calls(monkeypatch):
+def test_time_goes_to_the_close_calls(monkeypatch, bot):
     """The third tile really costs 15 chips: that is clear after the first round, so it sits out the rest."""
-    first, second, bad = made_up_values(monkeypatch, lambda world: (0, luck(world), luck(world // 2) - 15), worlds=800)
+    first, second, bad = made_up_values(monkeypatch, bot, lambda world: (0, luck(world), luck(world // 2) - 15), worlds=800)
     assert first.worlds == second.worlds == 800
     assert bad.worlds == 200 and bad.verdict == "clearly worse"
 
 
-def test_a_new_leader_brings_others_back(monkeypatch):
+def test_a_new_leader_brings_others_back(monkeypatch, bot):
     """The first tile has a lucky start and then falls back. The third one was clearly worse than that lucky
     start, but not than the second one. So when the second one takes the lead, the third is tried again."""
     first, second, third = made_up_values(
-        monkeypatch, lambda world: (2.5 if world < 200 else -30, 1 + luck(world), luck(world // 2)), worlds=800)
+        monkeypatch, bot, lambda world: (2.5 if world < 200 else -30, 1 + luck(world), luck(world // 2)), worlds=800)
     assert first.verdict == "clearly worse"
     assert second.verdict == "best" and third.verdict == "too close to call" and third.worlds == 800

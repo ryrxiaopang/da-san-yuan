@@ -1,7 +1,7 @@
 """
 Train the hand reader: a network that guesses the other players' hands (see ml/read_hands.py).
 
-    python ml/train_reader.py --bot runs/bppo_s0.pt --hands 20000 --workers 14 --out runs/reader.pt
+    python ml/train_reader.py --bot net:runs/bppo_s0.pt --hands 20000 --workers 14 --out runs/reader.pt
 
 This is supervised learning, like cloning GreedyBot: every example comes with the right answer.
   1. COLLECT  The bot plays against itself. At some of the discards we write down what the table
@@ -33,11 +33,11 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from engine.game import Game                               # noqa: E402
 from engine.imagine import unseen_tiles                    # noqa: E402
 from engine.tiles import NUM_TILE_TYPES                    # noqa: E402
-from ml.model import build_model, load_model               # noqa: E402
+from ml.model import build_model                           # noqa: E402
 from ml.packed import pack_states, unpack_states           # noqa: E402
 from ml.playouts import likes_short_numbers, play_to_the_end  # noqa: E402
 from ml.read_hands import READER_PLANES, SCALE, opponents_chairs, reader_chances, reader_input  # noqa: E402
-from tools.evaluate import deal_setup                      # noqa: E402
+from tools.evaluate import deal_setup, make_bot            # noqa: E402
 
 FIRST_DEAL = 700_000_000           # walls for the reader: never used for anything else
 SIDE_BY_SIDE = 256                 # hands played at the same time
@@ -62,9 +62,9 @@ def examples_from(game, view):
 
 def collect(job):
     """Play some hands with the bot in all 4 seats and keep a random share of the positions."""
-    bot_path, first_deal, hands, keep = job
+    bot_name, first_deal, hands, keep = job
     torch.set_num_threads(1)
-    network = load_model(bot_path)
+    bot = make_bot(bot_name, None)
     chooser = torch.Generator().manual_seed(first_deal)
     rows = []
 
@@ -74,13 +74,13 @@ def collect(job):
 
     for start in range(first_deal, first_deal + hands, SIDE_BY_SIDE):
         games = [Game(**deal_setup(deal)) for deal in range(start, min(start + SIDE_BY_SIDE, first_deal + hands))]
-        play_to_the_end(games, network, at_discard=keep_some)
+        play_to_the_end(games, bot, at_discard=keep_some)
     return [torch.cat(column) for column in zip(*rows)]
 
 
-def collect_all(bot_path, first_deal, hands, keep, workers):
+def collect_all(bot_name, first_deal, hands, keep, workers):
     block = max(1, -(-hands // (workers * 4)))              # small blocks, so all cores finish together
-    jobs = [(bot_path, first_deal + s, min(block, hands - s), keep) for s in range(0, hands, block)]
+    jobs = [(bot_name, first_deal + s, min(block, hands - s), keep) for s in range(0, hands, block)]
     if workers == 1:
         parts = [collect(job) for job in jobs]
     else:
@@ -153,7 +153,8 @@ def load_if_same(path, settings, device="cpu"):
 
 def main(command=None):
     ap = argparse.ArgumentParser(description="Train the hand reader (see the top of this file)")
-    ap.add_argument("--bot", default="runs/bppo_s0.pt", help="the network whose hands it learns to read")
+    ap.add_argument("--bot", default="net:runs/bppo_s0.pt", help="the bot whose hands it learns to read, with the names of "
+                                                                "tools/evaluate.py: net:FILE, net-balanced:FILE, ...")
     ap.add_argument("--hands", type=int, default=20000, help="hands of self-play to learn from")
     ap.add_argument("--test-hands", type=int, default=1000, help="extra hands, only for checking")
     ap.add_argument("--keep", type=float, default=0.33, help="share of the discards to keep (neighbours are nearly the same)")
@@ -204,7 +205,7 @@ def main(command=None):
         for picked in batches:
             packed, timing, answers, left = [column[picked].to(args.device) for column in train]
             states, possible, left, wanted = make_question(unpack_states(packed), timing, answers, left)
-            with torch.autocast(chip, torch.bfloat16, enabled=likes_short_numbers(chip)):
+            with torch.autocast(chip, torch.bfloat16, enabled=chip == "cuda" or likes_short_numbers()):
                 scores = model(states, possible)
             loss = surprise(reader_chances(scores.float(), left), wanted).mean()
             optimizer.zero_grad()

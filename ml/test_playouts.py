@@ -9,58 +9,65 @@ from engine.view import view_for
 from ml import playouts
 from ml.encode import NUM_PLANES, encode
 from ml.model import build_model
-from ml.playouts import encode_many, network_scores, play_to_the_end
+from ml.playouts import favourite_tile, in_chunks, input_grids, play_to_the_end
 from ml.test_encode import views_from_a_hand
 
-SIZE = {"channels": 16, "blocks": 1}
+
+def small_bot(folder, claims="greedy", seed=0):
+    """A NetworkBot with a tiny untrained network. claims: who decides its pongs and kongs? "network" or a rule."""
+    torch.manual_seed(seed)
+    size, file = {"channels": 16, "blocks": 1}, str(folder / "small.pt")
+    network = build_model("suitgrid", NUM_PLANES, claim_head=claims == "network", **size)
+    torch.save({"state_dict": network.state_dict(), "num_planes": NUM_PLANES, "model_type": "suitgrid", "size": size,
+                "claim_head": claims == "network"}, file)
+    return NetworkBot(file, claims=claims)
 
 
-def small_network():
-    torch.manual_seed(0)
-    return build_model("suitgrid", NUM_PLANES, **SIZE).eval()
-
-
-def test_playouts_go_like_hands_of_the_bot(tmp_path, monkeypatch):
+@pytest.mark.parametrize("claims, seed, expected", [
+    ("network", 1, {"pong", "no kong"}),                   # an untrained network that never wants a kong
+    ("network", 6, {"pong", "exposed_kong", "concealed_kong", "added_kong"}),          # and one that likes them
+    ("greedy", 0, {"pong", "concealed_kong", "added_kong"}),
+    ("balanced", 0, {"pong", "concealed_kong", "added_kong"}),
+])
+def test_playouts_go_like_hands_of_the_bot(tmp_path, monkeypatch, claims, seed, expected):
     """The same deals, once played side by side and once by 4 NetworkBots at an ordinary table: the whole
     table must see exactly the same things happen, up to the last tile."""
-    monkeypatch.setattr(playouts, "likes_short_numbers", lambda chip: False)      # calculate just like NetworkBot
-    network, saved = small_network(), tmp_path / "small.pt"
-    torch.save({"state_dict": network.state_dict(), "num_planes": NUM_PLANES, "model_type": "suitgrid", "size": SIZE}, saved)
-    bot = NetworkBot(str(saved))
-    side_by_side = [Game(seed=seed, dealer=seed % 4) for seed in range(12)]
-    play_to_the_end(side_by_side, network)
-    claims = 0
-    for seed, played in enumerate(side_by_side):
-        game = Game(seed=seed, dealer=seed % 4)
+    monkeypatch.setattr(playouts, "likes_short_numbers", lambda: False)           # calculate just like NetworkBot
+    bot = small_bot(tmp_path, claims, seed)
+    side_by_side, seen = [Game(seed=deal, dealer=deal % 4) for deal in range(25)], []
+    play_to_the_end(side_by_side, bot, at_discard=lambda game, view: seen.append((id(game), view.wall_left, view.hand)))
+    happened, at_discard = set(), []
+    for deal, played in enumerate(side_by_side):
+        game = Game(seed=deal, dealer=deal % 4)
         while not game.is_over():
-            seat = game.to_act()
-            game.apply(seat, bot.choose_action(view_for(game, seat)))
-        assert played.log == game.log
-        assert played.result.deltas == game.result.deltas and sum(game.result.deltas) == 0
-        claims += sum(event.kind in ("pong", "exposed_kong") for event in game.log)
-    assert claims > 0                                                    # so the fixed rules were tested too
+            view = view_for(game, game.to_act())
+            action = bot.choose_action(view)
+            if action.kind == "discard":
+                at_discard.append((id(played), view.wall_left, view.hand))
+                if any(other.kind == "kong" for other in view.legal):
+                    happened.add("no kong")
+            game.apply(view.seat, action)
+        assert played.log == game.log and played.result.deltas == game.result.deltas
+        happened |= {event.kind for event in game.log}
+    assert sorted(seen) == sorted(at_discard)                             # at_discard is called at every discard
+    assert happened >= expected                                           # otherwise this test checks too little
 
 
-@pytest.mark.parametrize("what", [{"claim_head": torch.nn.Identity()}, {"claim_rule": "balanced"}])
-def test_a_network_that_pongs_in_its_own_way_is_refused(what):
-    """GreedyBot's rules would play it wrongly, so there must be an error and not a wrong number."""
-    network = small_network()
-    for name, value in what.items():
-        setattr(network, name, value)
-    with pytest.raises(NotImplementedError):
-        play_to_the_end([Game(seed=1)], network)
-
-
-def test_encode_many_gives_the_same_grids():
-    views = [view for seed in range(5) for _, view in views_from_a_hand(seed)]
-    states, masks = encode_many(views)
-    for i, view in enumerate(views):
+def test_favourite_tile(tmp_path):
+    """The same tile NetworkBot throws, also when it could declare a kong first."""
+    bot = small_bot(tmp_path, claims="network")
+    for _, view in views_from_a_hand():
         state, mask = encode(view)
-        assert torch.equal(states[i], state.float()) and torch.equal(masks[i], mask)
+        assert favourite_tile(bot, view) == bot.model(state[None].float(), mask[None]).argmax().item()
 
 
-def test_network_scores_are_the_networks_own_scores():
-    """Many grids at once, in pieces and with short numbers: the scores stay (almost) the same."""
-    network = small_network()
-    states, masks = encode_many([view for _, view in views_from_a_hand()])
-    assert torch.allclose(network_scores(network, states, masks, chunk=3)[masks], network(states, masks)[masks], atol=0.02)
+def test_input_grids_are_the_same_as_from_encode():
+    views = [view for seed in range(5) for _, view in views_from_a_hand(seed)]
+    assert torch.equal(input_grids(views), torch.stack([encode(view)[0] for view in views]).float())
+
+
+def test_chunks_and_short_numbers_change_almost_nothing(tmp_path):
+    network = small_bot(tmp_path).model
+    states = input_grids([view for _, view in views_from_a_hand()])
+    masks = states[:, 0] > 0
+    assert torch.allclose(in_chunks(network, states, masks, chunk=3)[masks].float(), network(states, masks)[masks], atol=0.02)

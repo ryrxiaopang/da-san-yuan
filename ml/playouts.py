@@ -1,117 +1,96 @@
 """
-Play many hands to the end, side by side, with one network in all 4 seats.
+Play many hands to the end, side by side, with one bot in all 4 seats.
 
-    play_to_the_end(games, network)                   # games: a list of running Game objects
-    play_to_the_end(games, network, at_discard=look)  # and call look(game, view) before every discard
+    bot = NetworkBot("runs/r3_s2.pt")
+    play_to_the_end(games, bot)                       # games: a list of running Game objects
+    play_to_the_end(games, bot, at_discard=look)      # and call look(game, view) before every discard
 
-A network needs about as long for one grid as for a hundred, so all hands go on at the same time and the
-network chooses all their discards at once.
+A network needs about as long for one question as for a hundred, so all hands go on at the same time and
+the network answers the questions of all hands at once.
 
-Everybody plays like NetworkBot at the table: the network throws its favourite tile; wins, kongs and
-pongs follow GreedyBot's fixed rules, and nobody chows. (ml/test_playouts.py checks that a hand goes
-exactly like it does with 4 NetworkBots.) If the bot learns to decide more than its discards, change
-fixed_rules() and next_discard() below.
+Everybody plays exactly like NetworkBot does at the table (ml/test_playouts.py checks it): the network
+answers the questions of ml/decisions.py. That is always "which tile do you throw?", and also "pass, pong or
+kong?" if the bot decides those itself. If not, a fixed rule does (bot.claim_rule).
+
+ml/tables.py does the same for matches and training. But it deals new hands and only gives back the chips.
+Here the hands have already started, and afterwards we want to see what happened in them.
 """
 
 from functools import lru_cache
 
-import numpy as np
 import torch
 
-from bots.greedy_bot import GreedyBot
-from engine.game import Action
-from engine.tiles import FIRST_BONUS, NUM_TILE_TYPES, WALL_SIZE
 from engine.view import view_for
-from ml.encode import NUM_PLANES
+from ml.decisions import fixed_move, move, questions, rule_choice
+from ml.encode import encode_bytes
+from ml.packed import unpack_states
 
 
-def fixed_rules(network):
-    """The bot that decides wins, kongs and pongs when this network plays: GreedyBot, as in NetworkBot.
-    A newer network may answer pongs and kongs itself (it has a "claim head") or follow another bot's rule.
-    Played by GreedyBot's rules it would be a different bot, and all our numbers would be wrong without
-    anybody noticing. So stop here instead."""
-    if getattr(network, "claim_head", None) is not None or getattr(network, "claim_rule", "greedy") != "greedy":
-        raise NotImplementedError("this network doesn't pong and kong by GreedyBot's rules, and ml/playouts.py "
-                                  "can't play it like that yet")
-    return GreedyBot()
-
-
-def next_discard(game, rules):
-    """Play on by the fixed rules (win, kong, pong, pass) until somebody has to throw a tile.
-    Returns what that player sees, or None if the hand is over. rules: from fixed_rules()."""
+def next_question(game, bot):
+    """Play on until the network has to decide something. Returns (what that player sees, the questions for
+    it), or None if the hand is over."""
     while not game.is_over():
         seat = game.to_act()
         view = view_for(game, seat)
-        if view.phase == "turn" and all(action.kind == "discard" for action in view.legal):
-            return view                                  # no win and no kong possible: choose a tile
-        game.apply(seat, rules.choose_action(view))
+        action = fixed_move(view)                                       # a win, or nothing to decide
+        todo = questions(view) if action is None else []
+        while action is None and todo[0].is_claim() and bot.claim_rule is not None:       # a fixed rule decides it
+            action = move(view, todo[0], rule_choice(bot.claim_rule, view, todo[0]))
+            todo = todo[1:]
+        if action is None:
+            return view, todo
+        game.apply(seat, action)
     return None
 
 
-def play_to_the_end(games, network, at_discard=None):
+def play_to_the_end(games, bot, at_discard=None):
     """Play all these hands until they are over. at_discard: a function that gets (game, view) every time
     somebody is about to throw a tile. view = what that player sees."""
-    rules = fixed_rules(network)
-    waiting = [(game, next_discard(game, rules)) for game in games]
-    while waiting := [(game, view) for game, view in waiting if view is not None]:
-        for (game, view), tile in zip(waiting, favourite_tiles(network, [view for _, view in waiting])):
-            if at_discard:
+    waiting = [(game, *found) for game in games if (found := next_question(game, bot))]
+    while waiting:
+        choices = favourite_choices(bot, [(view, todo[0]) for _, view, todo in waiting])
+        hands, waiting = waiting, []
+        for (game, view, todo), choice in zip(hands, choices):
+            action = move(view, todo[0], choice)
+            if action is None:                                          # "no kong": on to this player's next question
+                waiting.append((game, view, todo[1:]))
+                continue
+            if at_discard and action.kind == "discard":
                 at_discard(game, view)
-            game.apply(view.seat, Action("discard", tile))
-        waiting = [(game, next_discard(game, rules)) for game, _ in waiting]
+            game.apply(view.seat, action)
+            if found := next_question(game, bot):
+                waiting.append((game, *found))
 
 
-def favourite_tiles(network, views):
-    """The tile the network would throw, for every view."""
-    return network_scores(network, *encode_many(views)).argmax(dim=1).tolist()
+def favourite_choices(bot, asked):
+    """The network's favourite answer (a choice, see ml/decisions.py) to every question. asked: (view, question) pairs."""
+    questions_asked = [question for _, question in asked]
+    return in_chunks(bot.favourites, input_grids([view for view, _ in asked]),
+                     torch.tensor([question.allowed for question in questions_asked]),
+                     torch.tensor([question.tile for question in questions_asked]),
+                     torch.tensor([question.giver for question in questions_asked])).tolist()
 
 
-def network_scores(network, states, masks, chunk=256):
-    """The network's score for every tile, for many grids at once."""
-    device = next(network.parameters()).device
-    with torch.inference_mode(), torch.autocast(device.type, torch.bfloat16, enabled=likes_short_numbers(device.type)):
-        return torch.cat([network(s.to(device), m.to(device)).float().cpu()
-                          for s, m in zip(states.split(chunk), masks.split(chunk))])
+def favourite_tile(bot, view):
+    """The tile the bot would throw here."""
+    return favourite_choices(bot, [(view, questions(view)[-1])])[0]     # the last question is about the discard
+
+
+def input_grids(views):
+    """The same grids as encode() in ml/encode.py makes, for many views at once: [views, 49, 34]."""
+    packed = torch.frombuffer(bytearray(b"".join(encode_bytes(view) for view in views)), dtype=torch.uint8)
+    return unpack_states(packed.view(len(views), -1)).half().float()    # half(): rounded like encode() does it
+
+
+def in_chunks(network, *columns, chunk=256):
+    """Let a network work through long columns of input, a chunk of lines at a time (on the CPU)."""
+    with torch.inference_mode(), torch.autocast("cpu", torch.bfloat16, enabled=likes_short_numbers()):
+        return torch.cat([network(*lines) for lines in zip(*(column.split(chunk) for column in columns))])
 
 
 @lru_cache
-def likes_short_numbers(device_type):
-    """Can this chip calculate with 16-bit numbers (bfloat16)? Then the network runs about twice as
-    fast, and it still picks the same tile 99.8% of the time. Other chips would get much slower."""
-    if device_type == "cuda":
-        return True
-    can_do = getattr(torch.cpu, "get_capabilities", dict)()          # older PyTorch versions can't tell
+def likes_short_numbers():
+    """Can this CPU calculate with 16-bit numbers (bfloat16)? Then a network runs about twice as fast, and it
+    still picks the same tile 99.8% of the time. Other CPUs would get much slower."""
+    can_do = getattr(torch.cpu, "get_capabilities", dict)()              # older PyTorch versions can't tell
     return bool(can_do.get("avx512_bf16") or can_do.get("amx_bf16"))
-
-
-def encode_many(views):
-    """
-    The same grids and masks as encode() in ml/encode.py, for a list of views at once. About 5 times
-    faster per view, because it only writes down where the 1s are instead of building 49 little lists.
-    Returns states [views, 49, 34] (float32) and masks [views, 34] (bool).
-    """
-    grids = np.zeros((len(views), NUM_PLANES, NUM_TILE_TYPES), dtype=np.float32)
-    ones = []                                                    # positions of the 1s, all grids in one long row
-    for number, view in enumerate(views):
-        start = number * NUM_PLANES * NUM_TILE_TYPES
-        seen = [0] * NUM_TILE_TYPES
-        # Lines 0-35: my hand, 4 discard piles, 4 sets of melds, 4 lines each.
-        for block, tiles in enumerate([view.hand, *view.discards, *view.melds]):
-            have = [0] * NUM_TILE_TYPES
-            for t in tiles:                                      # the k-th copy puts a 1 in the "at least k" line
-                ones.append(start + (4 * block + have[t]) * NUM_TILE_TYPES + t)
-                ones.append(start + (36 + seen[t]) * NUM_TILE_TYPES + t)          # lines 36-39
-                have[t] += 1
-                seen[t] += 1
-        for line, position in ((40, view.last_discard), (41, view.seat_wind), (42, view.prevailing_wind),
-                               (48, view.dealer)):
-            if position is not None:
-                ones.append(start + line * NUM_TILE_TYPES + position)
-        for player, bonus in enumerate(view.bonus):
-            for b in bonus:
-                ones.append(start + (44 + player) * NUM_TILE_TYPES + b - FIRST_BONUS)
-    grids.reshape(-1)[ones] = 1.0
-    # Line 43. Rounded like the float16 numbers encode() makes, so the network sees exactly the same.
-    grids[:, 43, :] = np.array([v.wall_left / WALL_SIZE for v in views], dtype=np.float16)[:, None]
-    states = torch.from_numpy(grids)
-    return states, states[:, 0] > 0

@@ -1,7 +1,8 @@
 """
 What is each discard worth, in chips? And how sure are we?
 
-    values = discard_values(view, network, reader, worlds=1000)      # a list of DiscardValue, best first
+    bot, reader = NetworkBot("runs/r3_s2.pt"), load_model("runs/reader.pt")
+    values = discard_values(view, bot, reader, worlds=1000)          # a list of DiscardValue, best first
 
 The network gives every tile a score, but a score isn't a number of chips and doesn't explain
 anything. So we find out what a discard is worth by trying it many times ("playouts"):
@@ -50,7 +51,7 @@ from engine.imagine import deal_unseen, imagined_game, unseen_tiles, wall_for  #
 from engine.shanten import shanten, useful_tiles                     # noqa: E402
 from engine.tiles import counts_of                                   # noqa: E402
 from engine.view import PlayerView                                   # noqa: E402
-from ml.playouts import favourite_tiles, play_to_the_end             # noqa: E402
+from ml.playouts import favourite_tile, play_to_the_end              # noqa: E402
 from ml.read_hands import read_hands                                 # noqa: E402
 
 WORLDS_PER_JOB = 50      # worlds one CPU core tries in one go
@@ -122,7 +123,7 @@ def what_happened(game, view):
     return [result.deltas[me], kind, result.score.tai if kind == WON else 0, right_away, ponged]
 
 
-def try_discards(view, tiles, worlds, network):
+def try_discards(view, tiles, worlds, bot):
     """Throw every tile in every world and play on. Returns [worlds, tiles, 5], see what_happened()."""
     games = []
     for hands, wall in worlds:
@@ -130,7 +131,7 @@ def try_discards(view, tiles, worlds, network):
             game = imagined_game(view, hands, wall)
             game.apply(view.seat, Action("discard", tile))
             games.append(game)
-    play_to_the_end(games, network)
+    play_to_the_end(games, bot)
     return np.array([what_happened(game, view) for game in games], dtype=float).reshape(len(worlds), len(tiles), 5)
 
 
@@ -140,10 +141,10 @@ def try_discards(view, tiles, worlds, network):
 _networks = {}                                                       # each worker process keeps its own copy
 
 
-def _start_worker(network, reader, threads=1):
+def _start_worker(bot, reader, threads=1):
     if threads:
         torch.set_num_threads(threads)
-    _networks["bot"], _networks["reader"] = network, reader
+    _networks["bot"], _networks["reader"] = bot, reader
 
 
 def _job(job):
@@ -152,10 +153,11 @@ def _job(job):
     return try_discards(view, tiles, imagine_worlds(view, _networks["reader"], worlds, rng), _networks["bot"])
 
 
-def discard_values(view, network, reader=None, worlds=1000, workers=1, seed=0, tiles=None):
+def discard_values(view, bot, reader=None, worlds=1000, workers=1, seed=0, tiles=None):
     """
     Estimate every discard for the player who is about to discard. Returns a list of DiscardValue,
     best first. The same input and seed always give the same answer, whatever `workers` is.
+      bot      a NetworkBot: from here on all 4 players play like this bot
       reader   the hand reader. None = deal the hidden tiles at random (much too optimistic)
       worlds   how many sets of hidden tiles to try. 4 times as many = half the margin
       workers  CPU cores to use
@@ -165,8 +167,8 @@ def discard_values(view, network, reader=None, worlds=1000, workers=1, seed=0, t
         raise TypeError("discard_values needs a PlayerView (what one player can see), not the whole game")
     results = {tile: np.zeros((0, 5)) for tile in tiles or sorted(set(view.hand))}     # [worlds so far, 5]
     still_in = list(results)
-    _start_worker(network, reader, threads=None)
-    with multiprocessing.Pool(workers, _start_worker, (network, reader)) if workers > 1 else nullcontext() as pool:
+    _start_worker(bot, reader, threads=None)
+    with multiprocessing.Pool(workers, _start_worker, (bot, reader)) if workers > 1 else nullcontext() as pool:
         for total in rounds(worlds):
             while behind := [tile for tile in still_in if len(results[tile]) < total]:
                 # Try these discards in the worlds they have missed so far.
@@ -179,7 +181,7 @@ def discard_values(view, network, reader=None, worlds=1000, workers=1, seed=0, t
                         results[tile] = np.concatenate([results[tile], new[:, i]])
                 best = results[best_so_far(results)]
                 still_in = [tile for tile in results if not clearly_worse(results[tile], best)]
-    return summarize(view, results, favourite_tiles(network, [view])[0])
+    return summarize(view, results, favourite_tile(bot, view))
 
 
 def rounds(worlds):
