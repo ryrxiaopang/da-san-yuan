@@ -9,6 +9,8 @@ Duplicate evaluation: is bot A really better than bot B, or just luckier?
     python tools/evaluate.py --bot net:runs/claims.pt --vs net-rule:runs/claims.pt --deals 2000 --workers 14
                                                         (what do its own pongs and kongs bring? The same
                                                         network against itself with the fixed pong/kong rule)
+    python tools/evaluate.py --bot net:runs/chow.pt --vs net-nochow:runs/chow.pt --deals 2000 --workers 14
+                                                        (what do its chows bring? Itself without them)
 
 Why "duplicate"?
     In mahjong most of the result is luck: who gets the good tiles. Playing more
@@ -57,10 +59,17 @@ from bots.random_bot import RandomBot                      # noqa: E402
 from ml.tables import STYLE_BOTS, NetSeat, Tables          # noqa: E402
 
 FIRST_DEAL = 5_000_000
-# Who decides a network's pongs and kongs? (See bots/network_bot.py.) "net": the network itself if it has
-# learned that, otherwise a fixed rule. "net-rule": always the fixed rule it started from.
-# "net-greedy" and "net-balanced": always that bot's fixed rule.
-NETWORK_CLAIMS = {"net": None, "net-rule": "rule", "net-greedy": "greedy", "net-balanced": "balanced"}
+# Who decides a network's (pongs and kongs, chows)? See bots/network_bot.py. None: the network itself if it has
+# learned that, otherwise the fixed rule it plays with.
+NETWORK_CLAIMS = {
+    "net": (None, None),
+    "net-rule": ("rule", "rule"),                # the fixed rules it started from
+    "net-greedy": ("greedy", "rule"),            # GreedyBot's pong/kong rule
+    "net-balanced": ("balanced", "rule"),        # BalancedBot's pong/kong rule
+    "net-nochow": (None, "never"),               # its own pongs and kongs, but it never chows
+    "net-balancedchow": (None, "balanced"),      # its own pongs and kongs, and BalancedChowBot's chow rule
+    "net-chowrule": (None, "rule"),              # its own pongs and kongs, and the chow rule it started from
+}
 
 
 def make_bot(name, model_path, device="cpu"):
@@ -71,7 +80,8 @@ def make_bot(name, model_path, device="cpu"):
     kind, _, file = name.partition(":")    # "net:FILE" = the network saved in FILE
     if kind in NETWORK_CLAIMS:
         from bots.network_bot import NetworkBot            # only here, because it loads PyTorch
-        return NetworkBot(file or model_path, device, claims=NETWORK_CLAIMS[kind])
+        claims, chows = NETWORK_CLAIMS[kind]
+        return NetworkBot(file or model_path, device, claims=claims, chows=chows)
     if name in STYLE_BOTS:
         return STYLE_BOTS[name]()
     raise ValueError(f"unknown bot {name!r} (use greedy, random, net or {', '.join(STYLE_BOTS)})")
@@ -106,6 +116,7 @@ class Networks:
         if kind not in NETWORK_CLAIMS:
             make_bot(name, None)                           # an error if there is no such bot
             return name
+        from bots.network_bot import CHOW_RULES            # only here, because it loads PyTorch
         if self.device is None:
             import torch
             self.device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -113,14 +124,15 @@ class Networks:
         if key not in self.numbers:                        # load every network only once
             self.numbers[key] = len(self.bots)
             self.bots.append(make_bot(name, model_path, self.device))
-        claims = self.bots[self.numbers[key]].claims       # who decides its pongs and kongs?
-        if claims == "network":
-            return NetSeat(self.numbers[key])
-        return NetSeat(self.numbers[key], rule=claims, asked=False)
+        network = self.bots[self.numbers[key]]             # who decides its pongs and kongs, and its chows?
+        asked, chow_bot = network.claims == "network", CHOW_RULES.get(network.chows)
+        return NetSeat(self.numbers[key], asked=asked, rule=None if asked else network.claims,
+                       chows=network.chows == "network", chow_rule=chow_bot and chow_bot.name)
 
     def answer(self, batch):
         """Answer a batch of questions from the tables (the columns are listed in ml/tables.py)."""
         import torch
+        from ml.decisions import PASS_CHOICE
         from ml.packed import questions_as_tensors, unpack_states
         q = questions_as_tensors(batch, self.device)
         choices = torch.zeros_like(q["hand"])
@@ -130,8 +142,9 @@ class Networks:
                 # half(): rounded like the grid of encode(), so that a bot plays exactly as it does at a real table.
                 grid = unpack_states(q["states"][mine]).half().float()
                 choices[mine] = bot.favourites(grid, q["allowed"][mine], q["tile"][mine], q["giver"][mine])
-        self.discards += (q["rule"] >= 0).sum().item()
-        self.same_as_greedy += (q["rule"] == choices).sum().item()
+        compared = (q["rule"] >= 0) & (q["rule"] < PASS_CHOICE)        # GreedyBot's tile (not an answer about a claim)
+        self.discards += compared.sum().item()
+        self.same_as_greedy += (compared & (q["rule"] == choices)).sum().item()
         return choices.tolist()
 
 
@@ -209,8 +222,9 @@ def evaluate(bot, vs, deals, first_deal=FIRST_DEAL, workers=1, model_path="bc_mo
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--bot", default="net", help="bot to test: net, greedy, balanced, hightai, defensive or random; "
-                                                 "net-rule, net-greedy, net-balanced: a network with a fixed pong/kong rule")
+    ap.add_argument("--bot", default="net", help="bot to test: net, greedy, balanced, balanced_chow, hightai, defensive "
+                    "or random; net-rule, net-greedy, net-balanced: a network with a fixed pong/kong rule; "
+                    "net-nochow, net-balancedchow, net-chowrule: a network with a fixed chow rule")
     ap.add_argument("--vs", default="greedy", help="baseline bot in the other 3 seats (any --bot name, or net:FILE), "
                                                  "or three names with commas for a mixed table")
     ap.add_argument("--model", default="bc_model.pt", help="network file for 'net'")

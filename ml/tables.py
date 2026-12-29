@@ -27,28 +27,37 @@ from typing import NamedTuple
 
 from bots.defensive_bot import DefensiveBot
 from bots.greedy_bot import GreedyBot
-from bots.plan_bot import BalancedBot, BalancedDiscardBot, HighTaiBot
+from bots.plan_bot import BalancedBot, BalancedChowBot, BalancedDiscardBot, HighTaiBot
 from bots.random_bot import RandomBot
-from engine.game import Game
+from engine.game import PASS, Game
 from engine.view import view_for
-from ml.decisions import fixed_move, move, questions, rule_choice
+from ml.decisions import FixedRules, fixed_move, move, questions, rule_choice
 from ml.encode import encode_bytes
 
 SIDE_BY_SIDE = 500        # hands one worker plays at the same time (more = bigger batches, but more memory)
-STYLE_BOTS = {b.name: b for b in (BalancedBot, BalancedDiscardBot, HighTaiBot, DefensiveBot)}
+STYLE_BOTS = {b.name: b for b in (BalancedBot, BalancedChowBot, BalancedDiscardBot, HighTaiBot, DefensiveBot)}
 
 
 class NetSeat(NamedTuple):
     """A player that is a network. The workers don't have the network, they only know its number."""
     network: int = 0             # which network: the main process can have several
-    rule: str = None             # a rule-based bot whose fixed rule could decide this player's pongs and kongs
-    asked: bool = True           # who does decide them: True = the network, False = that rule
+    asked: bool = True           # who decides its pongs and kongs? True = the main process, False = the fixed rule ...
+    rule: str = None             # ... of this rule-based bot (None = the rule is "never")
+    chows: bool = False          # who decides its chows? True = the main process, False = the fixed rule ...
+    chow_rule: str = None        # ... of this one (None = "never"), whenever the player doesn't want a pong or a kong
+                                 # When the main process decides, it also hears what these rules would answer.
     compare: bool = False        # also tell the main process which tile GreedyBot would throw
 
 
 # ---------------------------------------------------------------------------
 # In the workers
 # ---------------------------------------------------------------------------
+def fixed_rules(player, bots):
+    """The fixed rules of a network player (a NetSeat) as one bot."""
+    claims, chows = [name and bots(name, None) for name in (player.rule, player.chow_rule)]
+    return FixedRules(claims, chows)
+
+
 class Table:
     """One hand. It plays on by itself until a network has to answer something: `todo` then has the questions
     for that player (`view` is what the player sees), and answer() goes on from there."""
@@ -58,7 +67,7 @@ class Table:
         bots: function that turns a name into a bot."""
         self.game = Game(**setup)
         self.players = [p if isinstance(p, NetSeat) else bots(p, setup["seed"]) for p in players]
-        self.rules = [p.rule and bots(p.rule, None) if isinstance(p, NetSeat) else None for p in players]
+        self.rules = [fixed_rules(p, bots) if isinstance(p, NetSeat) else None for p in players]
         self.view, self.todo = None, []
         self.play_on()
 
@@ -70,29 +79,36 @@ class Table:
             if not isinstance(player, NetSeat):
                 self.game.apply(seat, player.choose_action(view))
                 continue
-            action = fixed_move(view)
-            todo = questions(view) if action is None else []
+            action = fixed_move(view, player.chows)
+            todo = questions(view, player.chows) if action is None else []
             while action is None and todo[0].is_claim() and not player.asked:
                 action = move(view, todo[0], rule_choice(self.rules[seat], view, todo[0]))
                 todo = todo[1:]
             if action is None:
                 self.view, self.todo = view, todo
                 return
-            self.game.apply(seat, action)
+            self.do(view, action)
 
     def answer(self, choice):
         action = move(self.view, self.todo[0], choice)
         if action is None:                                 # "no kong": on to this player's next question
             self.todo = self.todo[1:]
         else:
-            self.game.apply(self.view.seat, action)
+            self.do(self.view, action)
             self.play_on()
 
+    def do(self, view, action):
+        """Make this move. If the player passes and the main process doesn't decide its chows, the chow rule does."""
+        if action == PASS and not self.players[view.seat].chows:
+            action = self.rules[view.seat].chow_or_pass(view)
+        self.game.apply(view.seat, action)
+
     def rule_answer(self):
-        """What a rule-based bot would answer to the question, or -1 if nobody wants to know."""
+        """What the fixed rules would answer to a question about a pong, kong or chow. For a discard: the tile GreedyBot
+        would throw, or -1 if nobody wants to know."""
         seat, question = self.view.seat, self.todo[0]
         if question.is_claim():
-            return rule_choice(self.rules[seat], self.view, question) if self.rules[seat] else -1
+            return rule_choice(self.rules[seat], self.view, question)
         return GreedyBot().choose_discard(self.view) if self.players[seat].compare else -1
 
 

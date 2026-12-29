@@ -44,7 +44,8 @@ Safety rope (clone only): --kl-weight adds a penalty for drifting away from the 
     always throws its favourite when it plays for real (NetworkBot).
 
 Wins, kongs and pongs follow GreedyBot's fixed rules; the network only decides discards. (The
-self-play below can also ask a network with a claim head about pongs and kongs: ml/train_ppo.py does.)
+self-play below can also ask a network about pongs, kongs and chows, if it has the heads for it:
+ml/train_ppo.py does.)
 """
 
 import argparse
@@ -57,7 +58,9 @@ import torch
 import torch.nn.functional as F
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from bots.network_bot import CHOW_RULES                    # noqa: E402
 from engine.tiles import NUM_TILE_TYPES                    # noqa: E402
+from ml.decisions import PASS_CHOICE, WITHOUT_CHOW         # noqa: E402
 from ml.encode import NUM_PLANES                           # noqa: E402
 from ml.model import VALUE_SCALE, build_model, load_model  # noqa: E402
 from ml.packed import questions_as_tensors, unpack_states  # noqa: E402
@@ -70,7 +73,7 @@ FIRST_CHECK_DEAL = 6_000_000       # walls for the checks during training (final
 
 def choice_scores(network, rows):
     """The network's scores for some rows of self-play: one per choice in rows["masks"]. That is 34 tiles,
-    or all 37 choices of ml/decisions.py if the rows also hold pong/kong questions."""
+    37 choices if the rows also hold pong/kong questions, or all 40 of ml/decisions.py with chows."""
     states = unpack_states(rows["states"])
     if "tile" in rows:
         return network.all_scores(states, rows["masks"], rows["tile"], rows["giver"])
@@ -89,7 +92,7 @@ class SelfPlay:
         self.tables = Tables(workers)
 
     def play(self, model, deals, repeats, temperature, device, seats=None, claims=None, claim_rule="greedy",
-             surprise=0.0):
+             surprise=0.0, chows=None, chow_rule="never"):
         """Returns one row per answer of the network: states (packed), masks, actions, game, seat;
         and chips [deals * repeats, 4]. Game number = deal index * repeats + repeat.
         seats: optional {game number: 4 names} to put opponent bots in some seats: "net" or a bot's
@@ -102,10 +105,22 @@ class SelfPlay:
                        questions, `surprise`, gets a random answer instead, so that the rows also
                        show what the rule says in spots it would never get into by itself
             "network"  the network itself (it needs a claim head)
-        With "rule" and "network", masks and actions cover all 37 choices of ml/decisions.py, and the
-        rows also have tile, giver, and rule (what the fixed rule would answer; -1 for a discard)."""
-        network, seats = NetSeat(rule=claim_rule, asked=claims is not None), seats or {}
-        hands = []
+        chows: who answers when a chow is possible? ("rule" and "network" only together with claims="network")
+            None       the fixed rule `chow_rule`, if the player doesn't want a pong or a kong. No rows about chows
+            "rule"     that fixed rule too, but its questions and answers also become rows, so that a network can
+                       learn to copy them (tools/make_claim_clone.py --chow). For a share `surprise` of these
+                       questions chance decides
+            "network"  the network itself (it needs a chow head)
+        With claims "rule" and "network", masks and actions cover the choices of ml/decisions.py (37, or
+        40 with chows), and the rows also have tile, giver, and rule: what the fixed rules would answer
+        (-1 for a discard). With chows="rule" that is the answer to copy: the network's own favourite if that
+        is a pong or a kong, otherwise the chow rule's."""
+        if chows and claims != "network":
+            raise ValueError('chows only work with claims="network": it is one question')
+        chow_bot = CHOW_RULES[chow_rule]
+        network = NetSeat(asked=claims is not None, rule=None if chows == "rule" else claim_rule,
+                          chows=chows is not None, chow_rule=chow_bot and chow_bot.name)
+        seats, hands = seats or {}, []
         for d, deal in enumerate(deals):
             for number in range(d * repeats, (d + 1) * repeats):
                 names = seats.get(number) or ["net"] * 4
@@ -120,18 +135,28 @@ class SelfPlay:
                 new["masks"] = new["masks"][:, :NUM_TILE_TYPES]
             else:
                 new.update(tile=q["tile"], giver=q["giver"], rule=q["rule"])
+                if not chows:
+                    new["masks"] = new["masks"][:, :WITHOUT_CHOW]
             with torch.no_grad():
                 if claims == "rule":                           # the network only throws tiles
                     scores = model(unpack_states(new["states"]), new["masks"][:, :NUM_TILE_TYPES])
+                elif chows == "rule":                          # the network isn't asked about chows
+                    scores = choice_scores(model, dict(new, masks=new["masks"][:, :WITHOUT_CHOW]))
                 else:
                     scores = choice_scores(model, new)
                 probs = torch.softmax(scores / temperature, dim=1)
             actions = torch.multinomial(probs, 1)[:, 0]        # pick an answer at random, by probability
-            if claims == "rule":
+            if claims == "rule" or chows == "rule":
                 random_answer = torch.multinomial(new["masks"].float(), 1)[:, 0]
                 keep = torch.rand(len(actions), device=device) >= surprise
-                rule = torch.where(keep, new["rule"], random_answer)
-                actions = torch.where(new["rule"] >= 0, rule, actions)
+                if claims == "rule":
+                    asked, copied = new["rule"] >= 0, new["rule"]
+                else:
+                    asked = new["masks"][:, WITHOUT_CHOW:].any(dim=1)
+                    copied = torch.where(actions == PASS_CHOICE, new["rule"], actions)
+                    favourite = scores.argmax(dim=1)           # its own pong or kong comes before a chow
+                    new["rule"] = torch.where((new["rule"] >= 0) & (favourite != PASS_CHOICE), favourite, new["rule"])
+                actions = torch.where(asked, torch.where(keep, copied, random_answer), actions)
             new["actions"] = actions
             for name, column in new.items():
                 rows.setdefault(name, []).append(column)

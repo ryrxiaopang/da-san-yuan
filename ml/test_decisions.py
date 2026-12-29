@@ -1,4 +1,5 @@
 """Tests for the pong/kong questions (ml/decisions.py), the claim head and self-play with it.
+(Chows have their own file: ml/test_chow.py.)
 
 Run:  python -m pytest ml/test_decisions.py -q
 
@@ -15,7 +16,7 @@ from engine.game import PASS, WIN, Action, Game
 from engine.scoring import Meld
 from engine.tiles import RED
 from engine.view import view_for
-from ml.decisions import (KONG_CHOICE, NUM_CHOICES, PASS_CHOICE, PONG, PONG_CHOICE, TABLE_KONG,
+from ml.decisions import (KONG_CHOICE, NUM_CHOICES, PASS_CHOICE, PONG, PONG_CHOICE, TABLE_KONG, WITHOUT_CHOW,
                           fixed_move, move, questions, rule_choice)
 from ml.encode import NUM_PLANES, encode
 from ml.model import build_model, load_model
@@ -120,7 +121,7 @@ def test_claim_head_keeps_the_discard_scores_and_the_size_limit(tmp_path):
     state, mask = torch.rand(4, NUM_PLANES, 34), torch.rand(4, 34) > 0.5
     allowed = torch.cat([mask, torch.ones(4, 3, dtype=torch.bool)], dim=1)
     scores = new.all_scores(state, allowed, torch.tensor([0, 5, 30, 33]), torch.tensor([0, 1, 2, 3]))
-    assert scores.shape == (4, NUM_CHOICES)
+    assert scores.shape == (4, WITHOUT_CHOW)
     assert torch.allclose(scores[:, :34], old(state, mask), atol=1e-6)
     assert torch.equal(new(state, mask), old(state, mask))   # and asking only for a discard still works
     assert load_model(path).claim_head is None               # not asked for: exactly as saved
@@ -133,7 +134,7 @@ def test_claim_head_keeps_the_discard_scores_and_the_size_limit(tmp_path):
 def test_claim_scores_depend_on_the_tile_and_the_giver_and_illegal_choices_are_masked():
     model = tiny_network(claim_head=True)
     state = torch.rand(1, NUM_PLANES, 34).expand(4, -1, -1)
-    allowed = torch.zeros(4, NUM_CHOICES, dtype=torch.bool)
+    allowed = torch.zeros(4, WITHOUT_CHOW, dtype=torch.bool)
     allowed[:, [PASS_CHOICE, PONG_CHOICE]] = True
     scores = model.all_scores(state, allowed, torch.tensor([3, 3, 20, 3]), torch.tensor([1, 2, 1, 1]))
     claims = scores[:, PASS_CHOICE:KONG_CHOICE]
@@ -172,7 +173,8 @@ def test_network_bot_without_claim_head_plays_as_before(tmp_path):
 def test_network_bot_follows_its_claim_head(tmp_path, choice):
     path = save(tmp_path / "m.pt", always(tiny_network(claim_head=True), choice))
     bot, asked = NetworkBot(path), 0
-    assert bot.claims == "network" and NetworkBot(path, claims="greedy").claim_rule is not None
+    assert (bot.claims, bot.chows) == ("network", "never")
+    assert isinstance(NetworkBot(path, claims="greedy").rules.claims, GreedyBot)
     for seed in range(8):
         game = Game(seed=seed)
         while not game.is_over():
@@ -214,7 +216,7 @@ def test_self_play_asks_the_network_about_claims():
     rows, chips = play(tiny_network(claim_head=True), claims="network")
     n = len(rows["actions"])
     assert (chips.sum(dim=1) == 0).all()
-    assert rows["masks"].shape == (n, NUM_CHOICES)
+    assert rows["masks"].shape == (n, WITHOUT_CHOW)                                # nobody is asked about chows
     assert rows["masks"][torch.arange(n), rows["actions"]].all()                   # only allowed answers
     ask = rows["rule"] >= 0
     assert 0 < ask.sum() < n and torch.equal(ask, rows["masks"][:, PASS_CHOICE])    # both kinds of question

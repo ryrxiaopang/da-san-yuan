@@ -6,6 +6,16 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 
 ## Tasks by week
 
+### Learned chows (from 2026-12-28): step 4 of the roadmap
+
+| Task | Status |
+|---|---|
+| Find out on practice hands when a chow pays, and make that the starting rule (`BalancedChowBot`) | Done: `bots/plan_bot.py` |
+| The network can answer "chow, and which run?" (chow head), in self-play, PPO and at the table | Done: `ml/decisions.py`, `ml/model.py` |
+| Is that rule right, and does the network copy it well? | Done 29 Dec: the rule stays, and the copy learns from 3.5 times as many hands |
+| Training that keeps the fixed chow rule, for a fair control run | Done 29 Dec: `ml/train_ppo.py` |
+| Copy the rule (`tools/make_claim_clone.py --chow`), check run, 3 long runs, 100,000-deal tests, control run | Commands written and rehearsed, not started. The pong/kong bots have to be checked first |
+
 ### Learned pongs and kongs (from 2026-12-28): step 3 of the roadmap
 
 | Task | Status |
@@ -68,6 +78,91 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 
 ## Log
 
+### 2026-12-29: The test of the side-by-side hands now covers kongs (branch `learn-chow`)
+
+`ml/test_tables.py` checks that hands played side by side are exactly the hands played one after another. It uses tiny
+untrained networks. The thread that works on the chip estimates found a gap: the network with pong/kong answers never took a kong in
+those hands, so a mistake with a thrown fourth tile would have gone unnoticed. Now its random seed is chosen so that it takes
+pongs and all three kinds of kong, the network with chows takes pongs and chows, and the test itself asks for that.
+
+**Checked.** With the real code the test passes, so matches and training were right all along. With two mistakes made on purpose
+(own kongs forgotten, a kong of a thrown tile turned into a pong) the new test fails. The old one missed the second mistake.
+
+**How to check:** `python -m pytest ml/test_tables.py -q`
+
+### 2026-12-29: Training can keep the fixed chow rule (branch `learn-chow`)
+
+**Why.** The chow plan ends with a control run: the same training without the new thing, to see what the new thing brings.
+In the first plan nobody ever chowed in that run. That comparison is too easy, because we know already that chowing by the fixed
+rule is worth about 0.3 chips per hand. The real question is whether *learned* chows are better than that rule. And because
+the network copies the rule badly, a bot that keeps the fixed rule might even be the stronger one.
+
+**What changed.** `ml/train_ppo.py` can now start from a network that chows by a fixed rule (`chow_rule: balanced` in its
+file). The network first says whether it wants a pong or a kong. If not, the rule decides about the chow. Before, training refused
+such a network, because nobody would have chowed. The control run now starts from the same bot as the long runs, with the same
+settings. The only difference is who decides the chows.
+
+Matches use the same code: a fixed chow rule now works in the processes that play the hands, without asking the network again.
+
+**Checked.** Training games with the fixed chow rule are exactly the games of four such bots at a table, both with the
+network's own pongs and with a fixed pong rule. Two matches with a real network (200 hands) gave exactly the same hands as
+before the change.
+
+**How to check:** `python -m pytest ml/test_chow.py ml/test_ppo.py ml/test_tables.py -q`
+
+### 2026-12-29: The fixed chow rule is right, but the network copied it badly (branch `learn-chow`)
+
+**Why.** The chow training will start from a copy of a fixed rule: chow only if that brings the hand a full step closer
+without losing a tai (`BalancedChowBot`). While the PC tuned PPO, one processor core checked two things: is that rule right,
+and does the network copy it well?
+
+**Is the rule right? Yes.** One of the round 3 bots (`r3_s0`, with quick copies of the better pong rule and of this chow rule)
+played 25,000 practice hands against itself. Each of its 204,000 chances to chow was played to the end both ways on the same
+wall (with the tool of pull request 15). Worth = chips after the chow minus chips after passing.
+
+| The bot could chow, and ... | Per 100 hands | Worth of the chow |
+|---|---|---|
+| **the rule chows** | 60 | **+2.30 ± 0.45** |
+| ... my hand is open already | 49 | +2.49 ± 0.49 |
+| ... my hand is still closed | 11 | +1.27 ± 1.14 |
+| **the rule passes** | 753 | **−3.20 ± 0.15** |
+| ... closed hand, a step closer, but a tai lost (the closest call) | 220 | −0.70 ± 0.24 |
+| ... open hand, no step closer | 70 | −1.36 ± 0.40 |
+
+A looser rule that also takes those closest calls would cost 0.38 ± 0.13 chips per hand for each player, and never chowing
+0.34 ± 0.07. So the limit of 1.5 in `bots/plan_bot.py` stays.
+
+**Can the network learn better chows from these results? No.** Learning which answer brought more chips (the extra step of
+pull request 15) made its chows worse than the rule: −0.09 ± 0.04 chips per question, and still −0.07 ± 0.04 if it could also see
+the rule's own estimate of the hand. It is the same as with pongs, so that step stays out of this plan too.
+
+**Does the network copy the rule well? No, and that was easy to miss.** After learning from 177,000 questions the new head gave
+the rule's answer 95.7% of the time. That sounds good, but the rule chows at only 7 of 100 chances: a network that never chows
+would score 92.6%. Of the rule's chows it found only 57%. (For pongs and kongs the same check is fine: 95% of the rule's
+answers, and the few other answers cost nothing.)
+
+| Way of copying | Finds of the rule's chows | Chows where the rule passes |
+|---|---|---|
+| as planned until now | 57% | 1.2% |
+| bigger steps at the start, then smaller and smaller ones | 62% | 1.4% |
+| ... with a quarter of the hands | 52% | 1.8% |
+| ... and the whole network learns, pulled back to its old discards and pongs | 70% | 1.0% |
+
+A bigger head, or learning the rule's own estimate first, brought almost nothing (57% to 65%).
+
+**Changed in `tools/make_claim_clone.py`**
+- The steps (the learning rate) start 3 times bigger and shrink toward 0. This is also for pongs and kongs.
+- `--chow` learns from 100 more batches: 287,000 hands instead of 82,000. Only the chow questions of the extra hands are kept, so
+  they need little memory. That takes about 10 minutes more, an estimate from the speed of the PPO runs.
+
+Every time the hands doubled, the copy lost about a sixth of its mistakes. If that goes on, it will find about 80% of the
+chows. That is a guess: `copy.json` will show the real number ("rule chows"). Letting the whole network learn stays out for now.
+It would change 1% of the discards before the training has even started, more hands should bring as much, and PPO trains
+the whole network anyway.
+
+**How to check:** `python -m pytest tools/test_claims.py -q`. A new test makes sure that the extra hands bring exactly the same
+questions as normal ones.
+
 ### 2026-12-29: PPO round 3: the tuned settings confirmed, a new best bot (branch `ppo-tuning`)
 
 **Runs.** 300 more rounds from the best bot (`r2_selfplay_s0.pt`), self-play only. Three seeds with the best pair of the
@@ -127,6 +222,18 @@ run. The best of nine is also partly the luckiest of nine, and adding a change t
 worse. So the best pair had to prove itself again from another start, with other seeds and on other deals.
 
 Not run: temperature 3 (more exploration was the better direction) and KL weight 0.02 (lost to 0.005 on 2026-12-23).
+
+### 2026-12-29: The faster matches work with chows too (branch `learn-chow`)
+
+The chow code now has `faster-matches` in it (the two entries below). New: a network player at the tables also says whether
+it may chow, and which fixed rule could decide that (`NetSeat` in `ml/tables.py`).
+
+**Checked, with small tests on the processor.** The old and the new chow code give exactly the same
+- training games: 40,303 rows, for every way to decide about chows, with and without worker processes;
+- matches, for all the names of `tools/evaluate.py` (`net-nochow`, `net-balancedchow`, ...);
+- moves of the chow bot in 4,678 positions, and the same value for every possible chow.
+
+All tests pass, except one that needs the graphics card and was skipped.
 
 ### 2026-12-29: The rule-based bots think faster, with the same choices (branch `faster-matches`)
 
@@ -226,6 +333,118 @@ folder (the tool skips steps whose result is already in the folder).
   | Adam's memory is forgotten (the optimizer keeps running averages of the past steps) | 27% to 78% |
   | The random numbers start again | 49% to 70% |
   | The same deals are played again | 50% to 59% |
+### 2026-12-28: Does it ever pay to pass on a win? Almost never (branch `learn-chow`)
+
+**Why.** Winning is the last claim that still follows a fixed rule (always win). Before building anything for it, I measured
+how much there is to gain. Four copies of the best round 2 bot (`r2_selfplay_s0`, with the better pong/kong and chow rules)
+played 6,000 practice hands. At each of the 5,867 wins on offer, the hand was finished both ways on the same wall: winning
+now, and passing, then winning at the next chance.
+
+| Win on offer | Times | Win now | Passing brings |
+|---|---|---|---|
+| 1 tai | 1,356 | +4.4 | **−4.3 ± 1.0** |
+| 2 tai | 1,857 | +8.8 | **−7.4 ± 0.7** |
+| 3 tai | 1,138 | +17.9 | **−11.4 ± 1.2** |
+| 4 tai | 585 | +35.6 | **−24.2 ± 2.4** |
+| 5 tai | 931 | +71.3 | **−43.1 ± 2.8** |
+
+After passing, the bot still wins the hand only 45% of the time, and mostly with the same tai. Even with more than 60 tiles
+left, passing on 1 tai costs 2.0 ± 1.8 chips.
+
+**One exception:** a closed hand that draws its own 1-tai win (95 times). Passing brought **+10.6 ± 7.0** there. Those hands are
+nearly a ping hu: four runs and a plain pair, but the last tile filled a gap, so only 1 tai counts. If the hand is played on, it
+can still win with 5 tai. I found this group by looking at many small groups, so the true gain may well be smaller.
+
+**What it means:** training the network on wins isn't worth it for now. The exception comes up in 1 or 2 of 100 hands, which makes
+about +0.04 chips per hand. The better pong/kong and chow rules brought +0.57 together. If we ever want it, one small fixed
+rule for that kind of hand is enough. (Measured with a one-off script that isn't in the repo. A bot that builds bigger hands on
+purpose after passing could gain a bit more than this test shows.)
+
+### 2026-12-28: The network can decide chows too (branch `learn-chow`)
+
+**Why.** Step 4 of the roadmap. Until now none of our bots ever chowed. This is the code, its tests and some small
+measurements. **Nothing is trained yet:** the training starts from the best pong/kong bot, and that one has to be
+trained and checked first.
+
+**How the decision works.** It is still one question about one tile, now with up to three more answers: pass, pong, kong,
+or chow with that tile as the lowest, the middle or the highest of the run. So when a tile could be a pong as well as
+a chow, the network weighs them against each other. The new *chow head* is a fourth small part next to the claim head
+(39,000 weights; the network is now 1.96M, or 1.99M with the critic; limit 2M). It judges the possible runs one by one,
+from what the network knows about the run's three tiles, the table and my hand, and says how much better than passing
+that chow is. That way, adding it changes nothing the network has learned about discards, pongs and kongs. Networks
+without a chow head play exactly as before and never chow.
+
+**When does a chow pay?** I asked that for two kinds of players: four balanced bots, which here chowed whenever their hand
+looked better for it (1,000 practice hands), and four copies of the round 2 bot `r2_s0`, a network that never chows (2,000
+hands). At every chance to chow, the hand was played to the end both ways on the same wall. "Worth" = my chips after the
+chow minus my chips after passing.
+
+| My hand | The chow brings it a step closer? | Worth for the balanced bots | Worth for the network |
+|---|---|---|---|
+| already open | yes | **+1.75 ± 1.30** | **+1.56 ± 1.18** |
+| already open | no | −0.19 ± 0.94 | **−0.90 ± 0.87** |
+| still closed | yes | −0.75 ± 0.99 | **−1.36 ± 0.58** |
+| still closed | no | **−3.90 ± 1.05** | **−4.82 ± 0.56** |
+
+A chow is worth less than a pong, for two reasons. Passing isn't giving up: I'm next, so instead of the chow I draw a
+tile, and that may help just as much. And the first chow opens the hand, which costs the tai for a closed hand.
+
+**The rule to start from** is a new bot, `BalancedChowBot`: chow only if the hand is worth at least 1.5 more afterwards,
+so a full step closer (worth 2) without losing a tai. In the balanced bots' practice hands that was about one chow per hand,
+and it brought +1.65 chips per hand (both added up over the 4 players). Without the limit it was 2.5 chows for only +0.81.
+
+The rule fits the network too. The chows it picks would bring the network +2.39 ± 1.25 chips each, which makes +0.47 ± 0.28
+chips per hand for one player, if every chow is counted on its own. In a real match over 4,000 practice deals, the network
+with this rule beat itself without chows by **+0.23 ± 0.14 chips per hand**. So chowing helps even before any training, and
+the training starts from there. For the balanced bot the rule brings even more, **+0.33 ± 0.12** over 4,000 practice deals:
+`balanced_chow` is now our strongest rule-based bot.
+
+**Both better rules together** (the balanced bot's rule for pongs and kongs instead of GreedyBot's, and this rule for chows)
+make the round 2 bot **+0.57 ± 0.20 chips per hand** stronger than it is now, over 4,000 practice deals and without any
+training. For comparison: the whole second round of PPO brought +0.09 to +0.22. So until the training is done, the best round 2
+bot (`r2_selfplay_s0`) with these two rules is probably the best bot we have. To make one, save a copy of its file with two
+entries changed: `torch.save(dict(torch.load("runs/r2_selfplay_s0.pt"), claim_rule="balanced", chow_rule="balanced"), "NEW.pt")`.
+
+**Does the network know what to throw after a chow?** It has never seen one. In 250 practice hands with chows, the
+round 2 bot chose the balanced bot's tile just as often as without a chow (71% to 75%), and it rarely threw a really bad
+tile (3% with one chow, 5% with more, against 1%). So it needs no extra lessons first. PPO can repair the rest.
+
+**Choices made** (all easy to change later)
+- *First copy a rule, then PPO on everything*, exactly like pongs and kongs. `tools/make_claim_clone.py --chow` takes the
+  best of the three pong/kong bots, and lets it play 10,000 deals with the chow rule against itself without chows. If the
+  rule loses, the new head starts from "never chow".
+- *The copy tries another answer about 10% of the time* in training, so PPO sees what both answers lead to.
+- *One question with all answers*, instead of asking "pong?" first and "chow?" afterwards. Asked one by one, the network
+  would have to say no to the pong without knowing whether the chow is any good.
+- *The lambda for chows is measured on its own*, because the effect of a chow may show later than that of a discard.
+- *What the new head looks at* was chosen by letting 18 designs copy the chow rule on the same 138,000 questions (a
+  one-off script, not in the repo). The first design had one layer and only saw the tile on offer: it found 52% of the
+  rule's chows. Seeing all three tiles of the run helped a bit (55%), a second layer helped more (65%). A third layer, more
+  weights or other extra inputs brought nothing on top. The same test on the pong/kong head showed no gain from a second
+  layer, so that one stays as it was.
+- *The network only plays against copies of itself*, as in the pong/kong plan, because other bots at the training table
+  didn't help in round 2. In self-play all four players chow, so the network also learns to play against people who chow.
+- *Finished when* (the same rule as for pongs and kongs): the new bot beats its parent over 10,000 deals on 3 seeds. A
+  control run gets the same extra training without chows, so we can tell "chows help" from "just more training".
+
+**Checks**
+- Old networks are untouched: with the old and the new code, one round of self-play and PPO gave exactly the same
+  hands, chips and weights, for a discard network and for a pong/kong network.
+- Asking the questions one by one and letting `BalancedChowBot` answer gives exactly the moves it makes by itself.
+- Self-play with almost no randomness plays the same hands as 4 bots at a table, with its own chows and with the fixed rule.
+- When a test pays the network to chow, PPO learns to chow; when it is paid to pass, it passes.
+- Hidden tiles of the other players never change a question. All parts together stay under 2M weights.
+- **A mistake found by a test:** the copy tool kept the epoch with the most equal answers. A rule that nearly always
+  passes is matched at once, so it kept epoch 1, long before the head was sure of anything. It now keeps the epoch that
+  fits the rule's answers *and* the wanted 10% of doubt best. (The pong/kong copy isn't affected: in a small run both ways
+  of choosing picked the last epochs.)
+- Rehearsal: all 24 commands of the training plan ran once in a tiny version on the processor, through
+  `tools/run_queue.py`. The first try stopped at the control run, because a parent that wasn't made by PPO has no critic of
+  its own. The copy tool now saves the starting critic in that case.
+
+**To start the training later:** the 24 lines of `runs/chow_queue.jsonl` (in the folder `da-san-yuan-chow`) go into the
+queue file: the copy, a check run of 60 rounds, 3 long runs, the tests and the control run. About 11 hours in all; that
+is an estimate from the round 2 runs, nothing was timed on the graphics card.
 
 ### 2026-12-28: The network can decide pongs and kongs (branch `learn-pong-kong`)
 

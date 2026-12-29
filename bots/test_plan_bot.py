@@ -8,8 +8,8 @@ import random
 
 from bots.greedy_bot import GreedyBot
 from bots.plan_bot import (
-    BalancedBot, BalancedDiscardBot, HighTaiBot, closer_to_plan, flush_distance, pongs_distance, runs_distance,
-    win_tai,
+    BalancedBot, BalancedChowBot, BalancedDiscardBot, HighTaiBot, closer_to_plan, flush_distance, pongs_distance,
+    runs_distance, win_tai,
 )
 from bots.test_bots import discards_for, make_view, play, tile
 from engine.game import PASS, WIN, Action, Game
@@ -84,16 +84,17 @@ def test_closer_to_plan_finds_the_same_tiles_as_trying_them_all():
         c = tuple(counts_of(rng.sample(one_suit if i % 3 == 0 else wall, 13 - 3 * n)))
         distances = {"any hand": lambda c: shanten(c, n), "all pongs": lambda c: pongs_distance(c, n),
                      "half flush 0": lambda c: flush_distance(c, n, 0, True),
-                     "full flush 2": lambda c: flush_distance(c, n, 2, False)}
-        if n == 0:                                            # these two need a closed hand
-            distances.update({"ping hu": lambda c: runs_distance(c, valued), "thirteen orphans": orphans_shanten})
+                     "full flush 2": lambda c: flush_distance(c, n, 2, False),
+                     "ping hu": lambda c: runs_distance(c, valued, n)}
+        if n == 0:                                            # this one needs a closed hand
+            distances["thirteen orphans"] = orphans_shanten
         for name, distance in distances.items():
             now = distance(c)
             assert sorted(closer_to_plan(name, c, n, valued)) == tiles_that_help(c, lambda c: distance(c) < now)
 
 
 def test_better_draws_finds_the_same_tiles_as_trying_them_all():
-    for bot in (BalancedBot(), HighTaiBot()):
+    for bot in (BalancedBot(), HighTaiBot(), BalancedChowBot()):
         some = 0
         for seed in range(3):
             game = Game(seed=seed)
@@ -157,9 +158,77 @@ def test_balanced_discard_bot_mixes_the_two_rule_sets():
     assert min(checked.values()) > 0
 
 
+# ------------------------------------------------------------ chows
+def chow_view(hand, offer, low, melds=(), bonus=()):
+    view = make_view(hand, [Action("chow", tile(low)), PASS], phase="claim", offer=tile(offer), melds=melds)
+    view.offer_from, view.bonus[0] = 3, parse_tiles(" ".join(bonus))
+    return view
+
+
+def test_runs_distance_with_chows_on_the_table():
+    plain = (31, 32, 33, 27)
+    assert runs_distance(counts("456p 789s 23s 99m"), plain, 1) == 0
+    assert runs_distance(counts("23s 99m"), plain, 3) == 0
+    assert runs_distance(counts("23s 9m E"), plain, 3) == 1
+    assert runs_distance(counts("456p 789s 23s 99m"), plain, 0) > 0      # 11 tiles without the chow aren't enough
+
+
+def test_plans_after_a_chow():
+    bot, chow = BalancedBot(), Meld("chow", tile("1m"))
+
+    def plans(hand, melds, bonus=()):
+        view = chow_view(hand, "1m", "1m", melds, bonus)
+        return {name: (distance, tai) for name, distance, tai in bot.plans(counts(hand), melds, view)}
+
+    closed, opened = plans("123m 456p 789s 23s 99m", []), plans("456p 789s 23s 99m", [chow])
+    assert "all pongs" in closed and "all pongs" not in opened           # can't be reached any more
+    assert "thirteen orphans" in closed and "thirteen orphans" not in opened
+    assert closed["ping hu"] == (0, 4) and opened["ping hu"] == (0, 3)   # the tai for a closed hand is gone
+    assert opened["any hand"] == (0, 0)
+    assert plans("456p 789s 23s 99m", [chow], ["f3"])["ping hu"] == (0, 0.75)      # a flower of another seat
+    assert "ping hu" not in plans("456p 789s 23s 99m", [chow], ["a1"])   # an animal scores instead
+    assert "ping hu" not in plans("456p 23s 99m", [chow, Meld("pong", tile("E"))])
+
+
+def test_chow_bot_speeds_up_an_open_hand_and_keeps_a_closed_one_closed():
+    bot, red = BalancedChowBot(), [Meld("pong", tile("Rd"))]
+    chow = Action("chow", tile("3s"))
+    view = chow_view("456p 99m 45s 1m 8p", "3s", "3s", red)              # open, has its tai, one step closer
+    assert bot.choose_action(view) == chow and BalancedBot().choose_action(view) == PASS
+    assert GreedyBot().choose_action(view) == PASS and HighTaiBot().choose_action(view) == PASS
+    view = chow_view("456p 99m 45s 1m 8p E E E", "3s", "3s")             # the same hand, but still closed
+    assert bot.choose_action(view) == PASS
+    view = chow_view("456p 99m 345s 1m 8p", "3s", "3s", red)             # 345s is a run already: nothing gained
+    assert bot.choose_action(view) == PASS
+
+
+def test_chow_bot_picks_the_run_that_helps_most():
+    # 3s fits in front of 45s. It would also make a run with 24s, but that breaks up 45s and 2-2.
+    view = make_view("22s 45s 99m 456p E", [Action("chow", tile("2s")), Action("chow", tile("3s")), PASS],
+                     phase="claim", offer=tile("3s"), melds=[Meld("pong", tile("Rd"))])
+    gains = BalancedChowBot().chow_gains(view)
+    assert set(gains) == {Action("chow", tile("2s")), Action("chow", tile("3s"))}
+    assert BalancedChowBot().choose_action(view) == max(gains, key=gains.get) == Action("chow", tile("3s"))
+
+
+def test_only_the_chow_bot_chows():
+    results = {}
+    for bot in (BalancedBot, HighTaiBot, BalancedChowBot):
+        kinds, seat_bot = set(), bot()
+        for seed in range(6):
+            game = Game(seed=seed)
+            while not game.is_over():
+                view = view_for(game, game.to_act())
+                action = seat_bot.choose_action(view)
+                kinds.add(action.kind)
+                game.apply(view.seat, action)
+        results[bot] = "chow" in kinds
+    assert results == {BalancedBot: False, HighTaiBot: False, BalancedChowBot: True}
+
+
 # ------------------------------------------------------------ whole hands
 def test_bots_only_play_legal_moves_and_are_predictable():
-    for bot in (BalancedBot, HighTaiBot):
+    for bot in (BalancedBot, HighTaiBot, BalancedChowBot):
         first = play([bot() for _ in range(4)], hands=4)     # play() checks every move is legal
         assert first == play([bot() for _ in range(4)], hands=4)
 

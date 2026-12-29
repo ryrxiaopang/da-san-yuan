@@ -33,6 +33,8 @@ Pongs and kongs: if the starting network has a claim head (made by tools/make_cl
 also asked "pass, pong or kong?" (ml/decisions.py), and those answers are learned in exactly the
 same way as the discards: same clip, same rope, same advantages. Without a claim head pongs and kongs
 follow a fixed rule, as before. The log compares its answers with that rule's.
+Chows: the same again, if the starting network also has a chow head (tools/make_claim_clone.py --chow).
+Without one they follow the fixed rule in the network's file ("never", or BalancedChowBot's rule).
 
 Power cuts: every --resume-every iterations the whole training state (network, critic, both
 optimizers, which deals come next, random numbers) is saved to runs/NAME_resume.pt. Run the same
@@ -51,7 +53,7 @@ import torch.nn.functional as F
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from engine.tiles import NUM_TILE_TYPES                    # noqa: E402
-from ml.decisions import PASS_CHOICE                       # noqa: E402
+from ml.decisions import FIRST_CHOW, PASS_CHOICE           # noqa: E402
 from ml.model import VALUE_SCALE, load_model               # noqa: E402
 from ml.packed import unpack_states                        # noqa: E402
 from ml.train_reinforce import (FIRST_CHECK_DEAL, FIRST_TRAIN_DEAL, SelfPlay,  # noqa: E402
@@ -81,6 +83,17 @@ def gae(rows, values, returns, lam):
     return out
 
 
+def advantages(rows, values, returns, discard_lambda, claim_lambda, chow_lambda):
+    """GAE with a lambda of its own for the discards, the pong/kong questions and the chow questions."""
+    result = gae(rows, values, returns, discard_lambda)
+    if "rule" in rows:
+        chow = chow_questions(rows)
+        for ask, lam in (((rows["rule"] >= 0) & ~chow, claim_lambda), (chow, chow_lambda)):
+            if lam != discard_lambda and ask.any():
+                result = torch.where(ask, gae(rows, values, returns, lam), result)
+    return result
+
+
 def scale_advantage(advantage, normalize=False, cap=0.0):
     """Optional clean-up of a batch of advantages before learning from them.
     normalize: shift and scale to average 0 and spread (standard deviation) 1, so that --kl-weight and
@@ -100,6 +113,11 @@ def clipped_objective(new_log_prob, old_log_prob, advantage, clip):
     beyond the clip range earns nothing extra, but undoing a bad change always counts."""
     ratio = (new_log_prob - old_log_prob).exp()
     return torch.min(ratio * advantage, ratio.clamp(1 - clip, 1 + clip) * advantage)
+
+
+def chow_questions(rows):
+    """True for the rows where a chow was possible (it may have been a possible pong too)."""
+    return rows["masks"][:, FIRST_CHOW:].any(dim=1)
 
 
 def some_rows(rows, pick):
@@ -148,16 +166,23 @@ def ppo_update(model, clone, optimizer, rows, advantage, temperature, epochs=3, 
     stats = {"epochs": epoch, "steps": steps, "kl_old": kl_old, "grad": grad / steps,
              "clipped": ((ratio - 1).abs() > clip).float().mean().item(),
              "kl": kl.mean().item(), "entropy": unsure.mean().item(), "changed": changed.mean().item()}
-    if "rule" in rows and (rows["rule"] >= 0).any():
-        # The pong/kong questions on their own. "takes" = pongs or kongs instead of passing.
-        ask, rule = rows["rule"] >= 0, rows["rule"][rows["rule"] >= 0]
-        favourite = now[ask].argmax(1)
-        stats.update(claims=ask.float().mean().item(), claims_kl=kl[ask].mean().item(),
-                     claims_entropy=unsure[ask].mean().item(), claims_changed=changed[ask].mean().item(),
-                     claims_moved=(old_all.exp() * (old_all - now)).sum(1)[ask].mean().item(),
-                     takes=(favourite != PASS_CHOICE).float().mean().item(),
-                     rule_takes=(rule != PASS_CHOICE).float().mean().item(),
-                     unlike_rule=(favourite != rule).float().mean().item())
+    def about(ask):
+        """The same numbers for some of the questions only. "takes" = how often it doesn't pass."""
+        favourite, rule = now[ask].argmax(1), rows["rule"][ask]
+        return {"claims": ask.float().mean().item(), "claims_kl": kl[ask].mean().item(),
+                "claims_entropy": unsure[ask].mean().item(), "claims_changed": changed[ask].mean().item(),
+                "claims_moved": (old_all.exp() * (old_all - now)).sum(1)[ask].mean().item(),
+                "takes": (favourite != PASS_CHOICE).float().mean().item(),
+                "rule_takes": (rule != PASS_CHOICE).float().mean().item(),
+                "unlike_rule": (favourite != rule).float().mean().item()}
+
+    if "rule" in rows:
+        chow = chow_questions(rows)
+        pong = (rows["rule"] >= 0) & ~chow
+        if pong.any():
+            stats.update(about(pong))
+        if chow.any():
+            stats["chow"] = about(chow)
     return stats
 
 
@@ -223,12 +248,15 @@ def main(argv=None):
     ap.add_argument("--gae-lambda", type=float, default=0.95)
     ap.add_argument("--claim-lambda", type=float, help="a different lambda for the pong/kong questions (default: "
                     "the one tools/make_claim_clone.py saved in --init, otherwise --gae-lambda)")
+    ap.add_argument("--chow-lambda", type=float, help="the same for the questions where a chow is possible (default: "
+                    "the one tools/make_claim_clone.py --chow saved in --init, otherwise --claim-lambda)")
     ap.add_argument("--only-claims", action="store_true",
-                    help="freeze everything except the claim head: the discards stay exactly as they are")
+                    help="freeze everything except the claim head and chow head: the discards stay exactly as they are")
     ap.add_argument("--temperature", type=float, default=5.0)
     ap.add_argument("--lr", type=float, default=5e-5)
-    ap.add_argument("--claim-lr", type=float, help="a different learning rate for the claim head (default: --lr). "
-                    "Only 1 row in 10 is a pong/kong question, so at the same rate it learns more slowly than the rest")
+    ap.add_argument("--claim-lr", type=float, help="a different learning rate for the claim head and the chow head "
+                    "(default: --lr). Only 1 row in 10 is a pong/kong question, so at the same rate they learn more "
+                    "slowly than the rest")
     ap.add_argument("--epochs", type=int, default=3, help="passes over each batch")
     ap.add_argument("--minibatch", type=int, default=8192)
     ap.add_argument("--clip", type=float, default=0.2)
@@ -262,11 +290,12 @@ def main(argv=None):
     model = load_model(args.init, device)
     model.value_head = None                                    # the player is just the discard part
     claims = "network" if getattr(model, "claim_head", None) is not None else None    # who decides pongs and kongs?
+    chows = "network" if getattr(model, "chow_head", None) is not None else None      # ... and chows?
     if args.only_claims:
         if claims is None:
             ap.error("--only-claims needs a network with a claim head (tools/make_claim_clone.py)")
         for name, weight in model.named_parameters():
-            weight.requires_grad_(name.startswith("claim_head."))
+            weight.requires_grad_(name.startswith(("claim_head.", "chow_head.")))
     # Two frozen helpers. The anchor: the starting network, which the KL rope pulls towards.
     # The critic: a network's body (frozen) with a value head that keeps learning.
     clone = load_model(args.init, device)
@@ -279,13 +308,15 @@ def main(argv=None):
     for name, weight in critic.named_parameters():
         weight.requires_grad_(name.startswith("value_head."))
     groups = [{"params": [w for name, w in model.named_parameters()
-                          if w.requires_grad and name.startswith("claim_head.") == is_claim_head], "lr": lr}
-              for is_claim_head, lr in ((False, args.lr), (True, args.claim_lr or args.lr))]
+                          if w.requires_grad and name.startswith(("claim_head.", "chow_head.")) == is_claim_head],
+               "lr": lr} for is_claim_head, lr in ((False, args.lr), (True, args.claim_lr or args.lr))]
     optimizer = torch.optim.Adam([group for group in groups if group["params"]])
     critic_optimizer = torch.optim.Adam(critic.value_head.parameters(), lr=1e-4)
     checkpoint = torch.load(args.init, map_location="cpu")
     if args.claim_lambda is None:
         args.claim_lambda = checkpoint.get("claim_lambda", args.gae_lambda)
+    if args.chow_lambda is None:
+        args.chow_lambda = checkpoint.get("chow_lambda", args.claim_lambda)
     history = args.out.replace(".pt", ".jsonl")
 
     def save(path, iteration):
@@ -311,7 +342,9 @@ def main(argv=None):
     print(f"PPO from {args.init} on {device}: {args.deals} deals x {args.repeats} plays per iteration, "
           f"baseline {args.baseline}, temperature {args.temperature}, lr {args.lr}, up to {args.epochs} "
           f"epochs, seed {args.seed}, pongs and kongs decided by "
-          f"{f'the network (lambda {args.claim_lambda})' if claims else f'the fixed rule ({model.claim_rule})'}", flush=True)
+          f"{f'the network (lambda {args.claim_lambda})' if claims else f'the fixed rule ({model.claim_rule})'}, "
+          f"chows by {f'the network (lambda {args.chow_lambda})' if chows else f'the fixed rule ({model.chow_rule})'}",
+          flush=True)
     resume_path = args.out.replace(".pt", "_resume.pt")
     first, next_deal = 1, FIRST_TRAIN_DEAL + args.seed * 10_000_000
     if args.resume and os.path.exists(resume_path):
@@ -341,7 +374,7 @@ def main(argv=None):
         seats = choose_seats(args.deals * args.repeats, [o for o in args.opponents.split(",") if o],
                              args.opponent_share, random.Random(args.seed * 1_000_003 + iteration))
         rows, chips = selfplay.play(model, deals, args.repeats, args.temperature, device, seats, claims,
-                                    model.claim_rule)
+                                    model.claim_rule, chows=chows, chow_rule=model.chow_rule)
         play_time = time.time() - start
 
         returns = chips[rows["game"], rows["seat"]] / VALUE_SCALE
@@ -351,9 +384,7 @@ def main(argv=None):
             summaries = critic_summaries(critic, rows)
             with torch.no_grad():
                 values = critic.value_head(summaries)[:, 0]
-            advantage = gae(rows, values, returns, args.gae_lambda)
-            if claims and args.claim_lambda != args.gae_lambda:
-                advantage = torch.where(rows["rule"] >= 0, gae(rows, values, returns, args.claim_lambda), advantage)
+            advantage = advantages(rows, values, returns, args.gae_lambda, args.claim_lambda, args.chow_lambda)
             train_value_head(critic.value_head, critic_optimizer, summaries, returns)    # after its guesses were used
         spread = advantage.std().item()
         advantage = scale_advantage(advantage, args.normalize_advantage, args.advantage_cap)
@@ -365,11 +396,12 @@ def main(argv=None):
                   f"steps {stats['steps']:3d}  moved {stats['kl_old']:.5f}  clipped {stats['clipped']:.2%}  "
                   f"entropy {stats['entropy']:.3f}  KL to clone {stats['kl']:.4f}  "
                   f"favourite changed {stats['changed']:.2%}", flush=True)
-            if "takes" in stats:
-                print(f"           pong/kong questions: {stats['claims']:.1%} of the rows  "
-                      f"takes {stats['takes']:.1%} (the rule {stats['rule_takes']:.1%})  "
-                      f"unlike the rule {stats['unlike_rule']:.1%}  KL to clone {stats['claims_kl']:.4f}  "
-                      f"entropy {stats['claims_entropy']:.3f}", flush=True)
+            for kind, s in (("pong/kong", stats), ("chow", stats.get("chow", {}))):
+                if "takes" in s:
+                    print(f"           {kind} questions: {s['claims']:.1%} of the rows  "
+                          f"takes {s['takes']:.1%} (the rule {s['rule_takes']:.1%})  "
+                          f"unlike the rule {s['unlike_rule']:.1%}  KL to clone {s['claims_kl']:.4f}  "
+                          f"entropy {s['claims_entropy']:.3f}", flush=True)
         if args.check_every and iteration % args.check_every == 0:
             check(iteration)
         if args.resume_every and (iteration % args.resume_every == 0 or iteration == args.iterations):
