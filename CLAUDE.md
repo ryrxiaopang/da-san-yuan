@@ -94,6 +94,10 @@ The old Rust project lives on the `old` branch.
   and chow (never) are still fixed. The claim head first copies a fixed rule (`tools/make_claim_clone.py`: discards
   stay exactly the parent's), then PPO trains discards and claims together. A network file without a claim head
   plays with a fixed rule, exactly as before.
+- **Playing every pong/kong question out both ways is not part of the plan** (`tools/learn_both_ways.py`, tried Dec 2026).
+  The same hand is played to the end once with each answer, and the claim head learns to guess the chips of each answer.
+  After 40,000 hands it was as good as the balanced bot's rule, not better. That rule is hard to beat: where it pongs,
+  that brings 2.5 chips on average; where it passes, a pong would cost 3.6. The tool can still polish a finished bot.
 - **"Greedy"** = picks the discard that keeps the hand closest to winning
   (lowest shanten), no lookahead, no defence, ignores tai.
 - **Model:** start with a simple MLP (`DiscardNet`). Switch to a 1-D/2-D
@@ -259,6 +263,8 @@ One row per discard, from all 4 bots, each from that bot's own point of view.
 | `bots/network_bot.py` | `NetworkBot`: a trained model chooses discards, and pongs/kongs if it has a claim head (otherwise a fixed rule). Always wins when allowed, never chows. Reports how often its discards match GreedyBot's. |
 | `ml/decisions.py` | The questions a network is asked (which tile to throw, or "pass, pong or kong?") and how its answer becomes a move. Used by self-play and by `NetworkBot`, so training and real play ask the same things. Tests in `ml/test_decisions.py`. |
 | `tools/make_claim_clone.py` | Gives a discard network a claim head that copies a fixed pong/kong rule: the start for PPO on claims. Chooses the parent, the rule and the GAE lambda for claims by measuring. Skips finished steps when run again. Tests in `tools/test_claims.py`. |
+| `ml/both_ways.py` | Plays pong/kong questions out both ways (the same hand once with each answer), and teaches the claim head which answers pay. Tests in `ml/test_both_ways.py`. |
+| `tools/learn_both_ways.py` | Does that for a network with a claim head: play, learn, once more, then a match against the network it started from. `start.pt` = the new network if it is clearly better, else the old one. Skips finished steps when run again. Tests in `tools/test_claims.py`. |
 | `tools/analyze_claims.py` | What a network does with pongs and kongs compared with the fixed rules, and whether each kind pays: every question is played out both ways on the same wall. |
 | `ml/test_model.py` | Network masking, NetworkBot legality, and a tiny end-to-end training run. |
 | `bc_model.pt` | Saved BC weights: `{"state_dict", "num_planes", "model_type", "dropout", "size", "value_head", "value_scale"}` (the last two only in Week 2+ files). Load with `ml.model.load_model`. Loaded by the RL stage. |
@@ -269,11 +275,12 @@ engine/   tiles.py, game.py, scoring.py, shanten.py, view.py, test_*.py
 bots/     random_bot.py, greedy_bot.py, plan_bot.py, defensive_bot.py, network_bot.py,
           test_bots.py, test_plan_bot.py, test_defensive_bot.py
 data/     collect_data.py
-ml/       encode.py, model.py, decisions.py, packed.py, tables.py, train_bc.py, train_reinforce.py, train_ppo.py,
-          test_encode.py, test_model.py, test_decisions.py, test_tables.py, test_reinforce.py, test_ppo.py
+ml/       encode.py, model.py, decisions.py, packed.py, tables.py, both_ways.py, train_bc.py, train_reinforce.py,
+          train_ppo.py, test_encode.py, test_model.py, test_decisions.py, test_tables.py, test_both_ways.py,
+          test_reinforce.py, test_ppo.py
 tools/    crosscheck_old_data.py, play_bots.py, merge_data.py, verify_bc.py, analyze_bc.py,
           evaluate.py, test_evaluate.py, analyze_value.py, compare_baselines.py, run_queue.py,
-          make_balanced_clone.py, make_claim_clone.py, analyze_claims.py, test_claims.py
+          make_balanced_clone.py, make_claim_clone.py, learn_both_ways.py, analyze_claims.py, test_claims.py
 ```
 
 ## Commands
@@ -331,14 +338,18 @@ PPO round 2, carrying on from an earlier PPO bot with the critic it trained (abo
 ```bash
 python ml/train_ppo.py --resume --init runs/bppo_s0.pt --critic runs/balanced_clone/clone_with_critic.pt --critic-head runs/bppo_s0_resume.pt --baseline critic --gae-lambda 0.5 --kl-weight 0.005 --iterations 300 --seed 13 --workers 14 --check-every 100 --check-vs balanced --out runs/r2_selfplay_s0.pt
 ```
-Pong and kong (first the copy of a fixed rule, about 70 minutes; then PPO on discards and claims, about 80 minutes per seed).
-If PPO uses another `--temperature` than 5, give the copy tool the same one:
+Pong and kong: first the copy of a fixed rule (about 35 minutes), then PPO on discards and claims (about 65 minutes per
+seed). If PPO uses another `--temperature` than 5, give the copy tool the same one:
 ```bash
 python tools/make_claim_clone.py --parent runs/r2_selfplay_s0.pt --critic runs/balanced_clone/clone_with_critic.pt --out runs/claims --workers 14
 python ml/train_ppo.py --resume --init runs/claims/clone.pt --critic runs/balanced_clone/clone_with_critic.pt --critic-head runs/claims/critic_head.pt --baseline critic --gae-lambda 0.5 --kl-weight 0.005 --claim-lr 2e-4 --iterations 300 --seed 21 --workers 14 --check-every 100 --check-vs net:runs/claims/parent_rule.pt --out runs/claims_s0.pt
-python tools/evaluate.py --bot net:runs/claims_s0.pt --vs net:runs/claims/parent.pt --deals 10000 --workers 14      # better than the bot it started from?
-python tools/evaluate.py --bot net:runs/claims_s0.pt --vs net-rule:runs/claims_s0.pt --deals 10000 --workers 14      # what do its own pongs and kongs bring?
+python tools/evaluate.py --bot net:runs/claims_s0.pt --vs net:runs/claims/parent.pt --deals 100000 --workers 14      # better than the bot it started from?
+python tools/evaluate.py --bot net:runs/claims_s0.pt --vs net-rule:runs/claims_s0.pt --deals 100000 --workers 14      # what do its own pongs and kongs bring?
 python tools/analyze_claims.py runs/claims_s0.pt --hands 10000 --workers 14      # which pongs and kongs does it take, and do they pay?
+```
+Not part of the plan, but possible for a bot whose own pongs are worse than the fixed rule (about 35 minutes):
+```bash
+python tools/learn_both_ways.py --network runs/claims_s0.pt --out runs/claims_s0_both --workers 14
 ```
 Many long runs in a row, unattended (the queue file format is explained at the top of the script):
 ```bash

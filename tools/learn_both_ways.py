@@ -6,6 +6,9 @@ Let a network find out which pongs and kongs pay, by playing them out both ways 
 
 The network needs a claim head: the copy of a fixed rule (tools/make_claim_clone.py), or a later bot.
 
+Not part of the training plan: after 40,000 hands the answers were as good as the balanced bot's rule, not better
+(PROGRESS.md, 29 Dec 2026). It can still polish a finished bot whose own pongs are worse than that rule.
+
 Steps:
   1. play    the network plays --hands hands against itself, and every pong/kong question in them both ways
   2. learn   its claim head learns what the answers bring. The rest of the network is frozen, so its discards
