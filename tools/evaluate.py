@@ -6,6 +6,9 @@ Duplicate evaluation: is bot A really better than bot B, or just luckier?
                                                         (one network against 3 copies of another)
     python tools/evaluate.py --bot net --vs greedy,balanced,defensive --deals 2000 --workers 14
                                                         (a mixed table: three different bots)
+    python tools/evaluate.py --bot net:runs/claims.pt --vs net-rule:runs/claims.pt --deals 2000 --workers 14
+                                                        (what do its own pongs and kongs bring? The same
+                                                        network against itself with the fixed pong/kong rule)
 
 Why "duplicate"?
     In mahjong most of the result is luck: who gets the good tiles. Playing more
@@ -36,39 +39,39 @@ repeat a training hand (0-199,999) or a BC test hand (from 1,000,000).
 Dealer and round wind follow a fixed cycle (dealer = deal % 4, round wind =
 (deal // 4) % 4), so every combination comes up equally often and every
 rotation of a deal is set up identically.
+
+Speed:
+    The hands are played side by side (ml/tables.py), so that a network answers the
+    questions of hundreds of hands in one go, on the graphics card if there is one.
 """
 
 import argparse
 import math
-import multiprocessing
 import os
 import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from bots.defensive_bot import DefensiveBot                # noqa: E402
 from bots.greedy_bot import GreedyBot                      # noqa: E402
-from bots.plan_bot import BalancedBot, BalancedDiscardBot, HighTaiBot  # noqa: E402
 from bots.random_bot import RandomBot                      # noqa: E402
-from engine.game import Game                               # noqa: E402
-from engine.view import view_for                           # noqa: E402
+from ml.tables import STYLE_BOTS, NetSeat, Tables          # noqa: E402
 
 FIRST_DEAL = 5_000_000
-STYLE_BOTS = {b.name: b for b in (BalancedBot, BalancedDiscardBot, HighTaiBot, DefensiveBot)}
+# Who decides a network's pongs and kongs? (See bots/network_bot.py.) "net": the network itself if it has
+# learned that, otherwise a fixed rule. "net-rule": always the fixed rule it started from.
+# "net-greedy" and "net-balanced": always that bot's fixed rule.
+NETWORK_CLAIMS = {"net": None, "net-rule": "rule", "net-greedy": "greedy", "net-balanced": "balanced"}
 
 
-def make_bot(name, model_path):
+def make_bot(name, model_path, device="cpu"):
     if name == "greedy":
         return GreedyBot()
     if name == "random":
         return RandomBot()
-    if name.startswith("net:"):        # "net:FILE" = the network saved in FILE
-        name, model_path = "net", name[4:]
-    if name == "net":
-        import torch
-        from bots.network_bot import NetworkBot
-        torch.set_num_threads(1)       # one core per worker; the workers already use all cores
-        return NetworkBot(model_path)
+    kind, _, file = name.partition(":")    # "net:FILE" = the network saved in FILE
+    if kind in NETWORK_CLAIMS:
+        from bots.network_bot import NetworkBot            # only here, because it loads PyTorch
+        return NetworkBot(file or model_path, device, claims=NETWORK_CLAIMS[kind])
     if name in STYLE_BOTS:
         return STYLE_BOTS[name]()
     raise ValueError(f"unknown bot {name!r} (use greedy, random, net or {', '.join(STYLE_BOTS)})")
@@ -89,44 +92,47 @@ def deal_setup(deal):
     return {"seed": deal, "dealer": deal % 4, "prevailing": (deal // 4) % 4}
 
 
-def play_one(setup, bots):
-    """Play one hand with bots[seat] in each seat; return the engine's HandResult."""
-    game = Game(dealer=setup["dealer"], prevailing=setup["prevailing"], seed=setup["seed"])
-    for bot in bots:
-        if isinstance(bot, RandomBot):            # same random choices in every rotation
-            bot.rng.seed(setup["seed"])
-    while not game.is_over():
-        seat = game.to_act()
-        game.apply(seat, bots[seat].choose_action(view_for(game, seat)))
-    return game.result
+class Networks:
+    """The networks in a match. The tables only know them by number, and send their questions here."""
 
+    def __init__(self, device):
+        self.device = device
+        self.bots, self.numbers = [], {}
+        self.discards = self.same_as_greedy = 0            # of the tested bot, where we compare it with GreedyBot
 
-def play_deals(job):
-    """Run by each worker: play a block of deals, 4 rotations each.
-    Returns one record per deal: the tested bot's chips in each of its 4 seats,
-    plus counts for wins, deal-ins and tai."""
-    first, count, bot_name, vs_name, model_path = job
-    tested = make_bot(bot_name, model_path)
-    baseline = [make_bot(name, model_path) for name in baseline_names(vs_name)]
-    records = []
-    for deal in range(first, first + count):
-        setup = deal_setup(deal)
-        rec = {"chips": [], "wins": 0, "deal_ins": 0, "tai": 0, "outcomes": set()}
-        for seat in range(4):                     # the tested bot sits in seat 0, then 1, 2, 3
-            others = iter(baseline)
-            bots = [tested if s == seat else next(others) for s in range(4)]
-            r = play_one(setup, bots)
-            rec["chips"].append(r.deltas[seat])
-            rec["wins"] += r.winner == seat
-            rec["deal_ins"] += r.discarder == seat
-            if r.winner == seat:
-                rec["tai"] += r.score.tai
-            # If the tested bot played like the baseline, all 4 rotations are the
-            # same game, so they end with the same winner and the same chips.
-            rec["outcomes"].add((r.winner, tuple(r.deltas)))
-        records.append(rec)
-    agreement = (tested.same_as_greedy, tested.discards) if hasattr(tested, "discards") else None
-    return records, agreement
+    def player(self, name, model_path):
+        """This bot as a player at the tables: a rule-based bot is just its name, a network is a NetSeat."""
+        kind, _, file = name.partition(":")
+        if kind not in NETWORK_CLAIMS:
+            make_bot(name, None)                           # an error if there is no such bot
+            return name
+        if self.device is None:
+            import torch
+            self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        key = (kind, file or model_path)
+        if key not in self.numbers:                        # load every network only once
+            self.numbers[key] = len(self.bots)
+            self.bots.append(make_bot(name, model_path, self.device))
+        claims = self.bots[self.numbers[key]].claims       # who decides its pongs and kongs?
+        if claims == "network":
+            return NetSeat(self.numbers[key])
+        return NetSeat(self.numbers[key], rule=claims, asked=False)
+
+    def answer(self, batch):
+        """Answer a batch of questions from the tables (the columns are listed in ml/tables.py)."""
+        import torch
+        from ml.packed import questions_as_tensors, unpack_states
+        q = questions_as_tensors(batch, self.device)
+        choices = torch.zeros_like(q["hand"])
+        for number, bot in enumerate(self.bots):
+            mine = q["network"] == number
+            if mine.any():
+                # half(): rounded like the grid of encode(), so that a bot plays exactly as it does at a real table.
+                grid = unpack_states(q["states"][mine]).half().float()
+                choices[mine] = bot.favourites(grid, q["allowed"][mine], q["tile"][mine], q["giver"][mine])
+        self.discards += (q["rule"] >= 0).sum().item()
+        self.same_as_greedy += (q["rule"] == choices).sum().item()
+        return choices.tolist()
 
 
 def mean_and_ci(values):
@@ -138,54 +144,87 @@ def mean_and_ci(values):
     return mean, mean - half, mean + half
 
 
-def evaluate(bot, vs, deals, first_deal=FIRST_DEAL, workers=1, model_path="bc_model.pt"):
-    """Play `deals` duplicate deals of `bot` against three `vs` bots. Returns a summary dict."""
-    block = -(-deals // workers)
-    jobs = [(first_deal + s, min(block, deals - s), bot, vs, model_path) for s in range(0, deals, block)]
-    if len(jobs) == 1:
-        results = [play_deals(jobs[0])]
-    else:
-        with multiprocessing.Pool(len(jobs)) as pool:
-            results = pool.map(play_deals, jobs)
-    records = [rec for recs, _ in results for rec in recs]
+def play_match(bot, vs, deals, first_deal=FIRST_DEAL, workers=1, model_path="bc_model.pt", device=None):
+    """Play every deal 4 times. Returns (results, agreement).
+    results[4 * d + s]: the engine's HandResult for deal d with the tested bot in seat s.
+    agreement: (discards where a tested network threw the same tile as GreedyBot would, all discards compared)."""
+    networks = Networks(device)
+    tested = networks.player(bot, model_path)
+    baseline = [networks.player(name, model_path) for name in baseline_names(vs)]
+    hands = []
+    for number in range(4 * deals):
+        d, seat = divmod(number, 4)
+        others, me = iter(baseline), tested
+        if isinstance(tested, NetSeat):                    # comparing takes time, and one seat is plenty
+            me = tested._replace(compare=seat == 0)
+        hands.append((number, deal_setup(first_deal + d), [me if s == seat else next(others) for s in range(4)]))
+
+    tables = Tables(min(workers, deals) if workers > 1 else 0)
+    try:
+        results = tables.play(hands, networks.answer, together=4)
+    finally:
+        tables.close()
+    return results, (networks.same_as_greedy, networks.discards) if isinstance(tested, NetSeat) else None
+
+
+def evaluate(bot, vs, deals, first_deal=FIRST_DEAL, workers=1, model_path="bc_model.pt", device=None):
+    """Play `deals` duplicate deals of `bot` against three `vs` bots. Returns a summary dict.
+    device: where the networks run. None = the graphics card if there is one."""
+    results, agreement = play_match(bot, vs, deals, first_deal, workers, model_path, device)
+    records = []                                                # one per deal, for the tested bot
+    for d in range(deals):
+        rec = {"chips": [], "wins": 0, "deal_ins": 0, "tai": 0, "outcomes": set()}
+        for seat in range(4):
+            r = results[4 * d + seat]
+            rec["chips"].append(r.deltas[seat])
+            rec["wins"] += r.winner == seat
+            rec["deal_ins"] += r.discarder == seat
+            if r.winner == seat:
+                rec["tai"] += r.score.tai
+            # If the tested bot played like the baseline, all 4 rotations are the
+            # same game, so they end with the same winner and the same chips.
+            rec["outcomes"].add((r.winner, tuple(r.deltas)))
+        records.append(rec)
 
     per_deal = [sum(r["chips"]) / 4 for r in records]           # the duplicate score of each deal
     every_hand = [c for r in records for c in r["chips"]]        # all 4 x deals hands, one by one
+    plain_mean, _, plain_high = mean_and_ci(every_hand)
     plays = 4 * len(records)
     wins = sum(r["wins"] for r in records)
     summary = {
         "deals": len(records),
         "chips": mean_and_ci(per_deal),
         # The same hands treated as ordinary, unrelated hands (what play_bots.py does):
-        "plain_ci_half_width": 1.96 * math.sqrt(
-            sum((x - sum(every_hand) / plays) ** 2 for x in every_hand) / (plays - 1)) / math.sqrt(plays),
+        "plain_ci_half_width": plain_high - plain_mean,
         "win_rate": wins / plays,
         "deal_in_rate": sum(r["deal_ins"] for r in records) / plays,
         "avg_tai": sum(r["tai"] for r in records) / wins if wins else 0.0,
         "deals_changed": sum(len(r["outcomes"]) > 1 for r in records) / len(records),
     }
-    agree = [a for _, a in results if a is not None]
-    if agree:
-        same, total = sum(a[0] for a in agree), sum(a[1] for a in agree)
+    if agreement:
+        same, total = agreement
         summary["agreement"] = (same / total if total else 0.0, total)
     return summary
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--bot", default="net", help="bot to test: net, greedy, balanced, hightai, defensive or random")
+    ap.add_argument("--bot", default="net", help="bot to test: net, greedy, balanced, hightai, defensive or random; "
+                                                 "net-rule, net-greedy, net-balanced: a network with a fixed pong/kong rule")
     ap.add_argument("--vs", default="greedy", help="baseline bot in the other 3 seats (any --bot name, or net:FILE), "
                                                  "or three names with commas for a mixed table")
     ap.add_argument("--model", default="bc_model.pt", help="network file for 'net'")
     ap.add_argument("--deals", type=int, default=1000, help="deals to play (each is played 4 times)")
     ap.add_argument("--first-deal", type=int, default=FIRST_DEAL, help="wall number of the first deal")
     ap.add_argument("--workers", type=int, default=1, help="CPU cores to use")
+    ap.add_argument("--device", help="where the networks run: cuda (the graphics card) or cpu. "
+                                     "Default: the graphics card if there is one")
     args = ap.parse_args()
 
     start = time.time()
-    s = evaluate(args.bot, args.vs, args.deals, args.first_deal, args.workers, args.model)
+    s = evaluate(args.bot, args.vs, args.deals, args.first_deal, args.workers, args.model, args.device)
     mean, lo, hi = s["chips"]
-    label = f"{args.bot} ({args.model})" if args.bot == "net" else args.bot
+    label = f"{args.bot} ({args.model})" if args.bot in NETWORK_CLAIMS else args.bot
     print(f"{label} vs {'' if ',' in args.vs else '3x '}{args.vs}: {s['deals']:,} deals x 4 seats = {4 * s['deals']:,} hands "
           f"in {time.time() - start:.0f}s\n")
     print(f"  chips per hand vs {args.vs}: {mean:+.3f}   95% CI {lo:+.3f} to {hi:+.3f}")
@@ -198,7 +237,7 @@ def main():
           f"avg tai when winning {s['avg_tai']:.2f}")
     if "agreement" in s:
         rate, total = s["agreement"]
-        print(f"  discarded the same tile as GreedyBot in {rate:.1%} of {total:,} discards")
+        print(f"  discarded the same tile as GreedyBot in {rate:.1%} of {total:,} discards (counted in seat 0)")
 
 
 if __name__ == "__main__":

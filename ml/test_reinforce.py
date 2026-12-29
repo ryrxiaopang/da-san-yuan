@@ -34,7 +34,7 @@ def test_self_play_rows_are_legal_and_chips_add_up_to_zero():
 def test_learns_to_prefer_rewarded_discards():
     """The algorithm itself: pay +1 for throwing an honour tile and -1 otherwise. After some
     REINFORCE steps the network must throw honours far more often."""
-    play = SelfPlay(workers=2)
+    play = SelfPlay(workers=0)
     model, clone = small_network(), small_network()
     rows, _ = play.play(model, range(10_000_000, 10_000_008), 2, 1.0, "cpu")
     play.close()
@@ -59,7 +59,7 @@ def test_learns_to_prefer_rewarded_discards():
 
 
 def test_critic_training_only_moves_the_value_head():
-    play = SelfPlay(workers=1)
+    play = SelfPlay(workers=0)
     model, clone = small_network(), small_network()
     rows, chips = play.play(model, range(10_000_000, 10_000_002), 1, 1.0, "cpu")
     play.close()
@@ -76,7 +76,7 @@ def test_critic_training_only_moves_the_value_head():
 def test_entropy_bonus_without_a_clone_keeps_choices_open():
     """From scratch there is no clone. With no rewards at all, the entropy bonus alone must
     make the probabilities more spread out."""
-    play = SelfPlay(workers=1)
+    play = SelfPlay(workers=0)
     model = small_network()
     rows, _ = play.play(model, range(10_000_000, 10_000_002), 1, 1.0, "cpu")
     play.close()
@@ -90,7 +90,7 @@ def test_entropy_bonus_without_a_clone_keeps_choices_open():
 def test_opponent_bots_play_their_own_seats():
     """With opponent bots in seats 1 and 3, rows must only come from seats 0 and 2,
     and the chips must still add up to zero."""
-    play = SelfPlay(workers=1)
+    play = SelfPlay(workers=0)
     seats = {0: ("net", "defensive", "net", "balanced"), 1: ("net", "hightai", "net", "greedy")}
     rows, chips = play.play(small_network(), range(10_000_000, 10_000_002), 1, 3.0, "cpu", seats)
     play.close()
