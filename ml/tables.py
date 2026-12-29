@@ -6,9 +6,11 @@ hundreds of hands at the same time, and collect the questions:
 
   - Worker processes play the hands: the rules of the game, the rule-based bots and the input grid are
     ordinary Python. When a network has to decide something, that hand waits, and the worker goes on with
-    the next one. When all its hands are waiting, it sends their questions to the main process.
+    the next one. When they are all waiting, it sends their questions to the main process.
   - The main process has the networks. It puts the questions of all workers together, lets the networks
     answer them (on the graphics card, if there is one), and sends the answers back.
+  - Every worker has two groups of hands. While one group waits for its answers, the worker plays on with the
+    other one. So the processor and the graphics card work at the same time, and not one after the other.
 
     tables = Tables(workers=14)
     results = tables.play(hands, answer)        # answer(questions) returns one choice per question
@@ -34,7 +36,9 @@ from engine.view import view_for
 from ml.decisions import FixedRules, fixed_move, move, questions, rule_choice
 from ml.encode import encode_bytes
 
-SIDE_BY_SIDE = 500        # hands one worker plays at the same time (more = bigger batches, but more memory)
+SIDE_BY_SIDE = 500        # hands one worker plays at the same time (more = bigger batches, but more memory).
+                          # Not many thousands: then the answers no longer fit into the connection to the
+                          # worker, and both sides wait for each other forever
 STYLE_BOTS = {b.name: b for b in (BalancedBot, BalancedChowBot, BalancedDiscardBot, HighTaiBot, DefensiveBot)}
 
 
@@ -113,7 +117,8 @@ class Table:
 
 
 def play_hands(hands, conn):
-    """Play all these hands, SIDE_BY_SIDE at a time. Returns {number of the hand: its HandResult}."""
+    """Play all these hands, SIDE_BY_SIDE at a time. Returns {number of the hand: its HandResult}.
+    The hands are in two groups that take turns: one group plays while the other one waits for its answers."""
     ready_made = {}
 
     def bots(name, seed):
@@ -125,32 +130,39 @@ def play_hands(hands, conn):
             ready_made[name] = GreedyBot() if name == "greedy" else STYLE_BOTS[name]()
         return ready_made[name]
 
-    hands, tables, results = iter(hands), {}, {}
+    to_play = [iter(hands[0::2]), iter(hands[1::2])]
+    groups = [{}, {}]                                      # the tables of each group: {number of the hand: its table}
+    asked = [None, None]                                   # the questions of each group that are with the main process
+    results, turn = {}, 0
     while True:
+        tables = groups[turn]
+        if asked[turn]:                                    # this group gets its answers, and plays on
+            for (_, table, _, _), choice in zip(asked[turn], conn.recv()):
+                table.answer(choice)
         # Clear the tables where the hand is over, and start new hands there.
         for number in [n for n, table in tables.items() if not table.todo]:
             results[number] = tables.pop(number).game.result
-        while len(tables) < SIDE_BY_SIDE and (hand := next(hands, None)) is not None:
+        while len(tables) < SIDE_BY_SIDE // 2 and (hand := next(to_play[turn], None)) is not None:
             number, setup, players = hand
             table = Table(setup, players, bots)
             if table.todo:
                 tables[number] = table
             else:                                          # over already, without asking a network
                 results[number] = table.game.result
-        if not tables:
+        # Now every hand of this group waits for a network. Ask everything in one go: one column per kind of information.
+        waiting = asked[turn] = [(number, table, table.view, table.todo[0]) for number, table in tables.items()]
+        if waiting:
+            conn.send({"states": b"".join(encode_bytes(view) for _, _, view, _ in waiting),
+                       "allowed": b"".join(bytes(question.allowed) for _, _, _, question in waiting),
+                       "network": [table.players[view.seat].network for _, table, view, _ in waiting],
+                       "hand": [number for number, _, _, _ in waiting],
+                       "seat": [view.seat for _, _, view, _ in waiting],
+                       "tile": [question.tile for _, _, _, question in waiting],
+                       "giver": [question.giver for _, _, _, question in waiting],
+                       "rule": [table.rule_answer() for _, table, _, _ in waiting]})
+        elif asked == [[], []]:                            # both groups have had their turn, and nothing is left
             return results
-        # Now every hand waits for a network. Ask everything in one go: one column per kind of information.
-        waiting = [(number, table, table.view, table.todo[0]) for number, table in tables.items()]
-        conn.send({"states": b"".join(encode_bytes(view) for _, _, view, _ in waiting),
-                   "allowed": b"".join(bytes(question.allowed) for _, _, _, question in waiting),
-                   "network": [table.players[view.seat].network for _, table, view, _ in waiting],
-                   "hand": [number for number, _, _, _ in waiting],
-                   "seat": [view.seat for _, _, view, _ in waiting],
-                   "tile": [question.tile for _, _, _, question in waiting],
-                   "giver": [question.giver for _, _, _, question in waiting],
-                   "rule": [table.rule_answer() for _, table, _, _ in waiting]})
-        for (_, table, _, _), choice in zip(waiting, conn.recv()):
-            table.answer(choice)
+        turn = 1 - turn
 
 
 def worker(conn):

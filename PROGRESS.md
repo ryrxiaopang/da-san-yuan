@@ -78,6 +78,32 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 
 ## Log
 
+### 2026-12-29: The processor and the graphics card work at the same time (branch `faster-learning`)
+
+**Why.** While hands are played side by side (`ml/tables.py`), the work goes back and forth: the worker processes play until every hand has a
+question for the network, then the graphics card answers them all. Until now they took turns, so one of them was always waiting.
+
+**What changed.** Every worker now has two groups of hands. While one group waits for its answers, the worker plays on with the other one.
+Nothing else is different, neither for the training nor for the matches.
+
+**Measured** on the graphics card with 14 workers and the network `claims_s1`, each way twice:
+
+| | Hands in one go | With two groups |
+|---|---|---|
+| The 2,048 hands of a training round | 2.1 s | **1.6 s** |
+| A match of 3,000 deals | 12.7 s | **8.9 s** |
+
+(Before the change in the next entry, the hands of a round took about 3.5 seconds.) With `--short-numbers` the playing takes 1.8 instead of 2.1
+seconds. For small batches the 16-bit numbers don't help, they are for the learning.
+
+**Checked**
+- With 14 workers on the graphics card, 11,997 of 12,000 match hands ended exactly as before. The other three are ties: the graphics card rounds a
+  little differently if other questions are in the same batch, so when two answers score almost the same, it can pick the other one.
+- On the processor every hand is the same as when the hands are played one after another (`ml/test_tables.py`). That test also found a mistake in
+  my first version: at a table without any network, half of the hands were not played.
+
+**How to check:** `python -m pytest ml/test_tables.py -q`
+
 ### 2026-12-29: Playing a hand takes a third less time (branch `faster-learning`)
 
 **Why.** With the faster learning step (next entry), playing the hands is half of a training round. Most of that time goes into
@@ -139,7 +165,8 @@ compares how the weights moved with how the old code moves them (1 = exactly the
 - *Tried, no gain:* Adam's own faster version, letting the graphics card search for the fastest way to calculate a
   convolution, and writing the 1x3 filters as one big matrix multiplication (105 instead of 62 milliseconds per step).
 
-A whole round should take about 7 seconds instead of 13.5. The next training run will show it.
+With the faster playing (the two entries above) a whole round should take less than half of the 13.5 seconds. The next training
+run will show it.
 
 **Checked**
 - Measuring a sample gives exactly the same network as measuring everything (test, on the processor).
