@@ -68,7 +68,10 @@ Against 3 GreedyBots over 10,000 deals: balanced +0.986, defensive +0.035 (level
 to balanced (−1.108, CI −1.380 to −0.836), so beating GreedyBot alone is no longer enough.
 The balanced bot was cloned (`tools/make_balanced_clone.py`: 98.3% same discard, level with its teacher).
 **PPO from that clone (new scoring, KL weight 0.005, 300 rounds, 3 seeds) beats the balanced bot by +0.43
-to +0.47 chips per hand and GreedyBot by +1.27 to +1.35** (10,000 deals each). It is our best bot.
+to +0.47 chips per hand and GreedyBot by +1.27 to +1.35** (10,000 deals each).
+Round 2 (300 more rounds from those bots, 2026-12-28) gained only +0.09 to +0.22 on them. Style bots at the training
+table did not help: self-play only was at least as good and faster. **Best bot: `runs/r2_selfplay_s0.pt`, +0.69 vs the
+balanced bot.** Checks during training (2,000 deals) are only for spotting broken runs; quote 10,000-deal scores.
 Explaining discards (2026-12-28, for the learning platform): `tools/explain_discards.py` gives every possible discard a
 value in chips, with a margin of error and the reason. Over 400 positions the values are right on average (+0.41 ± 0.68
 chips from the truth).
@@ -331,6 +334,10 @@ PPO from the balanced-bot clone (about 70 minutes per seed):
 ```bash
 python ml/train_ppo.py --resume --init runs/balanced_clone/clone_with_critic.pt --baseline critic --gae-lambda 0.5 --kl-weight 0.005 --iterations 300 --seed 0 --workers 14 --check-every 100 --check-vs balanced --out runs/bppo_s0.pt
 python tools/evaluate.py --bot net --model runs/bppo_s0.pt --vs balanced --deals 10000 --workers 14
+```
+PPO round 2, carrying on from an earlier PPO bot with the critic it trained (about 65 minutes; the best bot so far):
+```bash
+python ml/train_ppo.py --resume --init runs/bppo_s0.pt --critic runs/balanced_clone/clone_with_critic.pt --critic-head runs/bppo_s0_resume.pt --baseline critic --gae-lambda 0.5 --kl-weight 0.005 --iterations 300 --seed 13 --workers 14 --check-every 100 --check-vs balanced --out runs/r2_selfplay_s0.pt
 ```
 Many long runs in a row, unattended (the queue file format is explained at the top of the script):
 ```bash
