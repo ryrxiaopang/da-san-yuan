@@ -190,9 +190,9 @@ def all_log_probs(network, rows, temperature):
 
 
 def ppo_steps(model, clone, optimizer, rows, advantage, temperature, epochs=3, minibatch=8192, clip=0.2, target_kl=0.01,
-              kl_weight=0.02, entropy_weight=0.0, sample=32768, old=None, useful=None, piece=None):
+              kl_weight=0.02, entropy_weight=0.0, sample=8192, old=None, useful=None, piece=None):
     """Learn from one batch of hands, in pieces. Returns numbers for the log. They come from a sample of the rows, spread
-    evenly over the batch: measuring all of them would take a fifth of the time.
+    evenly over the batch: measuring all of them would take longer than learning from them.
     old: the logarithm of how likely each answer was when it was played. If it isn't given, it is worked out here.
     useful: True for the rows to learn from, False for those to skip (default: learn from all).
     piece: how many rows to learn from at most before the next stop (default: a whole minibatch). It makes no difference
