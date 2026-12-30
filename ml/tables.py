@@ -32,7 +32,6 @@ from bots.greedy_bot import GreedyBot
 from bots.plan_bot import BalancedBot, BalancedChowBot, BalancedDiscardBot, HighTaiBot
 from bots.random_bot import RandomBot
 from engine.game import PASS, Game
-from engine.tiles import NUM_TILE_TYPES
 from engine.view import view_for
 from ml.decisions import FixedRules, fixed_move, move, questions, rule_choice
 from ml.encode import encode_bytes
@@ -52,8 +51,6 @@ class NetSeat(NamedTuple):
     chow_rule: str = None        # ... of this one (None = "never"), whenever the player doesn't want a pong or a kong
     tell_rule: bool = True       # when the main process decides: also tell it what these rules would answer (takes time)
     compare: bool = False        # also tell the main process which tile GreedyBot would throw
-    dangers: bool = False        # also tell it on which tiles somebody would have won. That is hindsight: only for judging the
-                                 # answers after the hand. The network must never see it
 
 
 # ---------------------------------------------------------------------------
@@ -124,13 +121,6 @@ class Table:
             return rule_choice(self.rules[seat], self.view, question) if player.tell_rule else -1
         return GreedyBot().choose_discard(self.view) if player.compare else -1
 
-    def dangers(self):
-        """One byte per tile for a question about a discard: the tai that somebody would win with if it was thrown now, 0 = nobody can
-        (Game.tai_if_thrown). All 0 for a question about a pong or kong. Nothing at all if nobody wants to know."""
-        if not self.players[self.view.seat].dangers:
-            return b""
-        return bytes(NUM_TILE_TYPES) if self.todo[0].is_claim() else bytes(self.game.tai_if_thrown(self.view.seat))
-
 
 def play_hands(hands, conn):
     """Play all these hands, SIDE_BY_SIDE at a time. Returns {number of the hand: its HandResult}.
@@ -175,8 +165,7 @@ def play_hands(hands, conn):
                        "seat": [view.seat for _, _, view, _ in waiting],
                        "tile": [question.tile for _, _, _, question in waiting],
                        "giver": [question.giver for _, _, _, question in waiting],
-                       "rule": [table.rule_answer() for _, table, _, _ in waiting],
-                       "dangers": b"".join(table.dangers() for _, table, _, _ in waiting)})
+                       "rule": [table.rule_answer() for _, table, _, _ in waiting]})
         elif asked == [[], []]:                            # both groups have had their turn, and nothing is left
             return results
         turn = 1 - turn
@@ -246,7 +235,7 @@ class Tables:
                     asking.append((conn, message))
             if not asking:
                 continue
-            batch = {name: b"".join(m[name] for _, m in asking) for name in ("states", "allowed", "dangers")}
+            batch = {name: b"".join(m[name] for _, m in asking) for name in ("states", "allowed")}
             for name in ("network", "hand", "seat", "tile", "giver", "rule"):
                 batch[name] = [value for _, m in asking for value in m[name]]
             choices, start = answer(batch), 0

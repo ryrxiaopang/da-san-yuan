@@ -5,8 +5,7 @@ Which way of scoring discards (baseline) gives RL the clearest learning directio
     python tools/compare_baselines.py --model runs/claims/clone.pt --critic runs/balanced_clone/clone_with_critic.pt --critic-head runs/claims/critic_head.pt --claims --workers 14
                                                  (the same question for pongs and kongs)
     python tools/compare_baselines.py --model runs/bot.pt --critic old.pt new.pt --critic-head old_resume.pt new_resume.pt --everything --short-numbers --skip-sure 0.99 --workers 14
-                                                 (which of two critics is the better judge? If one of them was trained with --danger, its danger lessons are
-                                                 compared too. All of that is explained in ml/critic.py)
+                                                 (which of two critics is the better judge?)
 
 The learning direction (the gradient) from one batch of hands is mostly noise. So:
     1. Play a LOT of hands and average their directions, using the same-deal baseline, which is
@@ -34,10 +33,10 @@ import torch
 import torch.nn.functional as F
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ml.critic import Critic, chow_questions, critic_like, gae, some_rows        # noqa: E402
+from ml.critic import chow_questions, critic_like, gae, some_rows                # noqa: E402
 from ml.model import VALUE_SCALE, load_model                                    # noqa: E402
 from ml.train_ppo import RULE_EVERY, SHORT_NUMBERS                              # noqa: E402
-from ml.train_reinforce import SelfPlay, choice_scores, same_deal_baseline       # noqa: E402
+from ml.train_reinforce import SelfPlay, choice_scores, critic_values, same_deal_baseline  # noqa: E402
 
 FIRST_DEAL = 900_000_000      # walls used by nothing else
 LAMBDAS = (1.0, 0.95, 0.8, 0.5, 0.0)
@@ -48,17 +47,15 @@ def learning_weights(model):
 
 
 def direction(model, rows, advantages, temperature, chunk=8192, scale=0.2):
-    """One gradient (as a single long row of numbers) per way of scoring: one advantage per row, or a table with one for every
-    answer (Critic.score). scale makes them all shorter: only the direction counts here, and 16-bit numbers (--short-numbers)
-    can't hold numbers above 65,504."""
+    """One gradient (as a single long row of numbers) per way of scoring. scale makes them all shorter: only the direction
+    counts here, and 16-bit numbers (--short-numbers) can't hold numbers above 65,504."""
     totals = [0.0] * len(advantages)
     for start in range(0, len(rows["actions"]), chunk):
         part = slice(start, start + chunk)
         log_probs = F.log_softmax(choice_scores(model, some_rows(rows, part)) / temperature, dim=1)
         chosen = log_probs.gather(1, rows["actions"][part][:, None])[:, 0]
         for i, advantage in enumerate(advantages):
-            lesson = chosen * advantage[part] if advantage.dim() == 1 else log_probs * advantage[part]
-            grads = torch.autograd.grad(scale * lesson.sum(), learning_weights(model),
+            grads = torch.autograd.grad(scale * (chosen * advantage[part]).sum(), learning_weights(model),
                                         retain_graph=i + 1 < len(advantages))
             totals[i] = totals[i] + torch.cat([g.flatten() for g in grads])
     return totals
@@ -88,8 +85,7 @@ def compare(model, critic, head, workers, device, temperature=5.0, reference_bat
     player: a copy of the network that plays the hands (default: the network itself).
     Returns {way of scoring: tensor [test batches, 2]} with the two matches explained at the top of the
     file, and the match of the reference itself with "be more sure"."""
-    critics = {name: Critic(network, train=1) for name, network in (critic if isinstance(critic, dict) else {"critic": critic}).items()}
-    danger = any(getattr(critic.network, "danger_head", None) is not None for critic in critics.values())
+    critics = critic if isinstance(critic, dict) else {"critic": critic}
     for name, weight in model.named_parameters():
         weight.requires_grad_(head in (None, "everything") or name.startswith(head + "."))
     chows = "network" if head and getattr(model, "chow_head", None) is not None else None
@@ -101,8 +97,7 @@ def compare(model, critic, head, workers, device, temperature=5.0, reference_bat
         rows, chips = selfplay.play(player or model, range(first, first + deals), repeats, temperature, device,
                                     claims="network" if head else None, claim_rule=model.claim_rule,
                                     chows=chows, chow_rule=model.chow_rule,
-                                    rule_every=RULE_EVERY if head == "everything" else 1,
-                                    every_log_prob=danger, dangers=danger)
+                                    rule_every=RULE_EVERY if head == "everything" else 1)
         returns = chips[rows["game"], rows["seat"]] / VALUE_SCALE
         same_deal = same_deal_baseline(chips, repeats)[rows["game"], rows["seat"]] / VALUE_SCALE
         ways = ways_of_scoring(rows, returns, returns - same_deal)
@@ -123,13 +118,9 @@ def compare(model, critic, head, workers, device, temperature=5.0, reference_bat
 
     def every_way(rows, returns, same_deal):
         ways = {"raw chips": returns, "same deal": same_deal}
-        for name, critic in critics.items():
-            view = critic.look(rows)
-            for lam in lambdas:
-                ways[f"{name}, GAE lambda {lam}"] = gae(rows, view["values"], returns, lam)
-                if "dangers" in view:
-                    ways[f"{name}, {lam}, danger"] = critic.score(rows, view, returns, 3 * [lam])[0]
-                    ways[f"{name}, {lam}, danger, luck x 0.25, every answer"] = critic.score(rows, view, returns, 3 * [lam], 0.25, True)[0]
+        for name, network in critics.items():
+            values = critic_values(network, rows)
+            ways.update({f"{name}, GAE lambda {lam}": gae(rows, values, returns, lam) for lam in lambdas})
         return ways
 
     match = {}

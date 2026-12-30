@@ -4,8 +4,6 @@ Bot tests.
 Run:  python -m pytest bots -q
 """
 
-import copy
-
 from engine.game import PASS, WIN, Action, Game, TableState
 from engine.scoring import Meld
 from engine.tiles import EAST, SOUTH, RED, parse_tiles
@@ -121,29 +119,3 @@ def test_greedy_prefers_more_useful_tiles_over_lower_number():
     # even though 1s has the lower tile number.
     hand = "123m 456p 789s 1s 3s 4s 9s E"
     assert GreedyBot().choose_action(make_view(hand, discards_for(hand))) == Action("discard", tile("E"))
-
-
-# ------------------------------------------------------------ hindsight (here, because random players hardly ever get a ready hand)
-def test_tai_if_thrown_is_what_really_happens():
-    """For every tile that a player could throw now: throw it in a copy of the game, let everybody win who may, and compare."""
-    bot, dangerous = GreedyBot(), 0
-    for seed in range(12):
-        game = Game(dealer=seed % 4, prevailing=(seed // 4) % 4, seed=seed)
-        while not game.is_over():
-            seat = game.to_act()
-            if game.phase == "turn":
-                tai = game.tai_if_thrown(seat)
-                for tile in range(34):
-                    if game.players[seat].hand[tile] == 0:
-                        assert tai[tile] == 0
-                        continue
-                    after = copy.deepcopy(game)
-                    after.apply(seat, Action("discard", tile))
-                    while after.phase == "claim":
-                        options = after.legal_actions(after.to_act())
-                        after.apply(after.to_act(), WIN if WIN in options else PASS)
-                    won = after.is_over() and after.result.discarder == seat
-                    assert tai[tile] == (after.result.score.tai if won else 0)
-                    dangerous += won
-            game.apply(seat, bot.choose_action(view_for(game, seat)))
-    assert dangerous > 20

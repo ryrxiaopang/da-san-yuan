@@ -319,16 +319,6 @@ def test_compare_two_critics_on_everything(tmp_path, monkeypatch):
     assert not torch.allclose(match["one, GAE lambda 0.5"], match["other, GAE lambda 0.5"])
     assert all(weight.requires_grad for weight in model.parameters())
 
-    # A critic that knows about danger has two more ways of scoring. This one never sees any danger, and nobody wins a hand here. So its
-    # danger lesson is the usual one.
-    careful = build_model("equalviews", NUM_PLANES, value_head=True, channels=8, blocks=1).add_danger_head()
-    with torch.no_grad():
-        careful.danger_head.out.weight.zero_()
-        careful.danger_head.out.bias.copy_(torch.tensor([0.0] + 5 * [-100.0]))
-    match, _ = compare(model, {"careful": careful}, "everything", 0, "cpu", reference_batches=2, test_batches=2, deals=2, repeats=2, lambdas=(0.5,))
-    usual, danger, every = [match[name] for name in ("careful, GAE lambda 0.5", "careful, 0.5, danger", "careful, 0.5, danger, luck x 0.25, every answer")]
-    assert torch.allclose(usual, danger, atol=1e-4) and not torch.allclose(usual, every, atol=1e-2)
-
 
 def test_every_question_in_the_report_was_really_asked(tmp_path):
     """One record per pong/kong question of the hands that were played, whoever answers it."""

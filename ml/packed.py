@@ -48,14 +48,12 @@ def unpack_states(packed):
 def questions_as_tensors(batch, device):
     """A batch of questions from ml/tables.py as tensors on the CPU or the graphics card: states (packed, see
     unpack_states) and allowed (True/False per choice) with one line per question, and one number per question
-    for network, hand, seat, tile, giver and rule. If the players asked for them, also dangers: a number per tile."""
+    for network, hand, seat, tile, giver and rule."""
     n = len(batch["hand"])
     columns = {"states": torch.frombuffer(bytearray(batch["states"]), dtype=torch.uint8).view(n, -1),
                "allowed": torch.frombuffer(bytearray(batch["allowed"]), dtype=torch.bool).view(n, -1)}
     for name in ("network", "hand", "seat", "tile", "giver", "rule"):
         columns[name] = torch.tensor(batch[name])
-    if batch.get("dangers"):
-        columns["dangers"] = torch.frombuffer(bytearray(batch["dangers"]), dtype=torch.uint8).view(n, -1)
     return {name: column.to(device) for name, column in columns.items()}
 
 

@@ -137,13 +137,8 @@ def apart(one, other, start):
     (False, False, "suitgrid", []), (True, False, "suitgrid", []), (True, True, "suitgrid", []),
     (True, True, "suitgrid", ["--short-numbers"]), (True, True, "equalviews", ["--short-numbers"]),
     (True, False, "equalviews", ["--short-numbers", "--train-critic", "0.5"]),
-    (True, False, "equalviews", ["--short-numbers", "--train-critic", "0.5", "--critic-after", "0.5", "--critic-lambda", "0.8", "--luck", "0.25",
-                                 "--every-answer", "--skip-sure", "0.99", "--kl-weight", "0"]),
     (True, False, "equalviews", ["--train-critic", "0.5", "--critic-results", "--critic-lambda", "0.8", "--calm-critic", "0.5",
-                                 "--calm-network", "0.5"]),
-    (True, False, "equalviews", ["--train-critic", "0.5", "--danger", "--skip-sure", "0.99", "--kl-weight", "0"]),
-    (True, False, "equalviews", ["--train-critic", "0.5", "--danger", "--critic-results", "--calm-critic", "0.5", "--critic-after", "0.5",
-                                 "--luck", "0.5", "--every-answer"])])
+                                 "--calm-network", "0.5", "--skip-sure", "0.99", "--kl-weight", "0"])])
 def test_resume_carries_on_exactly(tmp_path, claim_head, chow_head, model_type, more):
     """3 iterations in one go must give the same network as 2 iterations, a 'power cut', and a
     resumed run that does the 3rd. Also: the history file must list each iteration once."""
@@ -467,14 +462,3 @@ def test_the_saved_bot_is_the_average_over_the_rounds(tmp_path):
     last, following = [load_model(tmp_path / f"{name}.pt").state_dict() for name in ("next_last", "next")]
     assert apart({name: 0.97 * average[name] + 0.03 * last[name] for name in average}, following, after_1) < 0.01
 
-
-def test_a_table_with_one_answer_per_row_is_the_usual_lesson(played_claims):
-    rows, _ = played_claims
-    advantage, clone, results = torch.randn(len(rows["actions"])), small_network(claim_head=True), []
-    table = torch.zeros(rows["masks"].shape).scatter_(1, rows["actions"][:, None], advantage[:, None])
-    for scores in (advantage, table):
-        model = small_network(claim_head=True)
-        torch.manual_seed(1)
-        log = ppo_update(model, clone, torch.optim.SGD(model.parameters(), lr=0.1), rows, scores, 1.0, epochs=2, minibatch=128, target_kl=10)
-        results.append((model.state_dict(), log["clipped"]))
-    assert apart(results[0][0], results[1][0], clone.state_dict()) < 0.001 and results[0][1] == results[1][1]

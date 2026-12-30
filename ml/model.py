@@ -48,27 +48,6 @@ class ResultsHead(nn.Module):
         return (torch.softmax(self.scores, dim=1) @ self.worth)[:, None]
 
 
-class DangerHead(nn.Module):
-    """For a critic: what happens if I throw this tile? Six scores for every tile: nobody wins on it, or somebody wins with 1, 2, 3, 4
-    or 5 tai. It learns that from hands where all tiles were turned over at the end (--danger, explained in ml/critic.py). But like every other
-    head, it only gets to see what its seat can see: it has to guess the danger from the open tiles."""
-
-    def __init__(self, channels, about, hidden=64):
-        super().__init__()
-        self.tile, self.table, self.out = nn.Linear(channels, hidden), nn.Linear(about, hidden), nn.Linear(hidden, 6)
-        with torch.no_grad():                                  # start with the usual danger of a tile: about 3 in 100
-            self.out.bias.copy_(torch.tensor([0.97] + 5 * [0.006]).log())
-        self.scores = None                                     # of the last call: [batch, 34, 6], for the lesson (ml/critic.py)
-
-    def forward(self, ways, table, places=None):
-        """ways: what the body knows about every tile in both directions, 2 x [batch, channels, 34]. table: [batch, about].
-        places: where every real tile is in there (see EqualViewsNet._look)."""
-        table = self.table(table)[:, None]
-        scores = sum(self.out(F.relu(self.tile(way.transpose(1, 2)) + table)) for way in ways) / 2
-        self.scores = scores if places is None else scores.gather(1, places[:, :, None].expand_as(scores))
-        return self.scores
-
-
 def _value_head(width, hidden, kind=True):
     """The critic: a small network that turns the body's summary into one number. kind: True, or "results" (ResultsHead)."""
     if kind == "results":
@@ -424,12 +403,6 @@ def about_table(maps):
     return torch.cat([(first + second) / 2, maps[:, :, 3].mean(dim=2)], dim=1)
 
 
-def both_ways(maps):
-    """The feature maps of every tile, once for each direction: 2 x [batch, channels, 34]."""
-    first, second = from_suit_grid(maps).chunk(2, dim=1)
-    return torch.cat([first, second], dim=1), torch.cat([second, first], dim=1)
-
-
 class BothWaysConv(nn.Module):
     """A 1x3 convolution that uses every filter twice: as it is, and turned around. So it has half as many weights as a
     normal one, and takes the same time. first_layer=True: its input is the grid itself, which has no two directions yet."""
@@ -506,12 +479,6 @@ class EqualViewsNet(nn.Module):
             raise ValueError("a chow head needs a claim head next to it: it scores a chow against passing")
         self.claim_head = _claim_head(channels + about + 4) if claim_head else None
         self.chow_head = _chow_head(3 * channels + about) if chow_head else None
-        self.danger_head, self.widths = None, (channels, half + channels)
-
-    def add_danger_head(self):
-        """Gives a critic a DangerHead that hasn't learned anything yet."""
-        self.danger_head = DangerHead(*self.widths).to(self.hand.weight.device)
-        return self
 
     def body(self, state):
         """What the network knows about the table: [batch, channels, 4, 9]. The heads get normal numbers again."""
@@ -550,12 +517,7 @@ class EqualViewsNet(nn.Module):
 
     def forward_with_value(self, state, legal_mask, want_value=True):
         maps, places = self._look(state)
-        value = None
-        if want_value:
-            table = about_table(maps)
-            value = _value(self.value_head, table)
-            if self.danger_head is not None:
-                self.danger_head(both_ways(maps), table, places)
+        value = _value(self.value_head, about_table(maps)) if want_value else None
         discards = self.discard_scores(maps)[0]
         if places is not None:
             discards = discards.gather(1, places)
@@ -570,7 +532,9 @@ class EqualViewsNet(nn.Module):
         if places is not None:
             discards, tile = discards.gather(1, places), places.gather(1, tile[:, None])[:, 0]
         table = about_table(maps)
-        ways = both_ways(maps)
+        # The feature maps of every tile in both directions: [batch, channels, 34]
+        first, second = from_suit_grid(maps).chunk(2, dim=1)
+        ways = torch.cat([first, second], dim=1), torch.cat([second, first], dim=1)
         who = F.one_hot(giver, 4).to(maps.dtype)
         claims = sum(self.claim_head(torch.cat([_about(way, tile), table, hand, who], dim=1)) for way in ways) / 2
         scores = [discards, claims]
