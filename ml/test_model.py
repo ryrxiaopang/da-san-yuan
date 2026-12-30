@@ -107,7 +107,7 @@ def test_resnet_shares_its_window_across_suits():
 
 def test_models_stay_small_enough_for_the_website():
     from ml.model import build_model
-    for name in ("mlp", "resnet", "suitgrid"):
+    for name in ("mlp", "resnet", "suitgrid", "equalviews"):
         size = sum(p.numel() for p in build_model(name, NUM_PLANES).parameters())
         assert size < 2_000_000, f"{name} has {size:,} weights"
 
@@ -180,7 +180,7 @@ def test_parallel_collection_numbers_hands_uniquely():
 def test_every_model_can_have_a_value_head():
     from ml.model import build_model
     state, mask = torch.rand(5, NUM_PLANES, 34), torch.ones(5, 34, dtype=torch.bool)
-    for name in ("mlp", "resnet", "suitgrid"):
+    for name in ("mlp", "resnet", "suitgrid", "equalviews"):
         model = build_model(name, NUM_PLANES, value_head=True).eval()
         logits, value = model.forward_with_value(state, mask)
         assert logits.shape == (5, 34) and value.shape == (5,)

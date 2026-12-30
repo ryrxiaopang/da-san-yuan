@@ -320,19 +320,178 @@ class SuitGridResNet(nn.Module):
         return logits.masked_fill(~legal_mask, -1e9), value
 
 
-MODELS = {"mlp": DiscardNet, "resnet": DiscardResNet, "suitgrid": SuitGridResNet}
+# --------------------------------------------------------------------------
+# A suit-grid network that gives the same answer in all 48 equal views (December 2026)
+# --------------------------------------------------------------------------
+# The three suits are worth the same, and the numbers of a suit can be read from 1 to 9 or from 9 to 1. That makes 48
+# equal views of every table (ml/views.py). "suitgrid" doesn't know that and throws other tiles in other views. This
+# network can't do that, because of how it is built:
+#   1. Every suit goes through the same weights.
+#   2. Every filter reads a suit twice, from 1 to 9 and from 9 to 1. So the feature maps come in two halves: the first half
+#      belongs to the one direction, the second half to the other. Turn a suit around, and the halves change places.
+#   3. Everything about the whole table is an average over the three suits and both directions.
+TILE_LINES = 44          # lines 0-43 of the input grid have a column per tile type, or the same number everywhere (the wall)
+BONUS_COLUMNS = 12       # lines 44-48 (bonus tiles, dealer) only use the first 12 columns, and those aren't tiles
+
+
+def turn_around(maps):
+    """The same thing, read from the other side: the two halves of the feature maps change places, and 1-9 becomes 9-1.
+    maps: [batch, channels, rows, 9]. Works for the weights of a filter too: [filters, channels, 1, 3]."""
+    first, second = maps.chunk(2, dim=1)
+    return torch.cat([second, first], dim=1).flip(-1)
+
+
+def about_table(maps):
+    """A summary of the table that is the same in every view: [batch, channels, 4, 9] -> [batch, 1.5 * channels].
+    The average over all suits and both directions, then the average over the honours."""
+    first, second = maps[:, :, :3].mean(dim=(2, 3)).chunk(2, dim=1)
+    return torch.cat([(first + second) / 2, maps[:, :, 3].mean(dim=2)], dim=1)
+
+
+class BothWaysConv(nn.Module):
+    """A 1x3 convolution that uses every filter twice: as it is, and turned around. So it has half as many weights as a
+    normal one, and takes the same time. first_layer=True: its input is the grid itself, which has no two directions yet."""
+
+    def __init__(self, channels_in, channels_out, first_layer=False):
+        super().__init__()
+        filters = nn.Conv2d(channels_in, channels_out // 2, (1, 3))          # only used for its starting weights
+        self.weight, self.bias = filters.weight, filters.bias
+        self.first_layer = first_layer
+
+    def forward(self, maps):
+        turned = self.weight.flip(-1) if self.first_layer else turn_around(self.weight)
+        return F.conv2d(maps, torch.cat([self.weight, turned]), self.bias.repeat(2), padding=(0, 1))
+
+
+class _EqualBlock(nn.Module):
+    """Like _GridBlock: two convolutions, a summary of the table that turns feature maps up or down, and a skip connection.
+    The three suits and both directions are always turned up or down together. The honours have their own numbers."""
+
+    def __init__(self, channels, squeeze=4):
+        super().__init__()
+        self.conv1 = BothWaysConv(channels, channels)
+        self.conv2 = BothWaysConv(channels, channels)
+        self.fc1 = nn.Linear(channels // 2 + channels, channels // squeeze)
+        self.fc2 = nn.Linear(channels // squeeze, channels // 2 + channels)
+
+    def forward(self, maps):
+        out = self.conv2(F.relu(self.conv1(maps)))
+        scale = torch.sigmoid(self.fc2(F.relu(self.fc1(about_table(out)))))
+        half = out.shape[1] // 2
+        suits, honours = scale[:, :half].repeat(1, 2), scale[:, half:]       # both directions get the same numbers
+        scale = torch.stack([suits, suits, suits, honours], dim=2)           # [batch, channels, 4 rows]
+        return F.relu(out * scale[:, :, :, None] + maps)
+
+
+class EqualViewsNet(nn.Module):
+    """
+    The suit-grid network, built so that all 48 equal views get the same answer ("equalviews").
+
+    1. The first layer turns the lines about tiles into `channels` feature maps. The lines that aren't about tiles
+       (bonus tiles, dealer) are added everywhere.
+    2. `blocks` residual blocks refine them.
+    3. The hand layer reads whole suits: every suit in both directions through the same weights, and the honours. Together
+       they become 256 numbers about the hand.
+    4. The score of a tile = what its own feature maps say + what the hand layer says about this number of this suit.
+
+    The claim head and the chow head look at the same things as in "suitgrid", once for each direction, and take the average.
+    """
+
+    body_type = None                                                         # see SuitGridResNet
+
+    def __init__(self, num_planes, channels=128, blocks=6, value_head=False, claim_head=False, chow_head=False):
+        super().__init__()
+        half, self.table_lines = channels // 2, num_planes - TILE_LINES
+        self.stem = BothWaysConv(TILE_LINES, channels, first_layer=True)
+        self.table_in = nn.Linear(self.table_lines * BONUS_COLUMNS, half)
+        self.blocks = nn.Sequential(*[_EqualBlock(channels) for _ in range(blocks)])
+        self.suit_tile = nn.Linear(half, 1)
+        self.honour_tile = nn.Linear(channels, 1)
+        self.suit_in = nn.Linear(channels * 9, 128)                          # one suit in one direction
+        self.honour_in = nn.Linear(channels * 7, 128)
+        self.hand = nn.Linear(128 + 128, 256)
+        self.suit_again = nn.Linear(128 + 256, 128)                          # the suit once more, now knowing the whole hand
+        self.suit_out = nn.Linear(128, 9)
+        self.honour_out = nn.Linear(256, 7)
+        about = half + channels + 256                                        # about_table + the hand layer
+        self.value_head = _value_head(half + channels, 256) if value_head else None
+        if chow_head and not claim_head:
+            raise ValueError("a chow head needs a claim head next to it: it scores a chow against passing")
+        self.claim_head = _claim_head(channels + about + 4) if claim_head else None
+        self.chow_head = _chow_head(3 * channels + about) if chow_head else None
+
+    def body(self, state):
+        """What the network knows about the table: [batch, channels, 4, 9]. The heads get normal numbers again."""
+        grid = to_suit_grid(state[:, :TILE_LINES])
+        table = state[:, TILE_LINES:, :BONUS_COLUMNS].flatten(1)
+        with torch.autocast(grid.device.type, self.body_type, enabled=self.body_type is not None):
+            maps = self.stem(grid) + self.table_in(table).repeat(1, 2)[:, :, None, None]
+            maps = self.blocks(F.relu(maps))
+        return maps.float()
+
+    def discard_scores(self, maps):
+        """[batch, channels, 4, 9] -> the 34 discard scores, and the 256 numbers about the hand."""
+        suits, honours = maps[:, :, :3], maps[:, :, 3, :7]
+        # What every tile's own feature maps say
+        first, second = suits.chunk(2, dim=1)
+        suit_scores = self.suit_tile((first + second).movedim(1, -1)).squeeze(-1)                # [batch, 3, 9]
+        honour_scores = self.honour_tile(honours.transpose(1, 2)).squeeze(-1)                    # [batch, 7]
+        # What the hand layer says. 6 rows: the three suits from 1 to 9, then the three suits from 9 to 1
+        rows = torch.cat([suits, turn_around(suits)], dim=2).transpose(1, 2).flatten(2)          # [batch, 6, channels * 9]
+        rows = F.relu(self.suit_in(rows))
+        hand = F.relu(self.hand(torch.cat([rows.mean(dim=1), F.relu(self.honour_in(honours.flatten(1)))], dim=1)))
+        rows = F.relu(self.suit_again(torch.cat([rows, hand[:, None].expand(-1, 6, -1)], dim=2)))
+        numbers = self.suit_out(rows)                                                            # [batch, 6, 9]
+        suit_scores = suit_scores + numbers[:, :3] + numbers[:, 3:].flip(-1)
+        return torch.cat([suit_scores.flatten(1), honour_scores + self.honour_out(hand)], dim=1), hand
+
+    def forward(self, state, legal_mask):
+        return self.forward_with_value(state, legal_mask, want_value=False)[0]
+
+    def forward_with_value(self, state, legal_mask, want_value=True):
+        maps = self.body(state)
+        value = _value(self.value_head, about_table(maps)) if want_value else None
+        return self.discard_scores(maps)[0].masked_fill(~legal_mask, -1e9), value
+
+    def all_scores(self, state, allowed, tile, giver):
+        """Scores for the choices of ml/decisions.py, exactly as in SuitGridResNet.all_scores."""
+        if self.claim_head is None:
+            raise ValueError("this network has no claim head (build it with claim_head=True)")
+        maps = self.body(state)
+        discards, hand = self.discard_scores(maps)
+        table = about_table(maps)
+        # The feature maps of every tile in both directions: [batch, channels, 34]
+        first, second = from_suit_grid(maps).chunk(2, dim=1)
+        ways = torch.cat([first, second], dim=1), torch.cat([second, first], dim=1)
+        who = F.one_hot(giver, 4).to(maps.dtype)
+        claims = sum(self.claim_head(torch.cat([_about(way, tile), table, hand, who], dim=1)) for way in ways) / 2
+        scores = [discards, claims]
+        if allowed.shape[1] > NUM_TILE_TYPES + 3:                   # chows may be asked too
+            if self.chow_head is None:
+                raise ValueError("this network has no chow head (build it with chow_head=True)")
+            for low in (tile, tile - 1, tile - 2):                  # the lowest tile of each run I could make
+                run = [low, low + 1, low + 2]
+                chow = sum(self.chow_head(torch.cat([*(_about(way, t) for t in order), table, hand], dim=1))
+                           for way, order in zip(ways, (run, run[::-1]))) / 2
+                scores.append(claims[:, :1] + chow)
+        return torch.cat(scores, dim=1).masked_fill(~allowed, -1e9)
+
+
+MODELS = {"mlp": DiscardNet, "resnet": DiscardResNet, "suitgrid": SuitGridResNet, "equalviews": EqualViewsNet}
 
 
 def build_model(model_type, num_planes, dropout=0.0, value_head=False, claim_head=False, chow_head=False, **size):
-    """Make a network by name: "mlp" (DiscardNet), "resnet" (DiscardResNet) or
-    "suitgrid" (SuitGridResNet). dropout and size (channels=, blocks=,
-    table_summary=) only apply to "suitgrid". value_head=True adds the critic,
-    claim_head=True the pong/kong head and chow_head=True the chow head ("suitgrid" only)."""
+    """Make a network by name: "mlp" (DiscardNet), "resnet" (DiscardResNet),
+    "suitgrid" (SuitGridResNet) or "equalviews" (EqualViewsNet). dropout and table_summary= only
+    apply to "suitgrid", channels= and blocks= to the last two. value_head=True adds the critic,
+    claim_head=True the pong/kong head and chow_head=True the chow head (only for the last two)."""
     if model_type == "suitgrid":
         return SuitGridResNet(num_planes, dropout=dropout, value_head=value_head, claim_head=claim_head,
                               chow_head=chow_head, **size)
+    if model_type == "equalviews":
+        return EqualViewsNet(num_planes, value_head=value_head, claim_head=claim_head, chow_head=chow_head, **size)
     if claim_head or chow_head:
-        raise ValueError(f'only "suitgrid" can have a claim head, not "{model_type}"')
+        raise ValueError(f'only "suitgrid" and "equalviews" can have a claim head, not "{model_type}"')
     return MODELS[model_type](num_planes, value_head=value_head)
 
 

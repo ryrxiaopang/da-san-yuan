@@ -170,6 +170,35 @@ def test_average_scores():
     assert not torch.allclose(plain, every, atol=1e-2)                          # an untrained network isn't fair by itself
 
 
+def test_equalviews_answers_the_same_in_every_view():
+    """The "equalviews" network can't tell the 48 views apart, whatever its weights are. A "suitgrid" can."""
+    asked = all_questions()[::5]
+    states, allowed, tile, giver = as_batch(asked)
+    for model_type, same in (("equalviews", True), ("suitgrid", False)):
+        torch.manual_seed(0)
+        network = build_model(model_type, 49, channels=16, blocks=2, value_head=True, claim_head=True, chow_head=True).eval()
+        with torch.no_grad():
+            plain = network.all_scores(states, allowed, tile, giver)
+            discards, value = network.forward_with_value(states, allowed[:, :NUM_TILE_TYPES])
+            assert torch.allclose(discards, plain[:, :NUM_TILE_TYPES])
+            results = []
+            for number in range(1, NUM_VIEWS):
+                view = torch.full((len(asked),), number)
+                seen, may, _ = show(states, allowed, tile, view)
+                results.append(torch.allclose(scores_in_view(network, states, allowed, tile, giver, view), plain, rtol=1e-4, atol=1e-4)
+                               and torch.allclose(network.forward_with_value(seen, may[:, :NUM_TILE_TYPES])[1], value, atol=1e-5))
+        assert all(results) if same else not any(results)
+        # It does look at everything: every tile, every choice, every position and every line of the grid matter.
+        real = plain[allowed]
+        assert real.std() > 0.01 and value.std() > 0.001
+        for line in range(49):
+            if states[:, line].std() > 0:
+                without = states.clone()
+                without[:, line] = 0
+                with torch.no_grad():
+                    assert not torch.equal(network.all_scores(without, allowed, tile, giver), plain), line
+
+
 def test_only_pure_green_knows_a_suit():
     """If a new pattern with certain tiles is ever added, this reminds us that the views are no longer equal."""
     assert set(GREENS) == {19, 20, 21, 23, 25, 32}

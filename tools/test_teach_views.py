@@ -35,10 +35,10 @@ def test_it_learns_the_average_of_all_views(tmp_path):
     assert (eight - answers)[allowed].abs().mean() < (one - answers)[allowed].abs().mean() / 2
     views = random_views(len(answers), "cpu")
     assert 0 <= views.min() and views.max() < NUM_VIEWS and len(views.unique()) > 30
-    before = same_favourite(network, rows, answers, views)
+    before = same_favourite(network, rows, answers, views).mean()
     losses = list(copy_answers(network, rows, answers, temperature=0.02, passes=8, lr=3e-3, minibatch=64))
     assert len(losses) == 8 and losses[-1] < losses[0] / 2
-    assert same_favourite(network, rows, answers, views) > before + 0.05
+    assert same_favourite(network, rows, answers, views).mean() > before + 0.05
 
 
 def test_the_whole_tool(tmp_path):
@@ -55,3 +55,17 @@ def test_the_whole_tool(tmp_path):
     assert any(not torch.equal(a, b) for a, b in zip(old.parameters(), new.parameters()))
     resume = torch.load(tmp_path / "taught_resume.pt", map_location="cpu", weights_only=False)
     assert list(resume) == ["value_head"] and torch.equal(resume["value_head"]["0.weight"], critic["0.weight"])
+
+
+def test_a_new_network_learns_from_two_others(tmp_path):
+    """--new-network: the file it saves is a whole "equalviews" network that plays with the same rules as its teacher."""
+    save_tiny(tmp_path / "a.pt", claim_lambda=0.7)
+    save_tiny(tmp_path / "b.pt")
+    out = str(tmp_path / "new.pt")
+    main(["--new-network", "--init", str(tmp_path / "a.pt"), str(tmp_path / "b.pt"), "--out", out, "--hands", "3", "--test-hands", "2",
+          "--passes", "1", "--minibatch", "64", "--channels", "8", "--blocks", "1", "--workers", "0"])
+    saved, new = torch.load(out, map_location="cpu"), load_model(out)
+    assert type(new).__name__ == "EqualViewsNet" and new.claim_head is not None and new.claim_rule == "balanced"
+    assert saved["claim_lambda"] == 0.7 and saved["size"] == {"channels": 8, "blocks": 1}
+    states, allowed = torch.rand(3, 49, 34), torch.ones(3, 37, dtype=torch.bool)
+    assert new.all_scores(states, allowed, torch.tensor([0, 9, 33]), torch.tensor([1, 2, 3])).isfinite().all()
