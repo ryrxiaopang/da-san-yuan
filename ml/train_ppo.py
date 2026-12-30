@@ -35,6 +35,16 @@ also learn to see things in the hand that its body never had to look for. A new 
 can learn from it: with --only-critic the network just plays, and only the critic learns. The next run takes this critic
 with --critic-head runs/NAME_resume.pt.
 
+A clearer lesson. How the critic's guess changes between two questions to the same seat is mostly luck: which tile it draws, and
+what the others do. With --critic-after 0.5 the critic also learns to judge the table right after an answer, before anything else
+happens. The change up to that point is the work of the answer alone.
+    --luck 0.25     the rest of the change only counts for a quarter. (It is right on average, so leaving out a part of it makes
+                    the lesson less noisy. How much is best depends on how good the critic is. tools/compare_baselines.py shows it.)
+    --every-answer  the critic looks at the table after every answer that the network gives at least once in 100 times, not only after
+                    the one that was played. So the network also learns about moves that it didn't try this time.
+    --critic-lambda 0.8     the critic learns from its own guess at the next questions and less from the chips at the end (the same
+                    idea as --gae-lambda). That is much less noisy.
+
 Pongs and kongs: if the starting network has a claim head (made by tools/make_claim_clone.py), it is
 also asked "pass, pong or kong?" (ml/decisions.py), and those answers are learned in exactly the
 same way as the discards: same clip, same rope, same advantages. Without a claim head pongs and kongs
@@ -194,14 +204,14 @@ def gae(rows, values, returns, lam, after=None, luck=1.0):
     return out
 
 
-def advantages(rows, values, returns, discard_lambda, claim_lambda, chow_lambda):
+def advantages(rows, values, returns, discard_lambda, claim_lambda, chow_lambda, after=None, luck=1.0):
     """GAE with a lambda of its own for the discards, the pong/kong questions and the chow questions."""
-    result = gae(rows, values, returns, discard_lambda)
+    result = gae(rows, values, returns, discard_lambda, after, luck)
     if "tile" in rows:
         chow = chow_questions(rows)
         for ask, lam in ((claim_questions(rows) & ~chow, claim_lambda), (chow, chow_lambda)):
             if lam != discard_lambda and ask.any():
-                result = torch.where(ask, gae(rows, values, returns, lam), result)
+                result = torch.where(ask, gae(rows, values, returns, lam, after, luck), result)
     return result
 
 
@@ -282,15 +292,19 @@ def ppo_steps(model, clone, optimizer, rows, advantage, temperature, epochs=3, m
               kl_weight=0.02, entropy_weight=0.0, sample=8192, old=None, useful=None, piece=None):
     """Learn from one batch of hands, in pieces. Returns numbers for the log. They come from a sample of the rows, spread
     evenly over the batch: measuring all of them would take longer than learning from them.
-    old: the logarithm of how likely each answer was when it was played. If it isn't given, it is worked out here.
+    advantage: one number per row, for the answer that was played. Or a table [N, choices] with one for every answer
+        (judge_every_answer).
+    old: the logarithm of how likely each answer was when it was played (with a table: of every answer). If it isn't given, it is
+        worked out here.
     useful: True for the rows to learn from, False for those to skip (default: learn from all).
     piece: how many rows to learn from at most before the next stop (default: a whole minibatch). It makes no difference
         for the lesson: the network only moves when the gradients of the whole minibatch are added up."""
     n = len(rows["actions"])
-    chosen = rows["actions"][:, None]
+    chosen, every_answer = rows["actions"][:, None], advantage.dim() == 2
     look = 4 * piece if piece else 32768                      # only looking is faster than learning, so bigger pieces
     if old is None:
-        old = (yield from log_prob_steps(model, rows, temperature, look)).gather(1, chosen)[:, 0]
+        old = yield from log_prob_steps(model, rows, temperature, look)
+        old = old if every_answer else old.gather(1, chosen)[:, 0]
     some = torch.arange(0, n, max(1, n // sample), device=old.device)
     some_of = some_rows(rows, some)
     old_all = yield from log_prob_steps(model, some_of, temperature, look)              # before the lesson
@@ -308,8 +322,12 @@ def ppo_steps(model, clone, optimizer, rows, advantage, temperature, epochs=3, m
             optimizer.zero_grad()
             for part in pick.split(piece or minibatch):
                 log_probs = F.log_softmax(choice_scores(model, some_rows(rows, part)) / temperature, dim=1)
-                new = log_probs.gather(1, chosen[part])[:, 0]
-                loss = -clipped_objective(new, old[part], advantage[part], clip).sum() / count
+                if every_answer:
+                    judged = advantage[part] != 0              # (0 for answers that are forbidden or too unlikely)
+                    gain = clipped_objective(log_probs[judged], old[part][judged], advantage[part][judged], clip)
+                else:
+                    gain = clipped_objective(log_probs.gather(1, chosen[part])[:, 0], old[part], advantage[part], clip)
+                loss = -gain.sum() / count
                 if kl_weight:
                     loss = loss + kl_weight * (log_probs.exp() * (log_probs - clone_all[part])).sum() / count
                 if entropy_weight:
@@ -330,7 +348,8 @@ def ppo_steps(model, clone, optimizer, rows, advantage, temperature, epochs=3, m
             break
     if kl_weight:
         clone_all = clone_all[some]
-    ratio = (now.gather(1, chosen[some])[:, 0] - old[some]).exp()
+    played = old.gather(1, chosen)[:, 0] if every_answer else old
+    ratio = (now.gather(1, chosen[some])[:, 0] - played[some]).exp()
     kl, unsure = (now.exp() * (now - clone_all)).sum(1), -(now.exp() * now).sum(1)
     changed = (now.argmax(1) != clone_all.argmax(1)).float()
     stats = {"epochs": epoch, "steps": steps, "left_out": int(left_out), "kl_old": kl_old, "grad": float(grad) / steps,
@@ -465,6 +484,14 @@ def main(argv=None):
                     help="the whole critic learns, from this share of every batch (0.25 = a random quarter of the rows). "
                     "Default 0: only its value head learns, from all rows")
     ap.add_argument("--critic-lr", type=float, default=1e-4, help="learning rate of the critic")
+    ap.add_argument("--critic-lambda", type=float, default=1.0, help="1 (default): the critic learns from the chips at the end. "
+                    "Lower: more and more from its own guesses at the next questions. That is less noisy")
+    ap.add_argument("--critic-after", type=float, default=0.0, metavar="SHARE",
+                    help="for this share of its rows the critic learns from the table right after the answer. Needs --train-critic")
+    ap.add_argument("--luck", type=float, default=1.0, metavar="SHARE", help="how much of what happened after an answer counts for that "
+                    "answer (see the top of this file). Below 1 the critic needs --critic-after")
+    ap.add_argument("--every-answer", action="store_true", help="the critic judges every answer that the network might give, not only the "
+                    "one that was played. Needs --critic-after")
     ap.add_argument("--only-critic", action="store_true",
                     help="the network plays, but only the critic learns: to get a new critic ready")
     ap.add_argument("--out", default="runs/ppo.pt")
@@ -521,6 +548,12 @@ def main(argv=None):
         ap.error("--skip-sure needs --kl-weight 0 and --entropy-weight 0")
     if args.baseline == "deal" and (args.train_critic or args.only_critic):
         ap.error("--train-critic and --only-critic need --baseline critic")
+    if args.critic_after and not args.train_critic:
+        ap.error("--critic-after needs --train-critic: a frozen critic can't learn to read those tables")
+    if (args.luck < 1 or args.every_answer) and not args.critic_after:
+        ap.error("--luck and --every-answer need --critic-after")
+    if args.every_answer and (args.normalize_advantage or args.advantage_cap):
+        ap.error("--every-answer doesn't work with --normalize-advantage or --advantage-cap")
     if args.baseline == "deal" and args.opponents:
         ap.error("--baseline deal compares plays of the same deal, which differ once bots sit in different seats")
 
@@ -629,18 +662,20 @@ def main(argv=None):
                              args.opponent_share, random.Random(args.seed * 1_000_003 + iteration))
         player.load_state_dict(model.state_dict())
         return selfplay.play(player, deals, args.repeats, args.temperature, device, seats, claims, model.claim_rule,
-                             chows=chows, chow_rule=model.chow_rule, rule_every=RULE_EVERY, meanwhile=meanwhile)
+                             chows=chows, chow_rule=model.chow_rule, rule_every=RULE_EVERY, meanwhile=meanwhile,
+                             every_log_prob=args.every_answer)
 
     def lesson(rows, chips, numbers):
         """Everything after the playing, in pieces: score the answers and learn from them. The numbers for the log go into `numbers`."""
         played, sure = rows.pop("log_prob"), rows.pop("sure")
         useful = sure <= args.skip_sure if args.skip_sure < 1 else None
+        look = 4 * piece if piece else 32768                   # how many rows the critic looks at in one go
         returns = chips[rows["game"], rows["seat"]] / VALUE_SCALE
         if args.baseline == "deal":
             advantage = returns - same_deal_baseline(chips, args.repeats)[rows["game"], rows["seat"]] / VALUE_SCALE
         else:
-            look = critic_values if args.train_critic else critic_summaries
-            seen = yield from in_pieces(lambda part: look(critic, some_rows(rows, part)), len(returns), 4 * piece if piece else 32768)
+            see = critic_values if args.train_critic else critic_summaries
+            seen = yield from in_pieces(lambda part: see(critic, some_rows(rows, part)), len(returns), look)
             if args.train_critic:
                 values = seen
             else:
@@ -648,14 +683,29 @@ def main(argv=None):
                     values = critic.value_head(seen)[:, 0]
             # The critic hasn't seen these hands yet. It only learns from them after its guesses were used.
             numbers["critic_explains"] = explained(values, returns)
-            advantage = advantages(rows, values, returns, args.gae_lambda, args.claim_lambda, args.chow_lambda)
+            after = None
+            if args.luck < 1 or args.every_answer:
+                after = yield from in_pieces(lambda part: after_values(critic, some_rows(rows, part)), len(returns), look)
+            advantage = advantages(rows, values, returns, args.gae_lambda, args.claim_lambda, args.chow_lambda, after, args.luck)
+            numbers["advantage_spread"] = advantage.std().item()
             yield
+            if args.every_answer:
+                played = rows.pop("log_probs")                 # how likely every answer was, not only the one that was played
+                ask = torch.arange(len(returns), device=device) if useful is None else useful.nonzero()[:, 0]
+                table = torch.zeros_like(played)
+                for part in ask.split(look):
+                    table[part] = judge_every_answer(critic, some_rows(rows, part), values[part], after[part], advantage[part], played[part])
+                    yield
+                advantage = table
+            # What the critic learns from: the chips, or (with --critic-lambda) its guess plus how much better or worse it went on.
+            target = returns if args.critic_lambda == 1 else values + gae(rows, values, returns, args.critic_lambda)
             if args.train_critic:
-                yield from critic_steps(critic, critic_optimizer, rows, returns, share=args.train_critic, piece=piece)
+                yield from critic_steps(critic, critic_optimizer, rows, target, share=args.train_critic, piece=piece, after=args.critic_after)
             else:
-                train_value_head(critic.value_head, critic_optimizer, seen, returns)
-        numbers["advantage_spread"] = advantage.std().item()
-        advantage = scale_advantage(advantage, args.normalize_advantage, args.advantage_cap)
+                train_value_head(critic.value_head, critic_optimizer, seen, target)
+        if not args.every_answer:
+            numbers["advantage_spread"] = advantage.std().item()
+            advantage = scale_advantage(advantage, args.normalize_advantage, args.advantage_cap)
         if not args.only_critic:
             stats = yield from ppo_steps(model, clone, optimizer, rows, advantage, args.temperature, args.epochs, args.minibatch, args.clip,
                                          args.target_kl, args.kl_weight, args.entropy_weight, old=played, useful=useful, piece=piece)

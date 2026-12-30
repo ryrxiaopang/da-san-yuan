@@ -140,7 +140,9 @@ def apart(one, other, start):
 @pytest.mark.parametrize("claim_head, chow_head, model_type, more", [
     (False, False, "suitgrid", []), (True, False, "suitgrid", []), (True, True, "suitgrid", []),
     (True, True, "suitgrid", ["--short-numbers"]), (True, True, "equalviews", ["--short-numbers"]),
-    (True, False, "equalviews", ["--short-numbers", "--train-critic", "0.5"])])
+    (True, False, "equalviews", ["--short-numbers", "--train-critic", "0.5"]),
+    (True, False, "equalviews", ["--short-numbers", "--train-critic", "0.5", "--critic-after", "0.5", "--critic-lambda", "0.8", "--luck", "0.25",
+                                 "--every-answer", "--skip-sure", "0.99", "--kl-weight", "0"])])
 def test_resume_carries_on_exactly(tmp_path, claim_head, chow_head, model_type, more):
     """3 iterations in one go must give the same network as 2 iterations, a 'power cut', and a
     resumed run that does the 3rd. Also: the history file must list each iteration once."""
@@ -587,6 +589,40 @@ def test_judging_every_answer(played_claims):
     more = judge_every_answer(critic, rows, values, after, after - values + 2, log_probs, at_least=0.0) - table
     assert torch.allclose(more.gather(1, rows["actions"][:, None])[:, 0], torch.tensor(2.0), atol=1e-5)
     assert torch.allclose(more.sum(dim=1), torch.tensor(2.0), atol=1e-5)
+
+
+def test_a_table_with_one_answer_per_row_is_the_usual_lesson(played_claims):
+    rows, _ = played_claims
+    advantage, clone, results = torch.randn(len(rows["actions"])), small_network(claim_head=True), []
+    table = torch.zeros(rows["masks"].shape).scatter_(1, rows["actions"][:, None], advantage[:, None])
+    for scores in (advantage, table):
+        model = small_network(claim_head=True)
+        torch.manual_seed(1)
+        log = ppo_update(model, clone, torch.optim.SGD(model.parameters(), lr=0.1), rows, scores, 1.0, epochs=2, minibatch=128, target_kl=10)
+        results.append((model.state_dict(), log["clipped"]))
+    assert apart(results[0][0], results[1][0], clone.state_dict()) < 0.001 and results[0][1] == results[1][1]
+
+
+def test_learning_from_the_judge_alone(played_claims):
+    """A critic that has seen that thrown honours pay. The network never gets to see the pay itself, only what the critic says about
+    every answer, and must start to throw honours."""
+    rows, _ = played_claims
+    both = rows["masks"][:, 27:34].any(1) & rows["masks"][:, :27].any(1)              # rows with a real choice
+    rows = {name: column[both] for name, column in rows.items()}
+    critic, model, clone = [small_network(claim_head=True) for _ in range(3)]
+    judge_school = torch.optim.Adam(critic.parameters(), lr=1e-2)
+    for _ in range(60):
+        rows["actions"] = torch.multinomial(rows["masks"].float(), 1)[:, 0]
+        train_critic(critic, judge_school, rows, (rows["actions"] >= 27).float(), minibatch=128, after=1.0)
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+    share_of_honours = []
+    for _ in range(15):
+        log_probs = all_log_probs(model, rows, 1.0)
+        share_of_honours.append(log_probs.exp()[:, 27:34].sum(1).mean().item())
+        values, after = critic_values(critic, rows), after_values(critic, rows)
+        table = judge_every_answer(critic, rows, values, after, after - values, log_probs)
+        ppo_update(model, clone, optimizer, rows, table, 1.0, minibatch=64, target_kl=1.0, kl_weight=0.0)
+    assert share_of_honours[-1] > share_of_honours[0] + 0.3, share_of_honours
 
 
 def test_the_critic_learns_the_table_after_an_answer(played_claims):

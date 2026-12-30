@@ -92,11 +92,12 @@ class SelfPlay:
         self.tables = Tables(workers)
 
     def play(self, model, deals, repeats, temperature, device, seats=None, claims=None, claim_rule="greedy",
-             surprise=0.0, chows=None, chow_rule="never", rule_every=1, meanwhile=None):
+             surprise=0.0, chows=None, chow_rule="never", rule_every=1, meanwhile=None, every_log_prob=False):
         """Returns one row per answer of the network: states (packed), masks, actions, log_prob, sure, game, seat;
         and chips [deals * repeats, 4]. Game number = deal index * repeats + repeat.
         log_prob: the logarithm of how likely the network was to pick this answer. sure: how likely it was to pick its
-        favourite, from 0 to 1. (Both are left out if it copies a rule.)
+        favourite, from 0 to 1. (Both are left out if it copies a rule.) every_log_prob: also log_probs, the same logarithm
+        for every answer it could have given [rows, choices].
         seats: optional {game number: 4 names} to put opponent bots in some seats: "net" or a bot's
         name. Rows only come from the network's seats.
 
@@ -168,6 +169,8 @@ class SelfPlay:
                 actions = torch.where(asked, torch.where(keep, copied, random_answer), actions)
             else:
                 new["log_prob"] = probs.gather(1, actions[:, None])[:, 0].log()
+                if every_log_prob:
+                    new["log_probs"] = F.log_softmax(scores / temperature, dim=1)
                 new["sure"] = probs.max(dim=1).values
             new["actions"] = actions
             for name, column in new.items():
