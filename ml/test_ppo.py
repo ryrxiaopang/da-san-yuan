@@ -12,9 +12,9 @@ from ml.decisions import FIRST_CHOW, KONG_CHOICE, PASS_CHOICE, PONG_CHOICE
 from ml.encode import NUM_PLANES, encode
 from ml.model import RESULTS, build_model, load_model
 from ml.packed import unpack_states
-from ml.train_ppo import (SHORT_NUMBERS, advantages, after_values, all_log_probs, chow_questions, clipped_objective, critic_summaries,
+from ml.train_ppo import (PRICES, SHORT_NUMBERS, advantages, after_values, all_log_probs, chow_questions, clipped_objective, critic_summaries,
                           explained, gae, judge_every_answer, main, ppo_update, results_guess, results_target, right_after,
-                          scale_advantage, shows_after, take_critic, train_critic, train_value_head)
+                          scale_advantage, shows_after, take_critic, train_critic, train_value_head, with_dangers, worse_than_expected)
 from ml.train_reinforce import SelfPlay, critic_values, reinforce_step
 
 
@@ -144,7 +144,8 @@ def apart(one, other, start):
     (True, False, "equalviews", ["--short-numbers", "--train-critic", "0.5", "--critic-after", "0.5", "--critic-lambda", "0.8", "--luck", "0.25",
                                  "--every-answer", "--skip-sure", "0.99", "--kl-weight", "0"]),
     (True, False, "equalviews", ["--train-critic", "0.5", "--critic-results", "--critic-lambda", "0.8", "--calm-critic", "0.5",
-                                 "--calm-network", "0.5"])])
+                                 "--calm-network", "0.5"]),
+    (True, False, "equalviews", ["--train-critic", "0.5", "--hindsight", "--skip-sure", "0.99", "--kl-weight", "0"])])
 def test_resume_carries_on_exactly(tmp_path, claim_head, chow_head, model_type, more):
     """3 iterations in one go must give the same network as 2 iterations, a 'power cut', and a
     resumed run that does the 3rd. Also: the history file must list each iteration once."""
@@ -698,6 +699,67 @@ def test_the_critic_learns_the_table_after_an_answer(played_claims):
     after, known = after_values(critic, rows), shows_after(rows)
     before_it, right_after_it = explained(critic_values(critic, rows), honour), explained(after[known], honour[known])
     assert right_after_it > 0.5 and right_after_it > before_it + 0.2, (before_it, right_after_it)
+
+
+# ------------------------------------------------------------ --hindsight: who would have won on the other tiles?
+def test_a_dangerous_tile_ends_the_hand_at_its_price():
+    """A network that throws tiles at random, at a table with three GreedyBots that win on some of them."""
+    play, hands = SelfPlay(workers=0), 40
+    rows, chips = play.play(small_network(claim_head=True), range(10_000_000, 10_000_000 + hands), 1, 1.0, "cpu", claims="network",
+                            seats={number: ["net", "greedy", "greedy", "greedy"] for number in range(hands)}, dangers=True)
+    play.close()
+    throw = rows["actions"] < 34
+    tai = rows["dangers"][torch.arange(len(throw)), rows["actions"] * throw].long() * throw
+    last = {game: row for row, game in enumerate(rows["game"].tolist())}                       # the last answer in every hand
+    won_on = tai.nonzero()[:, 0].tolist()
+    assert len(won_on) >= 5 and all(last[rows["game"][row].item()] == row for row in won_on)
+    assert all(chips[rows["game"][row], 0] / 16 == PRICES[tai[row]] for row in won_on)
+    assert PRICES == [0, -4 / 16, -8 / 16, -16 / 16, -32 / 16, -64 / 16]
+    # A tile is only dangerous if the network holds it, and never in a question about a pong or kong.
+    assert (rows["masks"][:, :34] | (rows["dangers"] == 0)).all()
+
+
+def test_hindsight_teaches_the_same_on_average():
+    """One seat, two questions. Go through everything that it could have answered, and add it all up, each times how likely it was.
+    Then the usual lesson and the one with hindsight must be the same, for both questions. Only the randomness is smaller."""
+    probs, dangers = torch.zeros(2, 37), torch.zeros(2, 34, dtype=torch.uint8)
+    probs[0, [3, 5, 8]], probs[1, [2, 3]] = torch.tensor([0.5, 0.3, 0.2]), torch.tensor([0.9, 0.1])
+    dangers[0, 5], dangers[1, 3] = 2, 4                       # first question: 8 chips for tile 5. Second question: 32 for tile 3
+    values = torch.tensor([0.25, -0.5])
+    average, spread = {"usual": torch.zeros(2, 37), "hindsight": torch.zeros(2, 37)}, {"usual": 0.0, "hindsight": 0.0}
+    for first in (3, 5, 8):
+        for second in (2, 3):
+            n = 1 if first == 5 else 2                         # after tile 5 the hand is over
+            end = PRICES[2] if first == 5 else PRICES[4] if second == 3 else 1.5 + first
+            rows = {"game": torch.zeros(n, dtype=torch.long), "seat": torch.zeros(n, dtype=torch.long),
+                    "actions": torch.tensor([first, second])[:n]}
+            returns, log_probs = torch.full((n,), end), probs[:n].log()
+            worse = worse_than_expected(dangers[:n], values[:n])
+            tables = {"usual": torch.zeros(n, 37).scatter_(1, rows["actions"][:, None], gae(rows, values[:n], returns, 0.5)[:, None]),
+                      "hindsight": with_dangers(rows, gae(rows, values[:n], returns, 0.5, worse=worse, log_probs=log_probs), worse, log_probs)}
+            for name, table in tables.items():
+                average[name][:n] += probs[0, first] * probs[1, second] * table
+                spread[name] += (probs[0, first] * probs[1, second] * table.square().sum()).item()
+    assert torch.allclose(average["usual"], average["hindsight"], atol=1e-6) and average["usual"].abs().max() > 0.1
+    assert spread["hindsight"] < spread["usual"]
+
+
+def test_the_network_learns_about_dangers_that_it_never_met(played_claims):
+    """Somebody would have won on every honour, but the network never threw one. With hindsight it still learns to keep them."""
+    rows, _ = played_claims
+    honours = rows["masks"][:, 27:34].any(1) & rows["masks"][:, :27].any(1) & (rows["actions"] < 27)
+    rows = {name: column[honours] for name, column in rows.items()}
+    dangers = torch.zeros(len(rows["actions"]), 34, dtype=torch.uint8)
+    dangers[:, 27:34] = 3 * rows["masks"][:, 27:34]
+    nothing = torch.zeros(len(rows["actions"]))                # no chips, and the critic expected none
+    model, clone = [small_network(claim_head=True) for _ in range(2)]
+    optimizer, share_of_honours = torch.optim.Adam(model.parameters(), lr=1e-3), []
+    for _ in range(15):
+        log_probs, worse = all_log_probs(model, rows, 1.0), worse_than_expected(dangers, nothing)
+        share_of_honours.append(log_probs.exp()[:, 27:34].sum(1).mean().item())
+        table = with_dangers(rows, gae(rows, nothing, nothing, 0.0, worse=worse, log_probs=log_probs), worse, log_probs)
+        ppo_update(model, clone, optimizer, rows, table, 1.0, minibatch=64, target_kl=1.0, kl_weight=0.0)
+    assert share_of_honours[-1] < share_of_honours[0] / 3, share_of_honours
 
 
 # ------------------------------------------------------------ --play-ahead: learning while the next hands are played

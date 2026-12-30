@@ -33,6 +33,7 @@ from typing import NamedTuple
 from engine.scoring import (
     MIN_TAI, Meld, Score, WinContext, flower_win_score, is_winning_shape, payments, score_hand,
 )
+from engine.shanten import closer_to_winning, shanten
 from engine.tiles import (
     NUM_TILE_TYPES, WALL_SIZE, full_set, is_bonus, is_flower, number, tile_name,
 )
@@ -296,6 +297,31 @@ class Game:
         if best is None or best.tai < MIN_TAI:
             return None
         return best
+
+    def tai_if_thrown(self, seat):
+        """
+        Hindsight: what would happen if `seat` threw a tile right now? Returns 34 numbers: the tai that somebody
+        would win with on each tile. 0 = nobody can win on it, or `seat` doesn't hold it. (This assumes that everybody
+        wins when they may. If two players can, the nearest one after `seat` does.)
+
+        This looks at everybody's hands! Use it to judge a move afterwards, never to choose one, and never as an
+        input of a network.
+        """
+        tai = [0] * NUM_TILE_TYPES
+        mine = self.players[seat].hand
+        for i in (3, 2, 1):                                   # the nearest one comes last, so it replaces the others
+            other = (seat + i) % 4
+            p = self.players[other]
+            if shanten(p.hand, len(p.melds)) > 0:             # most hands aren't ready yet, and this is quick to see
+                continue
+            for t in closer_to_winning(p.hand, len(p.melds)):
+                if mine[t]:
+                    counts = list(p.hand)
+                    counts[t] += 1
+                    score = score_hand(counts, p.melds, self._win_context(other, t, False))
+                    if score is not None and score.tai >= MIN_TAI:
+                        tai[t] = score.tai
+        return tai
 
     # ------------------------------------------------------------------ legal moves
     def legal_actions(self, seat):

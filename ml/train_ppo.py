@@ -49,6 +49,13 @@ happens. The change up to that point is the work of the answer alone.
     --calm-critic 0.9       a second, calm copy of the critic judges the answers. After every round its weights move a tenth of the way
                     towards the critic that learns. So the random jumps of single lessons cancel out.
 
+Hindsight (--hindsight). More than half of the randomness in the lessons about discards comes from one question: does somebody win on the
+tile that I throw? The bot throws one tile, and that one is dangerous or not. But after the hand we can turn over everybody's tiles, and see
+who would have won on EVERY tile that it could have thrown, and what that would have cost. So with this option every dangerous tile counts
+for the lesson: its price, times how likely the network was to throw it. The usual lesson says the same on average, but it only hears
+about a danger when the network happens to throw that tile. The network itself still only sees what its seat can see. Hindsight is only
+used to judge its answers, just like the chips at the end.
+
 A calm bot. Every lesson moves the network a bit in the right direction and a bit in a random one, because of the luck in its hands. Over
 many rounds the random moves partly cancel out. --calm-network 0.97 uses that: the bot that is saved is the average of the network over the
 rounds so far, and the last 33 rounds or so count most (in every round the average keeps 97%). The network that learns goes on as
@@ -84,6 +91,7 @@ import torch
 import torch.nn.functional as F
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from engine.scoring import MAX_TAI, payments               # noqa: E402
 from engine.tiles import NUM_TILE_TYPES                    # noqa: E402
 from ml.decisions import FIRST_CHOW, PASS_CHOICE, PONG_CHOICE      # noqa: E402
 from ml.model import RESULTS, VALUE_SCALE, load_model      # noqa: E402
@@ -101,6 +109,8 @@ RULE_EVERY = 9
 # With --play-ahead: the graphics card learns from this many rows in one go (about 0.02 seconds). In that time it can't
 # answer the players' questions. Much smaller pieces would cost more time to start than they take.
 PIECE = 2048
+# PRICES[tai]: what a player pays for throwing the tile that wins a hand with so many tai (0 = nobody wins), in chips / VALUE_SCALE
+PRICES = [0.0] + [payments(tai, winner=1, discarder=0)[0] / VALUE_SCALE for tai in range(1, MAX_TAI + 1)]
 LAST_DISCARD = 40                                          # the line of the input grid with the last tile thrown (ml/encode.py)
 
 
@@ -189,12 +199,30 @@ def judge_every_answer(critic, rows, values, after, advantage, log_probs, at_lea
     return table.scatter_add(1, chosen, rest[:, None])
 
 
-def gae(rows, values, returns, lam, after=None, luck=1.0):
+def worse_than_expected(dangers, values):
+    """--hindsight: how much worse than the critic's guess it would have been to throw each tile on which somebody would have won.
+    [N, 34], 0 for the tiles that nobody could win on. dangers: see SelfPlay.play."""
+    prices = torch.tensor(PRICES, device=values.device)[dangers.long()]
+    return torch.where(dangers > 0, prices - values[:, None], 0.0)
+
+
+def with_dangers(rows, advantage, worse, log_probs):
+    """--hindsight: a table [N, choices] with one advantage for every answer, times how likely the answer is. (Its rows are used like in
+    judge_every_answer.) The answer that was played has its usual advantage. Every tile that somebody would have won on has its price."""
+    table = torch.zeros_like(log_probs).scatter_(1, rows["actions"][:, None], advantage[:, None])
+    table[:, :NUM_TILE_TYPES] += log_probs[:, :NUM_TILE_TYPES].exp() * worse
+    return table
+
+
+def gae(rows, values, returns, lam, after=None, luck=1.0, worse=None, log_probs=None):
     """Advantage of every discard from the critic's guesses (see the top of this file).
     values and returns are per discard, in chips / VALUE_SCALE. (Answers to pong/kong questions are
     rows like any other: the critic also guesses the chips at that moment.)
     after: its guesses right after every answer (after_values). Then a change of the guess has two parts: what the answer did,
-        and what happened until this seat's next question. The second part is mostly luck, and only a share `luck` of it counts."""
+        and what happened until this seat's next question. The second part is mostly luck, and only a share `luck` of it counts.
+    worse, log_probs: only with --hindsight (worse_than_expected, and how likely every answer was). Then a throw on which somebody won gets 0
+        here, because with_dangers() scores the dangerous tiles. And for the answers before it, that throw counts with the average
+        danger of all tiles that the network might have thrown, instead of with the one it happened to pick."""
     # Put the discards of one seat in one game next to each other, in playing order
     # (the rows of a game were recorded in playing order, and a stable sort keeps that).
     seat_of_game = rows["game"] * 4 + rows["seat"]
@@ -203,25 +231,35 @@ def gae(rows, values, returns, lam, after=None, luck=1.0):
     result = returns[order].tolist()
     advantage = [0.0] * len(who)
     between = guess if after is None else after[order].tolist()
+    won_on, danger = [False] * len(who), [0.0] * len(who)
+    if worse is not None:
+        actions = rows["actions"][order]
+        throw = actions < NUM_TILE_TYPES
+        won_on = (throw & (worse[order, actions * throw] != 0)).tolist()
+        danger = (log_probs[order, :NUM_TILE_TYPES].exp() * worse[order]).sum(dim=1).tolist()
+    passed_on = 0.0                                         # what the answer before this one gets to hear about what followed
     for i in reversed(range(len(who))):
         later = i + 1 < len(who) and who[i + 1] == who[i]   # does this seat discard again later?
         coming = guess[i + 1] if later else result[i]       # if not: compare with the real chips
         middle = between[i] if after is not None and between[i] == between[i] else coming       # (nan is not equal to itself)
         change = middle - guess[i] + luck * (coming - middle)
-        advantage[i] = change + lam * advantage[i + 1] if later else change
+        if won_on[i]:
+            change = 0.0
+        advantage[i] = change + lam * passed_on if later else change
+        passed_on = advantage[i] + danger[i]
     out = torch.empty_like(values)
     out[order] = torch.tensor(advantage, dtype=values.dtype, device=values.device)
     return out
 
 
-def advantages(rows, values, returns, discard_lambda, claim_lambda, chow_lambda, after=None, luck=1.0):
+def advantages(rows, values, returns, discard_lambda, claim_lambda, chow_lambda, *more, **options):
     """GAE with a lambda of its own for the discards, the pong/kong questions and the chow questions."""
-    result = gae(rows, values, returns, discard_lambda, after, luck)
+    result = gae(rows, values, returns, discard_lambda, *more, **options)
     if "tile" in rows:
         chow = chow_questions(rows)
         for ask, lam in ((claim_questions(rows) & ~chow, claim_lambda), (chow, chow_lambda)):
             if lam != discard_lambda and ask.any():
-                result = torch.where(ask, gae(rows, values, returns, lam, after, luck), result)
+                result = torch.where(ask, gae(rows, values, returns, lam, *more, **options), result)
     return result
 
 
@@ -557,6 +595,8 @@ def main(argv=None):
                     "answer (see the top of this file). Below 1 the critic needs --critic-after")
     ap.add_argument("--every-answer", action="store_true", help="the critic judges every answer that the network might give, not only the "
                     "one that was played. Needs --critic-after")
+    ap.add_argument("--hindsight", action="store_true", help="every tile that somebody would have won on counts for the lesson, not only "
+                    "the one that was thrown (see the top of this file)")
     ap.add_argument("--only-critic", action="store_true",
                     help="the network plays, but only the critic learns: to get a new critic ready")
     ap.add_argument("--out", default="runs/ppo.pt")
@@ -626,6 +666,10 @@ def main(argv=None):
         ap.error("--luck and --every-answer need --critic-after")
     if args.every_answer and (args.normalize_advantage or args.advantage_cap):
         ap.error("--every-answer doesn't work with --normalize-advantage or --advantage-cap")
+    if args.hindsight and (args.baseline == "deal" or args.opponents or args.luck < 1 or args.every_answer or args.normalize_advantage
+                           or args.advantage_cap):
+        ap.error("--hindsight needs --baseline critic, and it doesn't work with --opponents (HighTaiBot doesn't always win when it may), "
+                 "--luck, --every-answer, --normalize-advantage or --advantage-cap")
     if args.calm_start and not args.calm_network:
         ap.error("--calm-start needs --calm-network")
     if args.baseline == "deal" and args.opponents:
@@ -751,7 +795,7 @@ def main(argv=None):
         player.load_state_dict(model.state_dict())
         return selfplay.play(player, deals, args.repeats, args.temperature, device, seats, claims, model.claim_rule,
                              chows=chows, chow_rule=model.chow_rule, rule_every=RULE_EVERY, meanwhile=meanwhile,
-                             every_log_prob=args.every_answer)
+                             every_log_prob=args.every_answer or args.hindsight, dangers=args.hindsight)
 
     def lesson(rows, chips, numbers):
         """Everything after the playing, in pieces: score the answers and learn from them. The numbers for the log go into `numbers`."""
@@ -776,9 +820,15 @@ def main(argv=None):
             after = None
             if args.luck < 1 or args.every_answer:
                 after = yield from in_pieces(lambda part: after_values(judge, some_rows(rows, part)), len(returns), look)
-            advantage = advantages(rows, values, returns, args.gae_lambda, args.claim_lambda, args.chow_lambda, after, args.luck)
+            hindsight = {}
+            if args.hindsight:
+                hindsight = {"worse": worse_than_expected(rows.pop("dangers"), values), "log_probs": rows.pop("log_probs")}
+            advantage = advantages(rows, values, returns, args.gae_lambda, args.claim_lambda, args.chow_lambda, after, args.luck, **hindsight)
             numbers["advantage_spread"] = advantage.std().item()
             yield
+            if args.hindsight:
+                played = hindsight["log_probs"]                # how likely every answer was, not only the one that was played
+                advantage = with_dangers(rows, advantage, **hindsight)
             if args.every_answer:
                 played = rows.pop("log_probs")                 # how likely every answer was, not only the one that was played
                 ask = torch.arange(len(returns), device=device) if useful is None else useful.nonzero()[:, 0]
@@ -798,7 +848,7 @@ def main(argv=None):
                     move_towards(judge, critic, args.calm_critic)
             else:
                 train_value_head(critic.value_head, critic_optimizer, seen, target)
-        if not args.every_answer:
+        if advantage.dim() == 1:                               # (not for a table with every answer)
             numbers["advantage_spread"] = advantage.std().item()
             advantage = scale_advantage(advantage, args.normalize_advantage, args.advantage_cap)
         if not args.only_critic:

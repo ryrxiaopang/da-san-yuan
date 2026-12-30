@@ -92,12 +92,14 @@ class SelfPlay:
         self.tables = Tables(workers)
 
     def play(self, model, deals, repeats, temperature, device, seats=None, claims=None, claim_rule="greedy",
-             surprise=0.0, chows=None, chow_rule="never", rule_every=1, meanwhile=None, every_log_prob=False):
+             surprise=0.0, chows=None, chow_rule="never", rule_every=1, meanwhile=None, every_log_prob=False, dangers=False):
         """Returns one row per answer of the network: states (packed), masks, actions, log_prob, sure, game, seat;
         and chips [deals * repeats, 4]. Game number = deal index * repeats + repeat.
         log_prob: the logarithm of how likely the network was to pick this answer. sure: how likely it was to pick its
         favourite, from 0 to 1. (Both are left out if it copies a rule.) every_log_prob: also log_probs, the same logarithm
         for every answer it could have given [rows, choices].
+        dangers: also a column dangers [rows, 34]: the tai that somebody would have won with on each tile, if it had been thrown then
+        (0 = nobody). That is hindsight, only for judging the answers. Never give it to the network.
         seats: optional {game number: 4 names} to put opponent bots in some seats: "net" or a bot's
         name. Rows only come from the network's seats.
 
@@ -127,7 +129,7 @@ class SelfPlay:
             raise ValueError("to copy the fixed rule, its answers are needed in every hand")
         chow_bot = CHOW_RULES[chow_rule]
         network = NetSeat(asked=claims is not None, rule=None if chows == "rule" else claim_rule,
-                          chows=chows is not None, chow_rule=chow_bot and chow_bot.name)
+                          chows=chows is not None, chow_rule=chow_bot and chow_bot.name, dangers=dangers)
         quiet = network._replace(tell_rule=False)
         seats, hands = seats or {}, []
         for d, deal in enumerate(deals):
@@ -141,6 +143,8 @@ class SelfPlay:
             """Pick the network's answers to a batch of questions, and keep the questions and answers as rows."""
             q = questions_as_tensors(batch, device)
             new = {"states": q["states"], "masks": q["allowed"], "game": q["hand"], "seat": q["seat"]}
+            if dangers:
+                new["dangers"] = q["dangers"]
             if claims is None:                                 # only discards: 34 choices are enough
                 new["masks"] = new["masks"][:, :NUM_TILE_TYPES]
             else:
