@@ -11,10 +11,11 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 | Task | Status |
 |---|---|
 | The network can answer "pass, pong or kong?" (claim head), in self-play, PPO and at the table | Done: `ml/decisions.py`, `ml/model.py` |
-| Copy a fixed pong/kong rule first, so PPO starts from the level we have (`tools/make_claim_clone.py`) | Code done and tested on tiny data. On hold since 29 Dec: PPO is tuned on discards first (see below) |
-| Short check run of PPO on discards + claims (60 rounds) | After the copy |
-| Long runs, 3 seeds, then 10,000-deal tests against the parent and against its own fixed-rule version | After the check run |
-| Control: the same training with the fixed rule | After the long runs |
+| Copy a fixed pong/kong rule first, so PPO starts from the level we have (`tools/make_claim_clone.py`) | Done: 94.6% the same answer as the balanced bot's rule, almost as strong (see below) |
+| Short check run of PPO on discards + claims (60 rounds) | Done: healthy, its own answers are at least as good as the rule's (see below) |
+| Long runs, 3 seeds, then 100,000-deal tests against the bot they start from and against its own fixed-rule version | Done: +0.16 to +0.18 vs the start, +0.02 to +0.05 vs the fixed-rule version (see below) |
+| Control: the same training with the fixed rule | Done: the network's own pongs and kongs beat it by +0.08 |
+| Average of the three networks, and 300 more rounds with a faster recipe | Done: +0.05 vs each of them, then +0.12 more. Best bot: `claims2_3.pt` |
 
 ### Clone of the balanced bot (from 2026-12-23): a stronger start for RL
 
@@ -67,6 +68,151 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 | Save the work on a branch + PR, update docs for teammates | Done: branch `week1-clone` |
 
 ## Log
+
+### 2026-12-31: The network decides its own pongs and kongs, and does it better than the fixed rule (branch `train-pong-kong`)
+
+**Result.** Three long runs (300 rounds each, seeds 21, 22, 23) from the best discard bot (`r3_s2`) with a copy of the balanced bot's
+pong/kong rule. Matches between networks have 100,000 deals, those against the rule-based bots 40,000. Chips per hand, 95% CI in brackets:
+
+| Bot | against its start (same discards, fixed rule) | against itself with the fixed rule | against 3 balanced | against balanced + hightai + defensive |
+|---|---|---|---|---|
+| `claims_s0` | +0.171 (+0.117 to +0.225) | +0.048 (+0.017 to +0.078) | +1.270 (+1.175 to +1.364) | +2.307 (+2.205 to +2.409) |
+| `claims_s1` | +0.175 (+0.122 to +0.229) | +0.049 (+0.018 to +0.079) | +1.262 (+1.168 to +1.356) | +2.273 (+2.173 to +2.373) |
+| `claims_s2` | +0.161 (+0.108 to +0.214) | +0.018 (−0.011 to +0.047) | +1.235 (+1.141 to +1.329) | +2.279 (+2.179 to +2.380) |
+| `claims_control` (the fixed rule decides all the time) | +0.156 (+0.107 to +0.206) | | | |
+
+- *Success rule:* the new bot beats its start on 3 seeds. **Met: +0.16 to +0.18 every time.**
+- *Against the old best bot* (`r3_s2` with GreedyBot's rule): `claims_s0` wins by **+0.493** (+0.438 to +0.548). About +0.33 of that is the
+  better fixed rule, the rest is the training. In the same way, most of the jump against the balanced bot (from +0.65 to about +1.25) comes from
+  that rule.
+- *Where does the training gain come from?* Mostly from better discards. The control run had exactly the training of `claims_s0` (same seed, same
+  settings), only the fixed rule kept deciding the pongs and kongs, and it gained +0.156 as well. The network's own pongs and kongs bring about
+  +0.04 (second column, average of the three). In a direct match `claims_s0` beats the control run by **+0.076** (+0.023 to +0.129). So it
+  pays to let the network decide them, but it is the smaller part. (One control run against one of the three seeds, so the exact size is uncertain.)
+- *The average of the three is better than each of them.* `claims_avg.pt` is a network in which every weight is the mean of the three. It
+  beats `claims_s0` by +0.055 (+0.010 to +0.101), `claims_s1` by +0.041 (−0.005 to +0.086) and `claims_s2` by +0.055 (+0.010 to
+  +0.101). The reason: all three learned the same lessons, plus some random mistakes of their own, and those partly cancel out. (The same
+  trick brought nothing for the three bots of round 3: 0.00 ± 0.09.)
+- *A faster recipe* (branch `faster-learning`: one pass over each batch with bigger steps, 512 deals a round, 16-bit numbers while learning,
+  skipping answers the network was sure of). 300 rounds from the average, twice as many hands as one of the long runs, took 25 minutes and
+  gave +0.122 (+0.067 to +0.177) against it. **Best bot so far: `claims2_3.pt`.** This tests the whole recipe, not its parts.
+
+**What it learned about pongs.** Every bot played 10,000 hands, and each of its 48,000 pong and kong questions was played to the end both ways on the
+same wall (`tools/analyze_claims.py`). "Worth" = the chips it brings on average to say yes instead of passing, over all questions of that kind. The two
+numbers are the lowest and the highest of the three bots:
+
+| Kind of question | The fixed rule says yes | The networks say yes | Worth of yes (chips, ± about 0.3 to 1) |
+|---|---|---|---|
+| Pong of a dragon, my wind or the round wind | 88% | 81% to 86% | +2.3 to +3.3 |
+| Pong of another wind | 58% | 56% to 60% | −0.9 to 0.0 |
+| Pong of a 1 or 9 | 57% | 51% to 54% | −1.1 to −0.5 |
+| Pong of a 2 to 8 | 51% | 44% to 49% | −1.8 to −1.3 |
+| Pong that brings the hand closer to a win | 81% | 69% to 75% | +1.1 to +1.2 |
+| Pong that doesn't | 7% | 13% to 16% | −4.7 to −4.2 |
+| Pong with a hand that is still closed | 54% | 47% to 51% | −1.5 to −1.3 |
+| Pong with a hand that is open already | 81% | 78% to 83% | +3.0 to +3.3 |
+| Pong that gives up a closed ping hu | 2% | 1% to 2% | −8.8 to −8.3 |
+| Kong of four tiles in my own hand | 39% | 27% to 32% | −2.3 to −1.7 |
+| Kong with the fourth tile of my own pong | 61% | 48% to 56% | −1.8 to −0.8 |
+
+- *Are its answers better than the rule's?* Yes, a little: +0.06, +0.06 and +0.11 chips per hand and player (each ± 0.11), so **+0.08 ± 0.06** for the
+  three together. Compared with GreedyBot's rule it is +0.65 to +0.77 (± 0.2).
+- The networks take fewer cheap pongs than the rule, above all with a closed hand. They also say yes more often to pongs that don't bring the hand
+  closer. That can be right, for example for a dragon, which brings a tai.
+
+**Single hands, played out many times.** 60 random moments where `claims_s0` and the fixed rule answer differently, each played to the end
+at least 500 times with both answers. Every time the hidden tiles are dealt anew, from what the player can know (hand reader of branch
+`discard-values-pong-kong`). The network is clearly right in 10, the rule in 3, and 47 are too close to call. On average the network's
+answer brings +0.65 ± 0.48 chips more in such a moment. Such a moment comes up about 0.16 times per hand and player.
+- *The pattern:* the network passes cheap pongs. A closed hand has 1 tai by itself and 5 as a ping hu, while most hands after a small pong win with 1 tai.
+- *Its mistakes:* it also passes some pongs that make a cheap hand ready at once, and it breaks a one-suit hand for a small win.
+- *Is the method fair?* With the real hidden tiles, all 283 test games end exactly like the real ones. And over 363 other moments the real
+  result (+0.1 ± 3.1) and the imagined one (+0.5 ± 0.6) agree.
+
+**Two interruptions.** A Windows update restarted the PC on 29 December at 22:47 (2 h 20 min lost), and the PC was shut down on 30 December at
+02:35 and was off until 23:51. No finished work was lost: training carried on from its last save. The queue doesn't start by itself after a
+restart.
+
+**Next:** more rounds with the faster recipe, a trial in which the network tries more other moves while it trains, and a network that treats
+equal suits the same (branch `equal-views`). Chows (step 4 of the roadmap) wait for a go.
+
+### 2026-12-29: Can the training learn more from the same hands? Measured: no (branch `train-pong-kong`)
+
+**Why.** Every 300 rounds of PPO bring less than the 300 before. PPO learns from one question: did the hand go better than the
+critic (the part that guesses the result) expected? Most of the answer is luck. So two ideas to make these lessons clearer were
+measured on one processor core while the long runs went on. Nothing was built into the training.
+
+**Idea 1: a better critic.** How much of the results does it explain, on hands it hasn't seen?
+
+| What the critic sees | Explains |
+|---|---|
+| What it sees now | 7% |
+| ... plus simple facts about its own hand: steps to go, tai, useful tiles left | 8% |
+| ... plus the same facts about all 4 hands (hidden information, so only possible during training) | 10% |
+
+Even a critic that sees all four hands can't explain more than a tenth. The rest is which tiles come next.
+
+**Idea 2: take out the luck we can calculate.** During training we own the game. So for every draw, and every tile another
+player throws, we know exactly how likely it was that the hand would end right there. Subtract "what happened minus what happens
+on average", and the scores stay right on average but get calmer (poker programs do this; it is called AIVAT). It works, but
+not by much: the variance (how much the scores jump around) falls by about 20%, which is worth 1.25 times as many hands.
+
+**Do the lessons get better?** 42,000 hands of the starting network, in groups of 1,000. Every group gives a direction to
+change the network in, and that is compared with a fair direction from the other groups (1 = the same, 0 = nothing in common):
+
+| Scores | Discards | Pongs and kongs |
+|---|---|---|
+| As in training now | −0.002 ± 0.005 | 0.314 ± 0.067 |
+| ... without the luck | the same (−0.000 ± 0.002) | +0.003 ± 0.002 more |
+| A critic that sees all 4 hands | +0.005 ± 0.007 more | −0.003 ± 0.020 less |
+| Both | +0.005 ± 0.008 more | +0.001 ± 0.019 more |
+
+- For pongs and kongs the direction is clear already, and nothing makes it clearer.
+- For discards, 1,000 hands say almost nothing about the direction, however they are scored. The discards have had 900
+  rounds of PPO, so what is left to learn is small compared with the luck in 1,000 hands. The training gets there because it adds up
+  600,000 hands per run.
+- After the first 20 groups the critic that sees all hands looked better for discards (+0.014 ± 0.013). In the next 22 groups the
+  difference was gone. A good example of why one hopeful number needs a second look.
+
+**So the training stays as it is.** What still helps is more rounds, and more decisions to learn: chows are next.
+
+### 2026-12-29: The pong/kong training starts: a better rule, a good copy, a healthy check run (branch `train-pong-kong`)
+
+**The start.** The tuning of PPO is done, so pongs and kongs are next. All 26 jobs (the copy, a short check run, three long
+runs, a control run and the matches) run one after another through `tools/run_queue.py`. They start from the best discard bot
+`r3_s2.pt` and use the tuned settings: KL weight 0, temperature 8. Every match between networks now has 100,000 deals (margin
+about ±0.05 chips per hand).
+
+**1. The better fixed rule helps the new best bot too.** With the balanced bot's pong/kong rule, `r3_s2` beats itself with
+GreedyBot's rule by **+0.343** chips per hand (95% CI +0.312 to +0.374). That is twice as much as the last 300 rounds of PPO
+brought, and it needs no training. So there are two bots to compare with from now on:
+- *parent* = `r3_s2` as it was, with GreedyBot's rule. Beating it is easy now: the new rule alone does it.
+- *start* = `r3_s2` with the balanced rule. **Only beating this one shows that the training itself helps.**
+
+**2. The copy of that rule** (the new head learns it from 81,920 hands, the discards stay exactly the same)
+
+| Check | Result |
+|---|---|
+| Same answer as the rule on about 39,000 questions from other hands | 94.6% |
+| ... where the rule passes / where it pongs / my own kongs | 92.6% / 96.2% / 93.3% |
+| Tries another answer while training (needed to learn anything) | 17% of the questions |
+| Lambda for pongs, measured again: how much of what happens later counts | 0.5, the same as for discards |
+| The copy against the rule itself, 100,000 deals | −0.020 (95% CI −0.039 to +0.000): almost as strong |
+
+**3. The check run: 60 rounds of PPO on discards, pongs and kongs.** With KL weight 0 nothing holds the answers near the copied
+rule any more. So this run had to show whether they run away.
+
+| Rounds | 1 | 2 to 6 | 7 to 15 | 16 to 30 | 31 to 45 | 46 to 60 |
+|---|---|---|---|---|---|---|
+| Answers that differ from the rule | 5.7% | 8.1% | 11.2% | 13.2% | 14.1% | 13.6% |
+| Takes the tile (the rule on the same questions) | 60% (60%) | 57% (57%) | 54% (57%) | 52% (57%) | 52% (56%) | 54% (57%) |
+| Distance from the copy (KL) | 0.01 | 0.06 | 0.14 | 0.20 | 0.22 | 0.22 |
+| How unsure it is (entropy) | 0.34 | 0.26 | 0.19 | 0.15 | 0.14 | 0.13 |
+
+They don't run away: the answers change quickly for about 30 rounds and then settle. And are they better or worse than the rule's?
+The network plays against the same network with the fixed rule deciding its pongs again, so only the pongs and kongs differ:
+**+0.029 chips per hand for its own answers (95% CI −0.001 to +0.058, 100,000 deals)**. So they are at least as good after only
+60 rounds. The long runs keep KL weight 0.
 
 ### 2026-12-29: PPO round 3: the tuned settings confirmed, a new best bot (branch `ppo-tuning`)
 
