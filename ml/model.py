@@ -30,6 +30,8 @@ NUM_TILE_TYPES = 34
 VALUE_SCALE = 16.0      # value head predicts chips / 16 (chips per hand: std about 14, range -64..+96)
 # Every result a seat can have at the end of a hand, in chips (see the table with the points in RULES.md)
 RESULTS = [-64, -32, -16, -8, -4, -2, 0, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96]
+# What a player pays for throwing the tile that wins a hand with 0 (nobody wins), 1, 2, 3, 4 or 5 tai, in chips / VALUE_SCALE
+PRICES = [0.0, -4 / 16, -8 / 16, -16 / 16, -32 / 16, -64 / 16]
 
 
 class ResultsHead(nn.Module):
@@ -548,6 +550,11 @@ class EqualViewsNet(nn.Module):
         state, order = normal_honours(state)
         return self.body(state), order.argsort(dim=1)
 
+    def tile_scores(self, state, maps, places):
+        """The scores of the 34 real tiles, and the 256 numbers about the hand."""
+        discards, hand = self.discard_scores(maps)
+        return (discards if places is None else discards.gather(1, places)), hand
+
     def forward_with_value(self, state, legal_mask, want_value=True):
         maps, places = self._look(state)
         value = None
@@ -556,19 +563,23 @@ class EqualViewsNet(nn.Module):
             value = _value(self.value_head, table)
             if self.danger_head is not None:
                 self.danger_head(both_ways(maps), table, places)
-        discards = self.discard_scores(maps)[0]
-        if places is not None:
-            discards = discards.gather(1, places)
-        return discards.masked_fill(~legal_mask, -1e9), value
+        return self.tile_scores(state, maps, places)[0].masked_fill(~legal_mask, -1e9), value
+
+    def cost_of_tiles(self, state):
+        """Only with a DangerHead: what throwing every tile costs on average, because somebody might win on it: [batch, 34], in chips /
+        VALUE_SCALE, below 0."""
+        maps, places = self._look(state)
+        chances = torch.softmax(self.danger_head(both_ways(maps), about_table(maps), places), dim=2)
+        return chances @ torch.tensor(PRICES, device=chances.device)
 
     def all_scores(self, state, allowed, tile, giver):
         """Scores for the choices of ml/decisions.py, exactly as in SuitGridResNet.all_scores."""
         if self.claim_head is None:
             raise ValueError("this network has no claim head (build it with claim_head=True)")
         maps, places = self._look(state)
-        discards, hand = self.discard_scores(maps)
+        discards, hand = self.tile_scores(state, maps, places)
         if places is not None:
-            discards, tile = discards.gather(1, places), places.gather(1, tile[:, None])[:, 0]
+            tile = places.gather(1, tile[:, None])[:, 0]
         table = about_table(maps)
         ways = both_ways(maps)
         who = F.one_hot(giver, 4).to(maps.dtype)
@@ -585,21 +596,51 @@ class EqualViewsNet(nn.Module):
         return torch.cat(scores, dim=1).masked_fill(~allowed, -1e9)
 
 
-MODELS = {"mlp": DiscardNet, "resnet": DiscardResNet, "suitgrid": SuitGridResNet, "equalviews": EqualViewsNet}
+class CarefulNet(EqualViewsNet):
+    """An "equalviews" network with a reader ("careful"). The reader is a second network that says how dangerous every tile is: how likely
+    it is that somebody wins on it, and with how many tai. Like the player, it only sees what its seat can see. But it learns in another way:
+    after a hand all tiles are turned over, and then it is known for every tile in the hand whether somebody would have won on it. The player
+    alone only finds out about the one tile that it threw, and has to learn danger from the chips that it loses.
+
+        score of a tile = the player's own score + care x (what throwing it costs on average, because somebody might win on it)
+
+    care = how much that counts at this table. The player decides it anew every time: with a very good hand it can risk more.
+    The reader doesn't learn from the lessons of the player. In the training it is the calm copy of the critic (--danger, ml/train_ppo.py)."""
+
+    def __init__(self, num_planes, value_head=False, claim_head=False, chow_head=False, **size):
+        super().__init__(num_planes, value_head=value_head, claim_head=claim_head, chow_head=chow_head, **size)
+        self.reader = EqualViewsNet(num_planes, value_head="results", **size).add_danger_head()
+        self.care = nn.Linear(self.widths[1], 1)
+        nn.init.zeros_(self.care.weight)                       # at first it is the same at every table
+        nn.init.zeros_(self.care.bias)
+
+    def tile_scores(self, state, maps, places):
+        scores, hand = super().tile_scores(state, maps, places)
+        with torch.no_grad():
+            costs = self.reader.cost_of_tiles(state)
+        return scores + self.care(about_table(maps)).exp() * costs, hand
+
+
+def parts(network):
+    """The networks that this one is made of."""
+    return [part for part in network.modules() if hasattr(part, "body_type")]
+
+
+MODELS = {"mlp": DiscardNet, "resnet": DiscardResNet, "suitgrid": SuitGridResNet, "equalviews": EqualViewsNet, "careful": CarefulNet}
 
 
 def build_model(model_type, num_planes, dropout=0.0, value_head=False, claim_head=False, chow_head=False, **size):
     """Make a network by name: "mlp" (DiscardNet), "resnet" (DiscardResNet),
-    "suitgrid" (SuitGridResNet) or "equalviews" (EqualViewsNet). dropout and table_summary= only
-    apply to "suitgrid", same_honours= to "equalviews", channels= and blocks= to both. value_head=True adds the critic,
-    claim_head=True the pong/kong head and chow_head=True the chow head (only for the last two)."""
+    "suitgrid" (SuitGridResNet), "equalviews" (EqualViewsNet) or "careful" (CarefulNet). dropout and table_summary= only
+    apply to "suitgrid", same_honours= to the last two, channels= and blocks= to the last three. value_head=True adds the critic,
+    claim_head=True the pong/kong head and chow_head=True the chow head (only for the last three)."""
     if model_type == "suitgrid":
         return SuitGridResNet(num_planes, dropout=dropout, value_head=value_head, claim_head=claim_head,
                               chow_head=chow_head, **size)
-    if model_type == "equalviews":
-        return EqualViewsNet(num_planes, value_head=value_head, claim_head=claim_head, chow_head=chow_head, **size)
+    if model_type in ("equalviews", "careful"):
+        return MODELS[model_type](num_planes, value_head=value_head, claim_head=claim_head, chow_head=chow_head, **size)
     if claim_head or chow_head:
-        raise ValueError(f'only "suitgrid" and "equalviews" can have a claim head, not "{model_type}"')
+        raise ValueError(f'only "suitgrid", "equalviews" and "careful" can have a claim head, not "{model_type}"')
     return MODELS[model_type](num_planes, value_head=value_head)
 
 

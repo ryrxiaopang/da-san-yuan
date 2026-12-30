@@ -206,7 +206,8 @@ def without_names(scores):
 
 
 @pytest.mark.parametrize("model_type, more, suits_equal, all_equal", [
-    ("suitgrid", {}, False, False), ("equalviews", {}, True, False), ("equalviews", {"same_honours": True}, True, True)])
+    ("suitgrid", {}, False, False), ("equalviews", {}, True, False), ("equalviews", {"same_honours": True}, True, True),
+    ("careful", {}, True, False), ("careful", {"same_honours": True}, True, True)])
 def test_which_network_answers_the_same_in_every_view(model_type, more, suits_equal, all_equal):
     """The "equalviews" network can't tell the 48 views of the suits apart, whatever its weights are, and with same_honours it can't tell
     any views apart. A "suitgrid" can."""
@@ -216,6 +217,9 @@ def test_which_network_answers_the_same_in_every_view(model_type, more, suits_eq
     network = build_model(model_type, 49, channels=16, blocks=2, value_head=True, claim_head=True, chow_head=True, **more).eval()
     if model_type == "equalviews":
         network.add_danger_head()
+    if model_type == "careful":                                # it listens to its reader a lot, and at some tables more than at others
+        torch.nn.init.constant_(network.care.bias, 5.0)
+        torch.nn.init.normal_(network.care.weight)
 
     def dangers(places=None):
         """The six danger scores for every real tile, one after another, after the network has looked at the tables."""
