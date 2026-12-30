@@ -131,7 +131,8 @@ The old Rust project lives on the `old` branch.
   shown in 48 equal ways ("views", `ml/views.py`). This network gives the same answer in all 48, because of how it is built: one set of weights
   for all suits, every filter is also used turned around, and the hand layer reads all suits and directions with the same weights. Same input grid,
   same heads (value, claim, chow), 0.84M weights instead of 1.92M. It starts by copying a trained `suitgrid`
-  network: `tools/teach_views.py --new-network`.
+  network: `tools/teach_views.py --new-network`. With `same_honours=True` the names of the winds, dragons and flowers don't matter
+  either: 2,304 equal views. Train it with half the learning rate of `suitgrid`: `--lr 1.05e-4 --claim-lr 1.05e-4` with `--epochs 1`.
 - **Comparing models:** same games, same test split, and two numbers — test
   accuracy and agreement with GreedyBot at the table. A bigger model is only kept
   if it clearly beats the simpler one on both. Always keep "save the best epoch".
@@ -272,8 +273,8 @@ One row per discard, from all 4 bots, each from that bot's own point of view.
 | `ml/train_ppo.py` | PPO self-play from the clone: same self-play as REINFORCE, but each batch is learned from in several passes, with the clip and a `--target-kl` brake. `--baseline critic` (GAE, `--gae-lambda`, default 0.95; 0.5 was used) or `deal`. `--normalize-advantage` and `--advantage-cap` scale the rewards (tried, no gain). `--short-numbers`: learn with 16-bit numbers in the body, so a round takes about half the time on a graphics card. `--skip-sure 0.99`: don't learn from answers where the network was more than 99% sure (more than half of them, with 1% of what there is to learn; only with `--kl-weight 0`). `--deals 512` with half as many rounds is faster than 256 deals. Also learns pongs and kongs if `--init` has a claim head, and chows if it has a chow head; otherwise the fixed rules in its file decide those (`--claim-lambda`, `--chow-lambda`, `--claim-lr`, `--only-claims`). Tests in `ml/test_ppo.py`. |
 | `tools/compare_baselines.py` | Measures which way of scoring discards (same deal, critic with different GAE lambdas) gives a learning direction closest to the true one. `--claims`: the same for pongs and kongs, `--chows`: for chows. Trains nothing. |
 | `tools/run_queue.py` | Runs a list of long jobs one after another, unattended: restarts crashed ones from their last save, stops unhealthy training runs. The queue file format is at the top of the script. Tests in `tools/test_run_queue.py`. |
-| `ml/views.py` | The 48 equal ways to look at a table: renames the tiles in a grid, and turns the scores back. `average_scores` = a network's average answer over several views. Tests in `ml/test_views.py`. |
-| `tools/teach_views.py` | A network plays hands, its scores averaged over 8 views are the answers, and a network learns them: itself, or with `--new-network` a fresh "equalviews" network. Tests in `tools/test_teach_views.py`. |
+| `ml/views.py` | The 2,304 equal ways to look at a table (48 for the suits, times 48 for winds, dragons and flowers): renames the tiles in a grid, and turns the scores back. `average_scores` = a network's average answer over several views. Tests in `ml/test_views.py`. |
+| `tools/teach_views.py` | A network plays hands, its scores averaged over 8 views are the answers, and a network learns them: itself, or with `--new-network` a fresh "equalviews" network. `--same-honours`: from now on the winds, dragons and flowers have equal views too. Tests in `tools/test_teach_views.py`. |
 | `ml/packed.py` | Packs the grid into 205 bytes (bits) so 100k+ hands fit on the GPU while training; unpacks it exactly. |
 | `ml/tables.py` | Plays hundreds of hands side by side in worker processes, so that a network answers many questions in one go. Used by the matches and by self-play. No PyTorch in here or in what it imports: every worker would need about 0.5 GB more memory (and reserve 1.4 GB). Tests in `ml/test_tables.py`. |
 | `tools/verify_bc.py` | Checks a clone's score is real: no test hands in training, baselines (random legal tile 10.0%, untrained 12.4%), 95% confidence interval. |
@@ -373,6 +374,7 @@ Move a trained network into the "equalviews" design (about 15 minutes), then tra
 ```bash
 python tools/teach_views.py --new-network --init runs/claims2_3.pt --critic-head runs/claims2_3_resume.pt --out runs/equal_0.pt --hands 100000 --passes 10 --lr 0.001 --workers 14
 python tools/evaluate.py --bot net:runs/equal_0.pt --vs net:runs/claims2_3.pt --deals 100000 --workers 14      # is the copy as strong?
+python tools/teach_views.py --same-honours --init runs/equal_0.pt --critic-head runs/equal_0_resume.pt --out runs/equal_0h.pt --hands 40000 --passes 6 --workers 14      # winds, dragons and flowers too
 ```
 Chow (the same steps, starting from the best network that has learned pongs and kongs):
 ```bash
@@ -420,7 +422,7 @@ take about 4 minutes and make a 2.9 GB file (850,343 discards). While training,
 - **RL / PPO:** learning from rewards (chips) instead of answers; PPO is the algorithm.
 - **Agent / environment:** the network / the engine plus the other three players.
 - **State / observation:** the full game vs. what one seat can see (the 49×34 grid).
-- **Equal views:** ways to look at a table that change nothing but the names: other names for the suits, or 9 to 1 instead of 1 to 9.
+- **Equal views:** ways to look at a table that change nothing but the names: other names for the suits, winds or dragons, or 9 to 1 instead of 1 to 9.
 - **Mask:** marks legal actions; illegal ones get probability 0.
 - **Adam:** the optimizer that adjusts weights; `lr` is its step size.
 - **Shanten:** number of tiles away from a ready hand.
