@@ -127,6 +127,11 @@ The old Rust project lives on the `old` branch.
   whole-table summary (squeeze-and-excitation) at the end of every block.
   128 channels × 6 blocks, 1.85M weights, no BatchNorm, dropout 0.1 while
   training. See PROGRESS.md for how it was found and checked.
+- **`EqualViewsNet` ("equalviews", 2026-12-31):** the three suits are worth the same, and 1 to 9 is the same as 9 to 1, so every table can be
+  shown in 48 equal ways ("views", `ml/views.py`). This network gives the same answer in all 48, because of how it is built: one set of weights
+  for all suits, every filter is also used turned around, and the hand layer reads all suits and directions with the same weights. Same input grid,
+  same heads (value, claim, chow), 0.84M weights instead of 1.92M. It starts by copying a trained `suitgrid`
+  network: `tools/teach_views.py --new-network`.
 - **Comparing models:** same games, same test split, and two numbers — test
   accuracy and agreement with GreedyBot at the table. A bigger model is only kept
   if it clearly beats the simpler one on both. Always keep "save the best epoch".
@@ -261,12 +266,14 @@ One row per discard, from all 4 bots, each from that bot's own point of view.
 | `data/collect_data.py` | 4 copies of the teacher (`--teacher greedy` or `balanced_discards`) play hands with the real engine; every discard saved as a row. |
 | `tools/make_balanced_clone.py` | Makes the clone of the balanced bot in one command: collect, train, critic, checks, matches. Skips finished steps when run again. |
 | `ml/test_encode.py` | Checks every grid line, no hidden information, and that the data file loads in `train_bc.py`. |
-| `ml/model.py` | The networks: `DiscardNet` ("mlp"), `DiscardResNet` ("resnet") and `SuitGridResNet` ("suitgrid"). `load_model(path)` loads any saved one. Training, bots and RL all import from here. |
+| `ml/model.py` | The networks: `DiscardNet` ("mlp"), `DiscardResNet` ("resnet"), `SuitGridResNet` ("suitgrid") and `EqualViewsNet` ("equalviews"). `load_model(path)` loads any saved one. Training, bots and RL all import from here. |
 | `ml/train_bc.py` | Behavioral cloning. Loads one or more data files (packed onto the GPU), splits by game or uses a separate `--test-data` file, trains `--model mlp/resnet/suitgrid`, saves the best model by test accuracy. Also `--seed` and `--shuffle-labels` (sanity check). Value head: `--value-weight` (both heads together) or `--init clone.pt --value-only` (frozen clone, critic only). |
 | `ml/train_reinforce.py` | REINFORCE self-play. `--init bc_model.pt` starts from the clone, `--init scratch` from random weights. Writes a learning-curve file (`runs/NAME.jsonl`) and, with `--check-every`, plays duplicate deals during training. Tests in `ml/test_reinforce.py`. |
 | `ml/train_ppo.py` | PPO self-play from the clone: same self-play as REINFORCE, but each batch is learned from in several passes, with the clip and a `--target-kl` brake. `--baseline critic` (GAE, `--gae-lambda`, default 0.95; 0.5 was used) or `deal`. `--normalize-advantage` and `--advantage-cap` scale the rewards (tried, no gain). `--short-numbers`: learn with 16-bit numbers in the body, so a round takes about half the time on a graphics card. `--skip-sure 0.99`: don't learn from answers where the network was more than 99% sure (more than half of them, with 1% of what there is to learn; only with `--kl-weight 0`). `--deals 512` with half as many rounds is faster than 256 deals. Also learns pongs and kongs if `--init` has a claim head, and chows if it has a chow head; otherwise the fixed rules in its file decide those (`--claim-lambda`, `--chow-lambda`, `--claim-lr`, `--only-claims`). Tests in `ml/test_ppo.py`. |
 | `tools/compare_baselines.py` | Measures which way of scoring discards (same deal, critic with different GAE lambdas) gives a learning direction closest to the true one. `--claims`: the same for pongs and kongs, `--chows`: for chows. Trains nothing. |
 | `tools/run_queue.py` | Runs a list of long jobs one after another, unattended: restarts crashed ones from their last save, stops unhealthy training runs. The queue file format is at the top of the script. Tests in `tools/test_run_queue.py`. |
+| `ml/views.py` | The 48 equal ways to look at a table: renames the tiles in a grid, and turns the scores back. `average_scores` = a network's average answer over several views. Tests in `ml/test_views.py`. |
+| `tools/teach_views.py` | A network plays hands, its scores averaged over 8 views are the answers, and a network learns them: itself, or with `--new-network` a fresh "equalviews" network. Tests in `tools/test_teach_views.py`. |
 | `ml/packed.py` | Packs the grid into 205 bytes (bits) so 100k+ hands fit on the GPU while training; unpacks it exactly. |
 | `ml/tables.py` | Plays hundreds of hands side by side in worker processes, so that a network answers many questions in one go. Used by the matches and by self-play. No PyTorch in here or in what it imports: every worker would need about 0.5 GB more memory (and reserve 1.4 GB). Tests in `ml/test_tables.py`. |
 | `tools/verify_bc.py` | Checks a clone's score is real: no test hands in training, baselines (random legal tile 10.0%, untrained 12.4%), 95% confidence interval. |
@@ -285,12 +292,13 @@ engine/   tiles.py, game.py, scoring.py, shanten.py, view.py, test_*.py
 bots/     random_bot.py, greedy_bot.py, plan_bot.py, defensive_bot.py, network_bot.py,
           test_bots.py, test_plan_bot.py, test_defensive_bot.py
 data/     collect_data.py
-ml/       encode.py, model.py, decisions.py, packed.py, tables.py, train_bc.py, train_reinforce.py, train_ppo.py,
+ml/       encode.py, model.py, views.py, decisions.py, packed.py, tables.py, train_bc.py, train_reinforce.py, train_ppo.py,
           test_encode.py, test_model.py, test_decisions.py, test_chow.py, test_tables.py, test_reinforce.py,
-          test_ppo.py
+          test_ppo.py, test_views.py
 tools/    crosscheck_old_data.py, play_bots.py, merge_data.py, verify_bc.py, analyze_bc.py,
           evaluate.py, test_evaluate.py, analyze_value.py, compare_baselines.py, run_queue.py,
-          make_balanced_clone.py, make_claim_clone.py, analyze_claims.py, test_claims.py
+          make_balanced_clone.py, make_claim_clone.py, analyze_claims.py, test_claims.py, teach_views.py,
+          test_teach_views.py
 ```
 
 ## Commands
@@ -361,6 +369,11 @@ python tools/evaluate.py --bot net:runs/claims_s0.pt --vs net:runs/claims/parent
 python tools/evaluate.py --bot net:runs/claims_s0.pt --vs net-rule:runs/claims_s0.pt --deals 10000 --workers 14      # what do its own pongs and kongs bring?
 python tools/analyze_claims.py runs/claims_s0.pt --hands 10000 --workers 14      # which pongs and kongs does it take, and do they pay?
 ```
+Move a trained network into the "equalviews" design (about 15 minutes), then train it on like any other network. `--critic-head` takes its critic along:
+```bash
+python tools/teach_views.py --new-network --init runs/claims2_3.pt --critic-head runs/claims2_3_resume.pt --out runs/equal_0.pt --hands 100000 --passes 10 --lr 0.001 --workers 14
+python tools/evaluate.py --bot net:runs/equal_0.pt --vs net:runs/claims2_3.pt --deals 100000 --workers 14      # is the copy as strong?
+```
 Chow (the same steps, starting from the best network that has learned pongs and kongs):
 ```bash
 python tools/make_claim_clone.py --chow --parent runs/claims_s0.pt runs/claims_s1.pt runs/claims_s2.pt --critic runs/balanced_clone/clone_with_critic.pt --out runs/chow --workers 14
@@ -407,6 +420,7 @@ take about 4 minutes and make a 2.9 GB file (850,343 discards). While training,
 - **RL / PPO:** learning from rewards (chips) instead of answers; PPO is the algorithm.
 - **Agent / environment:** the network / the engine plus the other three players.
 - **State / observation:** the full game vs. what one seat can see (the 49×34 grid).
+- **Equal views:** ways to look at a table that change nothing but the names: other names for the suits, or 9 to 1 instead of 1 to 9.
 - **Mask:** marks legal actions; illegal ones get probability 0.
 - **Adam:** the optimizer that adjusts weights; `lr` is its step size.
 - **Shanten:** number of tiles away from a ready hand.

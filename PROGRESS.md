@@ -78,6 +78,55 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 
 ## Log
 
+### 2026-12-31: The three suits are worth the same, and now the network knows it (branch `equal-views`)
+
+**Why.** Two hands that only differ in the name of a suit are the same problem: a hand with 123 in dots is as good as the same hand with 123 in bamboo. And
+1 to 9 is the same as 9 to 1. So every table can be looked at in 48 equal ways: 6 orders of the suits × each suit forwards or backwards (2 × 2 × 2).
+(The only exception is the very rare "pure green" hand, which only exists in bamboo.) The right answer is always the same tile, just under another name. Our
+networks don't know that. They have to learn every lesson again for each suit, and what they learned by accident in one suit is wrong in the others.
+
+**How big is the problem?** Measured with the best bot, `claims2_3`:
+- When all numbers are turned around, it throws another tile in 25% of the cases. Its favourite differs from the average of its own 48 answers in 12%.
+- *A test without any training:* the same network, but it looks at every hand in 8 of the 48 ways and averages its scores. It beats itself by **+0.105 chips
+  per hand** (+0.053 to +0.157, 100,000 deals). That is almost as much as the last 300 rounds of training brought (+0.122).
+
+Looking 8 times makes the network's part of a game 8 times slower, so this is only a test. The better way is a network that can't tell the 48 ways apart.
+
+**The new network, `EqualViewsNet` ("equalviews" in `ml/model.py`).** It looks like the old one (`suitgrid`: 128 channels, 6 blocks), with three changes:
+- All three suits go through the same weights, and only the average over the suits tells a suit what is in the other ones.
+- Every filter that slides along the numbers 1 to 9 is used twice, forwards and turned around. If a pattern counts at 2-3-4, it counts at 8-7-6 as well.
+- The last layer reads the whole hand six times (three suits × two directions) with the same weights. In the old network that layer had 1.2 million weights.
+
+So it has 838,549 weights instead of 1,915,750, and its answers are the same in all 48 ways, whatever the weights are. Playing takes about the same time as before,
+learning from a batch about 20% longer. The input grid didn't change.
+
+**Moving the best bot into the new network** (`tools/teach_views.py`, 13 minutes). `claims2_3` played 100,000 hands (5.1 million questions) and answered each question in
+8 views. A fresh network learned the averaged answers in 10 passes. On other hands it gives the same answer as the average of all 48 views in 92.5% of the
+questions. `claims2_3` itself does that in 87.7%.
+
+**Results** (100,000 deals each)
+
+| Match | Chips per hand |
+|---|---|
+| `claims2_3` that averages 8 views, against itself | +0.105 (+0.053 to +0.157) |
+| **`equal_0`** (the copy in the new network) against `claims2_3` | **+0.114** (+0.060 to +0.168) |
+
+So the copy is better than the bot it learned from, with half as many weights. **Best bot so far: `equal_0.pt`.**
+
+**The new network needs a smaller learning rate.** The first training step (`equal_1`) used the settings of the old network (`--lr 2.1e-4 --claim-lr 8.4e-4`).
+Every round moved it about three times as far (KL 0.02 instead of 0.007). After 43 rounds its pong answers suddenly jumped: it took 14% of the pongs instead of 41%.
+That bot was thrown away. The reason: one weight now takes part in many more answers. I measured how far a single learning step can move "take the pong" against "pass",
+if all weights move together: 39 points in `equal_0`, but 21 and 24 in two old networks (at temperature 8 a difference of 8 points already changes a 50% chance to 73%).
+So the next runs use half the learning rate, and the claim head no longer learns faster than the rest.
+
+**Checked**
+- A whole hand played in one view and again in another, with all moves renamed: the same moves are allowed at every step, and the same chips at the end.
+- The new network with random weights gives the same scores in all 48 views. The old network doesn't.
+- The new network can learn: from the same 300 hands it copies the best bot as well as a fresh old network does (63.3% and 63.8% same discards).
+- PPO, the matches and the chow head work with it. The tests for the network, PPO and the decisions run with both networks.
+
+**How to check:** `python -m pytest ml/test_views.py tools/test_teach_views.py ml/test_model.py ml/test_ppo.py -q`
+
 ### 2026-12-30: The games themselves take half the processor time (branch `faster-games`)
 
 **Why.** The graphics card answers the network's questions so quickly now that a training round mostly waits for the games: the rules, what a player

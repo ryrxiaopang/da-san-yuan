@@ -14,16 +14,16 @@ from ml.train_ppo import (SHORT_NUMBERS, advantages, all_log_probs, chow_questio
 from ml.train_reinforce import SelfPlay, critic_values, reinforce_step
 
 
-def small_network(claim_head=False, chow_head=False):
+def small_network(claim_head=False, chow_head=False, model_type="suitgrid"):
     torch.manual_seed(0)
-    return build_model("suitgrid", NUM_PLANES, value_head=True, claim_head=claim_head, chow_head=chow_head,
+    return build_model(model_type, NUM_PLANES, value_head=True, claim_head=claim_head, chow_head=chow_head,
                        channels=16, blocks=1).eval()
 
 
-def save_small_network(path, claim_head=False, chow_head=False, **more):
-    torch.save({"num_planes": NUM_PLANES, "model_type": "suitgrid", "size": {"channels": 16, "blocks": 1},
+def save_small_network(path, claim_head=False, chow_head=False, model_type="suitgrid", **more):
+    torch.save({"num_planes": NUM_PLANES, "model_type": model_type, "size": {"channels": 16, "blocks": 1},
                 "value_head": True, "claim_head": claim_head, "chow_head": chow_head,
-                "state_dict": small_network(claim_head, chow_head).state_dict(), **more}, path)
+                "state_dict": small_network(claim_head, chow_head, model_type).state_dict(), **more}, path)
     return str(path)
 
 
@@ -133,13 +133,14 @@ def apart(one, other, start):
     return max((gap[part] / way[part]) ** 0.5 for part in gap)
 
 
-@pytest.mark.parametrize("claim_head, chow_head, more", [(False, False, []), (True, False, []), (True, True, []),
-                                                         (True, True, ["--short-numbers"])])
-def test_resume_carries_on_exactly(tmp_path, claim_head, chow_head, more):
+@pytest.mark.parametrize("claim_head, chow_head, model_type, more", [
+    (False, False, "suitgrid", []), (True, False, "suitgrid", []), (True, True, "suitgrid", []),
+    (True, True, "suitgrid", ["--short-numbers"]), (True, True, "equalviews", ["--short-numbers"])])
+def test_resume_carries_on_exactly(tmp_path, claim_head, chow_head, model_type, more):
     """3 iterations in one go must give the same network as 2 iterations, a 'power cut', and a
     resumed run that does the 3rd. Also: the history file must list each iteration once."""
     import json
-    init = save_small_network(tmp_path / "tiny.pt", claim_head, chow_head)
+    init = save_small_network(tmp_path / "tiny.pt", claim_head, chow_head, model_type)
     common = ["--init", init, "--deals", "2", "--repeats", "2", "--workers", "0", "--resume-every", "1",
               "--baseline", "critic", "--minibatch", "64"] + more
     main(common + ["--iterations", "3", "--out", str(tmp_path / "straight.pt")])
@@ -147,7 +148,7 @@ def test_resume_carries_on_exactly(tmp_path, claim_head, chow_head, more):
     main(common + ["--iterations", "3", "--out", str(tmp_path / "cut.pt"), "--resume"])
     straight = torch.load(tmp_path / "straight.pt", map_location="cpu")["state_dict"]
     resumed = torch.load(tmp_path / "cut.pt", map_location="cpu")["state_dict"]
-    start = small_network(claim_head, chow_head).state_dict()
+    start = small_network(claim_head, chow_head, model_type).state_dict()
     # On the CPU the two are exactly equal. The GPU adds numbers up in a slightly different order from run to run, so allow
     # a small gap: 1% of the way they moved. Tried out with mistakes made on purpose: rounding-sized noise gives up to 0.6%,
     # forgetting the critic's progress 4% or more, forgetting Adam's memory, the random numbers or the next deals 27% or more.
@@ -278,19 +279,20 @@ def test_skipping_needs_training_without_a_rope(tmp_path):
         main(options + ["--kl-weight", "0.02"])
 
 
-def test_short_numbers_teach_almost_the_same_lesson(played_claims):
+@pytest.mark.parametrize("model_type", ["suitgrid", "equalviews"])
+def test_short_numbers_teach_almost_the_same_lesson(played_claims, model_type):
     """The body may calculate with 16-bit numbers. That gives nearly the same scores, and one step moves every part of the
     network in nearly the same direction."""
     rows, _ = played_claims
     advantage = torch.randn(len(rows["actions"]))
     moves, scores = [], []
     for body_type in (None, SHORT_NUMBERS):
-        model = small_network(claim_head=True)
+        model = small_network(claim_head=True, model_type=model_type)
         model.body_type = body_type
         scores.append(all_log_probs(model, rows, 1.0))
-        ppo_update(model, small_network(claim_head=True), torch.optim.SGD(model.parameters(), lr=1.0), rows, advantage,
-                   2.0, epochs=1, minibatch=10**9, kl_weight=0.0)
-        start = small_network(claim_head=True).state_dict()
+        ppo_update(model, small_network(claim_head=True, model_type=model_type), torch.optim.SGD(model.parameters(), lr=1.0),
+                   rows, advantage, 2.0, epochs=1, minibatch=10**9, kl_weight=0.0)
+        start = small_network(claim_head=True, model_type=model_type).state_dict()
         moves.append({name: weight - start[name] for name, weight in model.state_dict().items()})
     allowed = rows["masks"]
     assert scores[1].dtype == torch.float32 and 0 < (scores[0] - scores[1])[allowed].abs().max() < 0.01
