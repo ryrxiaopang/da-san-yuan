@@ -330,8 +330,43 @@ class SuitGridResNet(nn.Module):
 #   2. Every filter reads a suit twice, from 1 to 9 and from 9 to 1. So the feature maps come in two halves: the first half
 #      belongs to the one direction, the second half to the other. Turn a suit around, and the halves change places.
 #   3. Everything about the whole table is an average over the three suits and both directions.
+# With same_honours=True the names of the winds, dragons and flowers don't matter either (normal_honours below).
 TILE_LINES = 44          # lines 0-43 of the input grid have a column per tile type, or the same number everywhere (the wall)
 BONUS_COLUMNS = 12       # lines 44-48 (bonus tiles, dealer) only use the first 12 columns, and those aren't tiles
+MY_WIND_LINE = 41
+
+
+def _read_as_number(flags):
+    """Turns lists of zeros and ones into one number each: [batch, how many flags, k] -> [batch, k]. The first flags count most.
+    Two lists get the same number only if they are the same."""
+    worth = 0.5 ** torch.arange(flags.shape[1], device=flags.device, dtype=torch.float64)
+    return (flags.double() * worth[:, None]).sum(dim=1)
+
+
+def normal_honours(state):
+    """The same table, with the honours and bonus tiles in an order that doesn't depend on their names:
+        winds     my own wind first, then the wind of the next, the opposite and the previous player
+        dragons   the one I hold most of first. If I hold the same, the one that was thrown more often, and so on
+        flowers   the one that belongs to my wind first, and so on. Of the two sets, the one I have more important flowers of first
+        animals   it only matters how many a player has
+    So the network always feels as if it was sitting East. Returns the new state, and [batch, 34] the real tile at every place."""
+    batch, device = len(state), state.device
+    mine = state[:, MY_WIND_LINE, 27:31].argmax(dim=1)
+    winds = (mine[:, None] + torch.arange(4, device=device)) % 4                # [batch, 4]: whose wind is what
+    dragons = _read_as_number(state[:, :41, 31:34]).argsort(dim=1, descending=True, stable=True)
+    order = torch.cat([torch.arange(27, device=device).expand(batch, -1), 27 + winds, 31 + dragons], dim=1)
+    new = state.clone()
+    new[:, :TILE_LINES - 1] = state[:, :TILE_LINES - 1].gather(2, order[:, None].expand(-1, TILE_LINES - 1, -1))
+
+    by_wind = winds[:, None].expand(-1, 4, -1)
+    sets = [state[:, 44:48, first:first + 4].gather(2, by_wind) for first in (0, 4)]                     # [batch, 4 players, 4 flowers]
+    numbers = _read_as_number(torch.stack([flowers.flatten(1) for flowers in sets], dim=2))              # [batch, 2 sets]
+    second_first = (numbers[:, 1] > numbers[:, 0])[:, None, None]
+    new[:, 44:48, 0:4] = torch.where(second_first, sets[1], sets[0])
+    new[:, 44:48, 4:8] = torch.where(second_first, sets[0], sets[1])
+    new[:, 44:48, 8:12] = state[:, 44:48, 8:12].sort(dim=2, descending=True).values
+    new[:, 48, :4] = torch.tensor([1.0, 0.0, 0.0, 0.0], device=device)          # East deals, and I'm always East now
+    return new, order
 
 
 def turn_around(maps):
@@ -395,12 +430,17 @@ class EqualViewsNet(nn.Module):
     4. The score of a tile = what its own feature maps say + what the hand layer says about this number of this suit.
 
     The claim head and the chow head look at the same things as in "suitgrid", once for each direction, and take the average.
+
+    same_honours=True: the network sees every table with the honours in their normal order (normal_honours). So it can't tell
+    all 2,304 equal views apart, not only the 48 views of the suits. The weights are the same as without it, so a network
+    can be switched over: teach_views.py --same-honours.
     """
 
     body_type = None                                                         # see SuitGridResNet
 
-    def __init__(self, num_planes, channels=128, blocks=6, value_head=False, claim_head=False, chow_head=False):
+    def __init__(self, num_planes, channels=128, blocks=6, value_head=False, claim_head=False, chow_head=False, same_honours=False):
         super().__init__()
+        self.same_honours = same_honours
         half, self.table_lines = channels // 2, num_planes - TILE_LINES
         self.stem = BothWaysConv(TILE_LINES, channels, first_layer=True)
         self.table_in = nn.Linear(self.table_lines * BONUS_COLUMNS, half)
@@ -448,17 +488,29 @@ class EqualViewsNet(nn.Module):
     def forward(self, state, legal_mask):
         return self.forward_with_value(state, legal_mask, want_value=False)[0]
 
+    def _look(self, state):
+        """What the body knows about the table, and the place of every real tile in there (None = where it always is)."""
+        if not self.same_honours:
+            return self.body(state), None
+        state, order = normal_honours(state)
+        return self.body(state), order.argsort(dim=1)
+
     def forward_with_value(self, state, legal_mask, want_value=True):
-        maps = self.body(state)
+        maps, places = self._look(state)
         value = _value(self.value_head, about_table(maps)) if want_value else None
-        return self.discard_scores(maps)[0].masked_fill(~legal_mask, -1e9), value
+        discards = self.discard_scores(maps)[0]
+        if places is not None:
+            discards = discards.gather(1, places)
+        return discards.masked_fill(~legal_mask, -1e9), value
 
     def all_scores(self, state, allowed, tile, giver):
         """Scores for the choices of ml/decisions.py, exactly as in SuitGridResNet.all_scores."""
         if self.claim_head is None:
             raise ValueError("this network has no claim head (build it with claim_head=True)")
-        maps = self.body(state)
+        maps, places = self._look(state)
         discards, hand = self.discard_scores(maps)
+        if places is not None:
+            discards, tile = discards.gather(1, places), places.gather(1, tile[:, None])[:, 0]
         table = about_table(maps)
         # The feature maps of every tile in both directions: [batch, channels, 34]
         first, second = from_suit_grid(maps).chunk(2, dim=1)
@@ -483,7 +535,7 @@ MODELS = {"mlp": DiscardNet, "resnet": DiscardResNet, "suitgrid": SuitGridResNet
 def build_model(model_type, num_planes, dropout=0.0, value_head=False, claim_head=False, chow_head=False, **size):
     """Make a network by name: "mlp" (DiscardNet), "resnet" (DiscardResNet),
     "suitgrid" (SuitGridResNet) or "equalviews" (EqualViewsNet). dropout and table_summary= only
-    apply to "suitgrid", channels= and blocks= to the last two. value_head=True adds the critic,
+    apply to "suitgrid", same_honours= to "equalviews", channels= and blocks= to both. value_head=True adds the critic,
     claim_head=True the pong/kong head and chow_head=True the chow head (only for the last two)."""
     if model_type == "suitgrid":
         return SuitGridResNet(num_planes, dropout=dropout, value_head=value_head, claim_head=claim_head,

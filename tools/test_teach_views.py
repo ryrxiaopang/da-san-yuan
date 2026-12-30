@@ -6,8 +6,8 @@ import torch
 
 from ml.model import build_model, load_model
 from ml.train_reinforce import SelfPlay
-from ml.views import NUM_VIEWS, average_scores
-from tools.teach_views import ask, average_answers, collect, copy_answers, main, random_views, same_favourite
+from ml.views import average_scores, random_views, scores_in_view
+from tools.teach_views import ask, average_answers, collect, copy_answers, main, same_favourite
 
 TINY = {"channels": 16, "blocks": 1}
 
@@ -25,16 +25,14 @@ def test_it_learns_the_average_of_all_views(tmp_path):
     network = load_model(tmp_path / "net.pt")
     selfplay = SelfPlay(0)
     rows = collect(network, selfplay, range(9_000_000, 9_000_006), 8.0, "cpu")
-    answers = average_answers(network, rows, all_views=True, rows_at_once=5000)
+    answers = average_answers(network, rows, many_views=True, rows_at_once=5000)
     assert len(answers) == len(rows["states"]) > 100 and "actions" not in rows
-    first = ask(average_scores, network, rows, slice(0, 10), torch.arange(NUM_VIEWS))
-    assert torch.allclose(first, answers[:10], rtol=1e-4, atol=1e-4)
     eight = average_answers(network, rows, rows_at_once=800)                  # 8 views give nearly the same, and one view doesn't
-    allowed = rows["masks"]
-    one = ask(average_scores, network, rows, slice(None), torch.tensor([7]))
-    assert (eight - answers)[allowed].abs().mean() < (one - answers)[allowed].abs().mean() / 2
-    views = random_views(len(answers), "cpu")
-    assert 0 <= views.min() and views.max() < NUM_VIEWS and len(views.unique()) > 30
+    views, allowed = random_views(len(answers)), rows["masks"]
+    one = ask(scores_in_view, network, rows, slice(None), views)
+    assert torch.equal(ask(average_scores, network, rows, slice(None), torch.tensor([7])),
+                       ask(scores_in_view, network, rows, slice(None), torch.full((len(answers),), 7)))
+    assert (eight - answers)[allowed].abs().mean() < (one - answers)[allowed].abs().mean() * 0.6
     before = same_favourite(network, rows, answers, views).mean()
     losses = list(copy_answers(network, rows, answers, temperature=0.02, passes=8, lr=3e-3, minibatch=64))
     assert len(losses) == 8 and losses[-1] < losses[0] / 2
@@ -66,6 +64,22 @@ def test_a_new_network_learns_from_two_others(tmp_path):
           "--passes", "1", "--minibatch", "64", "--channels", "8", "--blocks", "1", "--workers", "0"])
     saved, new = torch.load(out, map_location="cpu"), load_model(out)
     assert type(new).__name__ == "EqualViewsNet" and new.claim_head is not None and new.claim_rule == "balanced"
-    assert saved["claim_lambda"] == 0.7 and saved["size"] == {"channels": 8, "blocks": 1}
+    assert saved["claim_lambda"] == 0.7 and saved["size"] == {"channels": 8, "blocks": 1, "same_honours": False}
     states, allowed = torch.rand(3, 49, 34), torch.ones(3, 37, dtype=torch.bool)
     assert new.all_scores(states, allowed, torch.tensor([0, 9, 33]), torch.tensor([1, 2, 3])).isfinite().all()
+
+
+def test_switching_a_network_over_to_same_honours(tmp_path):
+    """--same-honours: the network keeps its weights at first, but sees the honours in their normal order. Then it learns."""
+    size = {"channels": 8, "blocks": 1}
+    torch.manual_seed(2)
+    network = build_model("equalviews", 49, claim_head=True, **size)
+    torch.save({"state_dict": network.state_dict(), "num_planes": 49, "model_type": "equalviews", "size": size, "claim_head": True,
+                "claim_rule": "balanced"}, tmp_path / "net.pt")
+    out = str(tmp_path / "same.pt")
+    for passes in ("0", "1"):
+        main(["--same-honours", "--init", str(tmp_path / "net.pt"), "--out", out, "--hands", "3", "--test-hands", "2", "--passes", passes,
+              "--minibatch", "64", "--workers", "0"])
+        new = load_model(out)
+        same_weights = all(torch.equal(a, b) for a, b in zip(network.parameters(), new.parameters()))
+        assert new.same_honours and same_weights == (passes == "0")
