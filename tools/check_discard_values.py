@@ -3,7 +3,7 @@ Are the discard values honest? Compare them with the truth, on many real positio
 
     python tools/check_discard_values.py --bot net:runs/bppo_s0.pt --reader runs/reader.pt --positions 400 --workers 14
 
-For every deal the bot plays itself, and we stop at one random discard. There we compare:
+The bot plays against itself, and we stop at random discards. There we compare:
   estimate   what ml/discard_values.py does: the player only knows what they can see
   truth      the same playouts, but with the REAL hands of the other three players (and the unseen
              wall shuffled again each time). Only this check may look at them.
@@ -20,6 +20,7 @@ can't. But the player shouldn't be wrong in the same direction every time. So th
 """
 
 import argparse
+import itertools
 import multiprocessing
 import os
 import sys
@@ -39,34 +40,45 @@ from ml.playouts import in_chunks, input_grids, play_to_the_end  # noqa: E402
 from tools.evaluate import deal_setup, make_bot            # noqa: E402
 
 FIRST_DEAL = 800_100_000           # walls for this check: never used for training
+DEALS_EACH = 100                   # so many walls are kept free for every position (it needs 2 or 3)
+LONGEST = 100                      # no hand has this many discards
 STAGES = [("early", 76), ("middle", 51), ("late", 0)]       # by tiles left in the wall
 
 load_bot = lru_cache(lambda name: make_bot(name, None))      # every CPU core loads the networks only once
 load_reader = lru_cache(load_model)
 
 
-def random_position(bot, deal, rng):
-    """Play a deal with the bot in all seats. Returns (view, true hidden hands) of one random discard,
-    or None if the hand ends before anyone discards."""
-    positions = []
+def random_position(bot, first_deal):
+    """
+    A random discard from self-play. Returns (view, true hidden hands, random generator for the rest of the check).
 
-    def remember(game, view):
-        positions.append((view, [list(game.players[(view.seat + k) % 4].hand) for k in (1, 2, 3)]))
+    Every discard of every hand must have the same chance. So we draw a turn number BEFORE a hand is played, and if
+    the hand is over by then, we try the next deal.
 
-    play_to_the_end([Game(**deal_setup(deal))], bot, at_discard=remember)
-    return positions[rng.integers(len(positions))] if positions else None
+    The obvious way is a trap: play a hand to the end and pick one of its discards. In a hand with 20 discards each
+    of them then has a chance of 1 in 20, in a hand with 60 discards only 1 in 60, so discards from short hands are
+    picked too often. But a hand is short because somebody was strong. The real opponents then look stronger than
+    a player could know at that moment, and honest estimates look too high. (We did this until 2026-12-31. It made
+    the estimates look 0.2 to 0.3 chips too high.)
+    """
+    for deal in itertools.count(first_deal):
+        rng = np.random.default_rng(deal)
+        turn, positions = rng.integers(LONGEST), []
+
+        def remember(game, view):
+            positions.append((view, [list(game.players[(view.seat + k) % 4].hand) for k in (1, 2, 3)]))
+
+        play_to_the_end([Game(**deal_setup(deal))], bot, at_discard=remember)
+        if turn < len(positions):
+            return *positions[turn], rng
 
 
 def check_position(job):
     """Returns (tiles left in the wall, {method: chips and endings [worlds, discards, 5]}) for one position."""
-    deal, worlds, bot_name, reader_file, with_random = job
+    first_deal, worlds, bot_name, reader_file, with_random = job
     torch.set_num_threads(1)
     bot, reader = load_bot(bot_name), load_reader(reader_file)
-    rng = np.random.default_rng(deal)
-    found = random_position(bot, deal, rng)
-    if found is None:
-        return None
-    view, true_hands = found
+    view, true_hands, rng = random_position(bot, first_deal)
     grid = input_grids([view])
     scores = in_chunks(bot.model, grid, grid[:, 0] > 0)[0].tolist()
     # The bot's three favourite discards and one random other one.
@@ -155,15 +167,14 @@ def main():
     args = ap.parse_args()
 
     start, found = time.time(), []
-    jobs = [(deal, args.worlds, args.bot, args.reader, args.with_random)
-            for deal in range(args.first_deal, args.first_deal + args.positions)]
+    jobs = [(args.first_deal + number * DEALS_EACH, args.worlds, args.bot, args.reader, args.with_random)
+            for number in range(args.positions)]
     with multiprocessing.Pool(args.workers) if args.workers > 1 else nullcontext() as pool:
         for result in (pool.imap if pool else map)(check_position, jobs):
             found.append(result)
             if len(found) % 50 == 0:
                 print(f"{len(found)} of {args.positions} positions, {time.time() - start:.0f}s", flush=True)
     print(f"{args.positions} positions, {args.worlds} worlds each, {time.time() - start:.0f}s")
-    found = [f for f in found if f]
     report(found, ["estimate"] + (["random"] if args.with_random else []))
     if args.out:
         torch.save(found, args.out)
