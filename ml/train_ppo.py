@@ -49,6 +49,11 @@ happens. The change up to that point is the work of the answer alone.
     --calm-critic 0.9       a second, calm copy of the critic judges the answers. After every round its weights move a tenth of the way
                     towards the critic that learns. So the random jumps of single lessons cancel out.
 
+A calm bot. Every lesson moves the network a bit in the right direction and a bit in a random one, because of the luck in its hands. Over
+many rounds the random moves partly cancel out. --calm-network 0.97 uses that: the bot that is saved is the average of the network over the
+rounds so far, and the last 33 rounds or so count most (in every round the average keeps 97%). The network that learns goes on as
+usual. It is saved too, as NAME_last.pt.
+
 Pongs and kongs: if the starting network has a claim head (made by tools/make_claim_clone.py), it is
 also asked "pass, pong or kong?" (ml/decisions.py), and those answers are learned in exactly the
 same way as the discards: same clip, same rope, same advantages. Without a claim head pongs and kongs
@@ -489,11 +494,11 @@ def explained(values, returns):
     return (1 - F.mse_loss(values, returns) / returns.var().clamp(min=1e-6)).item()       # (0 if every hand is a draw)
 
 
-def move_towards(calm, critic, decay):
-    """The calm copy of the critic keeps this share of its own weights, and takes the rest from the critic that learns."""
+def move_towards(calm, learning, share):
+    """The calm copy of a network keeps this share of its own weights, and takes the rest from the one that learns."""
     with torch.no_grad():
-        for old, new in zip(calm.parameters(), critic.parameters()):
-            old.lerp_(new, 1 - decay)
+        for old, new in zip(calm.parameters(), learning.parameters()):
+            old.lerp_(new, 1 - share)
 
 
 def take_critic(critic, saved):
@@ -593,6 +598,9 @@ def main(argv=None):
     ap.add_argument("--play-ahead", action="store_true",
                     help="play the next hands while the network still learns from the last ones: the processor and the graphics card "
                     "work at the same time (see the top of this file)")
+    ap.add_argument("--calm-network", type=float, default=0.0, metavar="SHARE",
+                    help="save the average of the network over the rounds. In every round the average keeps at most this share: 0.97 = "
+                    "about the last 33 rounds count (see the top of this file)")
     ap.add_argument("--workers", type=int, default=1)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--check-every", type=int, default=0,
@@ -659,6 +667,7 @@ def main(argv=None):
         judge = copy.deepcopy(critic).requires_grad_(False)
         if saved_critic.get("judge") is not None:
             judge.load_state_dict(saved_critic["judge"])
+    calm = copy.deepcopy(model).requires_grad_(False) if args.calm_network else None       # the bot that is saved
     groups = [{"params": [w for name, w in model.named_parameters()
                           if w.requires_grad and name.startswith(("claim_head.", "chow_head.")) == is_claim_head],
                "lr": lr} for is_claim_head, lr in ((False, args.lr), (True, args.claim_lr or args.lr))]
@@ -671,8 +680,9 @@ def main(argv=None):
         args.chow_lambda = checkpoint.get("chow_lambda", args.claim_lambda)
     history = args.out.replace(".pt", ".jsonl")
 
-    def save(path, iteration):
-        torch.save(dict(checkpoint, state_dict=model.state_dict(), value_head=False,
+    def save(path, iteration, network=None):
+        """The bot as it is now: the calm average if there is one, or the network that is given."""
+        torch.save(dict(checkpoint, state_dict=(network or calm or model).state_dict(), value_head=False,
                         ppo={"iteration": iteration, **vars(args)}), path)
 
     def note(**record):
@@ -705,6 +715,8 @@ def main(argv=None):
         take_critic(critic, state)
         if args.calm_critic:
             judge.load_state_dict(state["judge"])
+        if args.calm_network:
+            calm.load_state_dict(state["calm"])
         optimizer.load_state_dict(state["optimizer"])
         critic_optimizer.load_state_dict(state["critic_optimizer"])
         torch.set_rng_state(state["rng"].cpu())
@@ -802,6 +814,8 @@ def main(argv=None):
             hands = play(iteration + 1, meanwhile=learning)
         play_time = time.time() - start
         whole(learning)                                        # the rest of the lesson
+        if args.calm_network:                                  # at first the plain average of all rounds so far
+            move_towards(calm, model, min(args.calm_network, (iteration - 1) / iteration))
         note(iteration=iteration, seconds=time.time() - start, **numbers)
         if iteration % 10 == 0 or iteration <= 3:
             print(f"iter {iteration:4d}  play {play_time:4.1f}s  all {time.time() - start:4.1f}s  {in_words(numbers)}", flush=True)
@@ -813,9 +827,12 @@ def main(argv=None):
                 "value_head": critic.value_head.state_dict(), "optimizer": optimizer.state_dict(),
                 "critic": critic.state_dict() if args.train_critic else None,
                 "judge": judge.state_dict() if args.calm_critic else None,
+                "calm": calm.state_dict() if args.calm_network else None,
                 "critic_optimizer": critic_optimizer.state_dict(), "rng": torch.get_rng_state(),
                 "cuda_rng": torch.cuda.get_rng_state() if device == "cuda" else None})
     save(args.out, args.iterations)
+    if args.calm_network:
+        save(args.out.replace(".pt", "_last.pt"), args.iterations, model)
     selfplay.close()
     print(f"Saved {args.out}")
 

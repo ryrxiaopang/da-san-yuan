@@ -143,7 +143,8 @@ def apart(one, other, start):
     (True, False, "equalviews", ["--short-numbers", "--train-critic", "0.5"]),
     (True, False, "equalviews", ["--short-numbers", "--train-critic", "0.5", "--critic-after", "0.5", "--critic-lambda", "0.8", "--luck", "0.25",
                                  "--every-answer", "--skip-sure", "0.99", "--kl-weight", "0"]),
-    (True, False, "equalviews", ["--train-critic", "0.5", "--critic-results", "--critic-lambda", "0.8", "--calm-critic", "0.5"])])
+    (True, False, "equalviews", ["--train-critic", "0.5", "--critic-results", "--critic-lambda", "0.8", "--calm-critic", "0.5",
+                                 "--calm-network", "0.5"])])
 def test_resume_carries_on_exactly(tmp_path, claim_head, chow_head, model_type, more):
     """3 iterations in one go must give the same network as 2 iterations, a 'power cut', and a
     resumed run that does the 3rd. Also: the history file must list each iteration once."""
@@ -633,6 +634,17 @@ def test_a_new_kind_of_value_head_takes_over_the_body(tmp_path):
     assert all(torch.equal(new.state_dict()[name], old.state_dict()[name]) for name in body)
     with pytest.raises(ValueError):
         take_critic(new, {"value_head": old.value_head.state_dict()})
+
+
+def test_the_saved_bot_is_the_average_over_the_rounds(tmp_path):
+    init = save_small_network(tmp_path / "tiny.pt", claim_head=True)
+    common = ["--init", init, "--deals", "2", "--repeats", "2", "--workers", "0", "--baseline", "critic", "--minibatch", "64",
+              "--calm-network", "0.97"]
+    for rounds in ("1", "2"):
+        main(common + ["--iterations", rounds, "--out", str(tmp_path / f"rounds{rounds}.pt")])
+    after_1, after_2, average = [load_model(tmp_path / f"{name}.pt").state_dict() for name in ("rounds1_last", "rounds2_last", "rounds2")]
+    middle = {name: (after_1[name] + after_2[name]) / 2 for name in average}
+    assert apart(middle, average, after_1) < 0.01 and max((after_1[name] - after_2[name]).abs().max() for name in after_1) > 1e-5
 
 
 def test_a_table_with_one_answer_per_row_is_the_usual_lesson(played_claims):
