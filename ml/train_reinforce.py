@@ -92,7 +92,7 @@ class SelfPlay:
         self.tables = Tables(workers)
 
     def play(self, model, deals, repeats, temperature, device, seats=None, claims=None, claim_rule="greedy",
-             surprise=0.0, chows=None, chow_rule="never", rule_every=1):
+             surprise=0.0, chows=None, chow_rule="never", rule_every=1, meanwhile=None):
         """Returns one row per answer of the network: states (packed), masks, actions, log_prob, sure, game, seat;
         and chips [deals * repeats, 4]. Game number = deal index * repeats + repeat.
         log_prob: the logarithm of how likely the network was to pick this answer. sure: how likely it was to pick its
@@ -118,7 +118,8 @@ class SelfPlay:
         (-1 for a discard). With chows="rule" that is the answer to copy: the network's own favourite if that
         is a pong or a kong, otherwise the chow rule's.
         rule_every: working out what the fixed rules would answer takes a fifth of the playing time. If nobody has
-        to copy them, some of the hands are enough: 9 = every ninth hand. In the other hands rule is always -1."""
+        to copy them, some of the hands are enough: 9 = every ninth hand. In the other hands rule is always -1.
+        meanwhile: other work to get on with while the workers play (see Tables.play)."""
         if chows and claims != "network":
             raise ValueError('chows only work with claims="network": it is one question')
         if rule_every > 1 and "rule" in (claims, chows):
@@ -173,7 +174,7 @@ class SelfPlay:
                 rows.setdefault(name, []).append(column)
             return actions.tolist()
 
-        results = self.tables.play(hands, answer)
+        results = self.tables.play(hands, answer, meanwhile=meanwhile)
         chips = torch.tensor([results[number].deltas for number in range(len(hands))], dtype=torch.float32)
         return {name: torch.cat(columns) for name, columns in rows.items()}, chips.to(device)
 

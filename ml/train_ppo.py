@@ -42,6 +42,12 @@ follow a fixed rule, as before. The log compares its answers with that rule's.
 Chows: the same again, if the starting network also has a chow head (tools/make_claim_clone.py --chow).
 Without one they follow the fixed rule in the network's file ("never", or BalancedChowBot's rule).
 
+--play-ahead saves time: the processor already plays the next hands while the graphics card still learns from the last ones. For
+that, the lesson is cut into small pieces. The functions with "yield" in them work like that: they stop there, and go on when
+somebody asks for the next piece. SelfPlay.play() asks for one whenever it has sent answers to the players. The price: the
+next hands are played by the network from before this lesson, so they are always one lesson behind. The ratio above takes that
+into account, because it compares with the network that really played.
+
 Power cuts: every --resume-every iterations the whole training state (network, critic, both
 optimizers, which deals come next, random numbers) is saved to runs/NAME_resume.pt. Run the same
 command again with --resume and it carries on from there.
@@ -72,6 +78,9 @@ SHORT_NUMBERS = torch.float16
 # The log compares the network's pongs, kongs and chows with the fixed rule's. Working out the rule's answers takes a fifth of
 # the playing time, so only every ninth hand has them. (Not every eighth: half of 14 workers would get all of those.)
 RULE_EVERY = 9
+# With --play-ahead: the graphics card learns from this many rows in one go (about 0.02 seconds). In that time it can't
+# answer the players' questions. Much smaller pieces would cost more time to start than they take.
+PIECE = 2048
 
 
 def gae(rows, values, returns, lam):
@@ -148,28 +157,55 @@ def some_rows(rows, pick):
     return {name: column[pick] for name, column in rows.items()}
 
 
-def all_log_probs(network, rows, temperature, chunk=32768):
-    """Log probability of every choice for every row, without learning."""
-    with torch.no_grad():
-        return torch.cat([
-            F.log_softmax(choice_scores(network, some_rows(rows, slice(i, i + chunk))) / temperature, dim=1)
-            for i in range(0, len(rows["actions"]), chunk)])
+def whole(steps):
+    """Runs a function that works in pieces (one with "yield" in it) to its end, and returns its result."""
+    while True:
+        try:
+            next(steps)
+        except StopIteration as end:
+            return end.value
 
 
-def ppo_update(model, clone, optimizer, rows, advantage, temperature, epochs=3, minibatch=8192,
-               clip=0.2, target_kl=0.01, kl_weight=0.02, entropy_weight=0.0, sample=32768, old=None, useful=None):
-    """Learn from one batch of hands. Returns numbers for the log. They come from a sample of the rows, spread
+def in_pieces(work, count, size):
+    """Calls work(slice) for `size` rows at a time until all `count` rows are done, with a stop (yield) after each
+    piece. Returns the results put together."""
+    done = []
+    for start in range(0, count, size):
+        done.append(work(slice(start, start + size)))
+        yield
+    return torch.cat(done)
+
+
+def log_prob_steps(network, rows, temperature, size=32768):
+    """Log probability of every choice for every row, without learning, in pieces of `size` rows."""
+    def look(part):
+        with torch.no_grad():
+            return F.log_softmax(choice_scores(network, some_rows(rows, part)) / temperature, dim=1)
+    return in_pieces(look, len(rows["actions"]), size)
+
+
+def all_log_probs(network, rows, temperature):
+    """The same in one go."""
+    return whole(log_prob_steps(network, rows, temperature))
+
+
+def ppo_steps(model, clone, optimizer, rows, advantage, temperature, epochs=3, minibatch=8192, clip=0.2, target_kl=0.01,
+              kl_weight=0.02, entropy_weight=0.0, sample=32768, old=None, useful=None, piece=None):
+    """Learn from one batch of hands, in pieces. Returns numbers for the log. They come from a sample of the rows, spread
     evenly over the batch: measuring all of them would take a fifth of the time.
     old: the logarithm of how likely each answer was when it was played. If it isn't given, it is worked out here.
-    useful: True for the rows to learn from, False for those to skip (default: learn from all)."""
+    useful: True for the rows to learn from, False for those to skip (default: learn from all).
+    piece: how many rows to learn from at most before the next stop (default: a whole minibatch). It makes no difference
+        for the lesson: the network only moves when the gradients of the whole minibatch are added up."""
     n = len(rows["actions"])
     chosen = rows["actions"][:, None]
+    look = 4 * piece if piece else 32768                      # only looking is faster than learning, so bigger pieces
     if old is None:
-        old = all_log_probs(model, rows, temperature).gather(1, chosen)[:, 0]
+        old = (yield from log_prob_steps(model, rows, temperature, look)).gather(1, chosen)[:, 0]
     some = torch.arange(0, n, max(1, n // sample), device=old.device)
     some_of = some_rows(rows, some)
-    old_all = all_log_probs(model, some_of, temperature)      # the network that played these hands
-    clone_all = all_log_probs(clone, rows if kl_weight else some_of, temperature)       # the rope needs every row
+    old_all = yield from log_prob_steps(model, some_of, temperature, look)              # before the lesson
+    clone_all = yield from log_prob_steps(clone, rows if kl_weight else some_of, temperature, look)   # the rope needs every row
     # float16 can't hold very small numbers. So the loss is made bigger for the way back, and the result smaller again.
     # If a number gets too big that way, the scaler leaves this step out and makes the loss less big from then on.
     short = getattr(model, "body_type", None) == torch.float16
@@ -180,16 +216,17 @@ def ppo_update(model, clone, optimizer, rows, advantage, temperature, epochs=3, 
             count = len(pick)
             if useful is not None:
                 pick = pick[useful[pick]]
-            log_probs = F.log_softmax(choice_scores(model, some_rows(rows, pick)) / temperature, dim=1)
-            new = log_probs.gather(1, chosen[pick])[:, 0]
-            objective = clipped_objective(new, old[pick], advantage[pick], clip).sum() / count
-            loss = -objective
-            if kl_weight:
-                loss = loss + kl_weight * (log_probs.exp() * (log_probs - clone_all[pick])).sum(1).mean()
-            if entropy_weight:
-                loss = loss + entropy_weight * (log_probs.exp() * log_probs).sum(1).mean()
             optimizer.zero_grad()
-            scaler.scale(loss).backward()
+            for part in pick.split(piece or minibatch):
+                log_probs = F.log_softmax(choice_scores(model, some_rows(rows, part)) / temperature, dim=1)
+                new = log_probs.gather(1, chosen[part])[:, 0]
+                loss = -clipped_objective(new, old[part], advantage[part], clip).sum() / count
+                if kl_weight:
+                    loss = loss + kl_weight * (log_probs.exp() * (log_probs - clone_all[part])).sum() / count
+                if entropy_weight:
+                    loss = loss + entropy_weight * (log_probs.exp() * log_probs).sum() / count
+                scaler.scale(loss).backward()
+                yield                                         # the graphics card is still busy with this: a good moment to stop
             scaler.unscale_(optimizer)
             size = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)             # size before clipping
             too_big = ~size.isfinite()
@@ -197,8 +234,8 @@ def ppo_update(model, clone, optimizer, rows, advantage, temperature, epochs=3, 
             scaler.step(optimizer)
             scaler.update()
             steps += 1
-        # How far has it moved from the network that played? Too far = stop using this batch.
-        now = all_log_probs(model, some_of, temperature)
+        # How far has the lesson moved it? Too far = stop using this batch.
+        now = yield from log_prob_steps(model, some_of, temperature, look)
         kl_old = (old_all.exp() * (old_all - now)).sum(1).mean().item()
         if kl_old > target_kl:
             break
@@ -228,6 +265,11 @@ def ppo_update(model, clone, optimizer, rows, advantage, temperature, epochs=3, 
         if chow.any():
             stats["chow"] = about(chow)
     return stats
+
+
+def ppo_update(*args, **options):
+    """The whole lesson of ppo_steps in one go."""
+    return whole(ppo_steps(*args, **options))
 
 
 def in_words(numbers):
@@ -266,19 +308,26 @@ def train_value_head(head, optimizer, summaries, returns, minibatch=8192):
         optimizer.step()
 
 
-def train_critic(critic, optimizer, rows, returns, minibatch=8192, share=1.0):
-    """One pass over the batch, or over a random share of its rows. The optimizer has the weights that learn: only the
-    value head, or the whole critic."""
+def critic_steps(critic, optimizer, rows, returns, minibatch=8192, share=1.0, piece=None):
+    """One pass over the batch, or over a random share of its rows, in pieces (as in ppo_steps). The optimizer has the
+    weights that learn: only the value head, or the whole critic."""
     scaler = torch.amp.GradScaler(returns.device.type, init_scale=4096,                   # as in ppo_update
                                   enabled=getattr(critic, "body_type", None) == torch.float16)
     order = torch.randperm(len(returns), device=returns.device)
     for pick in order[:max(1, round(share * len(order)))].split(minibatch):
-        _, value = critic.forward_with_value(unpack_states(rows["states"][pick]),
-                                             rows["masks"][pick][:, :NUM_TILE_TYPES])
         optimizer.zero_grad()
-        scaler.scale(F.mse_loss(value, returns[pick])).backward()
+        for part in pick.split(piece or minibatch):
+            _, value = critic.forward_with_value(unpack_states(rows["states"][part]),
+                                                 rows["masks"][part][:, :NUM_TILE_TYPES])
+            scaler.scale(F.mse_loss(value, returns[part], reduction="sum") / len(pick)).backward()
+            yield
         scaler.step(optimizer)
         scaler.update()
+
+
+def train_critic(*args, **options):
+    """The whole lesson of critic_steps in one go."""
+    whole(critic_steps(*args, **options))
 
 
 def explained(values, returns):
@@ -363,6 +412,9 @@ def main(argv=None):
     ap.add_argument("--short-numbers", action="store_true",
                     help="the body of the network calculates with 16-bit numbers while it learns: faster on a graphics "
                     "card. The weights, the playing and the saved network keep the normal 32-bit numbers")
+    ap.add_argument("--play-ahead", action="store_true",
+                    help="play the next hands while the network still learns from the last ones: the processor and the graphics card "
+                    "work at the same time (see the top of this file)")
     ap.add_argument("--workers", type=int, default=1)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--check-every", type=int, default=0,
@@ -400,14 +452,13 @@ def main(argv=None):
     critic = load_model(args.critic or args.init, device, value_head=True)
     if args.critic_head:
         take_critic(critic, torch.load(args.critic_head, map_location=device, weights_only=False))
-    player = model                                             # the network that plays the hands
+    # A copy of the network plays the hands. It gets the new weights before every round. The copy always has the normal 32-bit
+    # numbers: while playing, it only gets a few hundred questions at a time, and for so few the 16-bit numbers are slower.
+    player = load_model(args.init, device)
+    player.value_head = None
     if args.short_numbers:
         if not hasattr(model, "body_type"):
             ap.error("--short-numbers only works with a suitgrid network")
-        # It learns with 16-bit numbers, but a copy with the normal 32-bit numbers plays: while playing, it only gets a few
-        # hundred questions at a time, and for so few the 16-bit numbers are slower.
-        player = load_model(args.init, device)
-        player.value_head = None
         for network in (model, clone, critic):
             network.body_type = SHORT_NUMBERS
             # Store all numbers of one tile next to each other. A graphics card likes that together with 16-bit numbers.
@@ -475,50 +526,70 @@ def main(argv=None):
     else:
         open(history, "w").close()                             # start a fresh history file
     selfplay = SelfPlay(args.workers)
-    for iteration in range(first, args.iterations + 1):
-        start = time.time()
+    piece = PIECE if args.play_ahead else None                 # without --play-ahead nobody waits, so no small pieces
+
+    def play(iteration, meanwhile=None):
+        """The hands of this iteration, played by the network as it is now. meanwhile: see Tables.play. Returns (rows, chips)."""
+        nonlocal next_deal
         deals = range(next_deal, next_deal + args.deals)
         next_deal += args.deals
         # The same seats for the same iteration after a resume: the choice only depends on seed + iteration.
         seats = choose_seats(args.deals * args.repeats, [o for o in args.opponents.split(",") if o],
                              args.opponent_share, random.Random(args.seed * 1_000_003 + iteration))
-        if player is not model:
-            player.load_state_dict(model.state_dict())         # what it has learned in the last round
-        rows, chips = selfplay.play(player, deals, args.repeats, args.temperature, device, seats, claims,
-                                    model.claim_rule, chows=chows, chow_rule=model.chow_rule, rule_every=RULE_EVERY)
-        play_time = time.time() - start
+        player.load_state_dict(model.state_dict())
+        return selfplay.play(player, deals, args.repeats, args.temperature, device, seats, claims, model.claim_rule,
+                             chows=chows, chow_rule=model.chow_rule, rule_every=RULE_EVERY, meanwhile=meanwhile)
+
+    def lesson(rows, chips, numbers):
+        """Everything after the playing, in pieces: score the answers and learn from them. The numbers for the log go into `numbers`."""
         played, sure = rows.pop("log_prob"), rows.pop("sure")
         useful = sure <= args.skip_sure if args.skip_sure < 1 else None
-
         returns = chips[rows["game"], rows["seat"]] / VALUE_SCALE
-        numbers = {}                                           # for the log
         if args.baseline == "deal":
             advantage = returns - same_deal_baseline(chips, args.repeats)[rows["game"], rows["seat"]] / VALUE_SCALE
         else:
+            look = critic_values if args.train_critic else critic_summaries
+            seen = yield from in_pieces(lambda part: look(critic, some_rows(rows, part)), len(returns), 4 * piece if piece else 32768)
             if args.train_critic:
-                values = critic_values(critic, rows)
+                values = seen
             else:
-                summaries = critic_summaries(critic, rows)
                 with torch.no_grad():
-                    values = critic.value_head(summaries)[:, 0]
+                    values = critic.value_head(seen)[:, 0]
             # The critic hasn't seen these hands yet. It only learns from them after its guesses were used.
             numbers["critic_explains"] = explained(values, returns)
             advantage = advantages(rows, values, returns, args.gae_lambda, args.claim_lambda, args.chow_lambda)
+            yield
             if args.train_critic:
-                train_critic(critic, critic_optimizer, rows, returns, share=args.train_critic)
+                yield from critic_steps(critic, critic_optimizer, rows, returns, share=args.train_critic, piece=piece)
             else:
-                train_value_head(critic.value_head, critic_optimizer, summaries, returns)
+                train_value_head(critic.value_head, critic_optimizer, seen, returns)
         numbers["advantage_spread"] = advantage.std().item()
         advantage = scale_advantage(advantage, args.normalize_advantage, args.advantage_cap)
         if not args.only_critic:
-            numbers.update(ppo_update(model, clone, optimizer, rows, advantage, args.temperature, args.epochs, args.minibatch,
-                                      args.clip, args.target_kl, args.kl_weight, args.entropy_weight, old=played, useful=useful))
+            stats = yield from ppo_steps(model, clone, optimizer, rows, advantage, args.temperature, args.epochs, args.minibatch, args.clip,
+                                         args.target_kl, args.kl_weight, args.entropy_weight, old=played, useful=useful, piece=piece)
+            numbers.update(stats)
+
+    hands = None                                               # the hands for the next lesson, if they are played already
+    for iteration in range(first, args.iterations + 1):
+        start = time.time()
+        hands = hands or play(iteration)
+        numbers = {}                                           # for the log
+        learning, hands = lesson(*hands, numbers), None        # (it only starts when somebody asks for the first piece)
+        checking = args.check_every and iteration % args.check_every == 0
+        saving = args.resume_every and (iteration % args.resume_every == 0 or iteration == args.iterations)
+        # Don't play ahead before a save. Otherwise a run that is resumed would have to play these hands again, but with
+        # the network from before the lesson, and that one is gone.
+        if args.play_ahead and not checking and not saving and iteration < args.iterations:
+            hands = play(iteration + 1, meanwhile=learning)
+        play_time = time.time() - start
+        whole(learning)                                        # the rest of the lesson
         note(iteration=iteration, seconds=time.time() - start, **numbers)
         if iteration % 10 == 0 or iteration <= 3:
             print(f"iter {iteration:4d}  play {play_time:4.1f}s  all {time.time() - start:4.1f}s  {in_words(numbers)}", flush=True)
-        if args.check_every and iteration % args.check_every == 0:
+        if checking:
             check(iteration)
-        if args.resume_every and (iteration % args.resume_every == 0 or iteration == args.iterations):
+        if saving:
             save_resume(resume_path, {
                 "iteration": iteration, "next_deal": next_deal, "model": model.state_dict(),
                 "value_head": critic.value_head.state_dict(), "optimizer": optimizer.state_dict(),
