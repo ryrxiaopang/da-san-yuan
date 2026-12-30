@@ -52,7 +52,7 @@ happens. The change up to that point is the work of the answer alone.
 A calm bot. Every lesson moves the network a bit in the right direction and a bit in a random one, because of the luck in its hands. Over
 many rounds the random moves partly cancel out. --calm-network 0.97 uses that: the bot that is saved is the average of the network over the
 rounds so far, and the last 33 rounds or so count most (in every round the average keeps 97%). The network that learns goes on as
-usual. It is saved too, as NAME_last.pt.
+usual. It is saved too, as NAME_last.pt. To train on: --init NAME_last.pt --calm-start NAME.pt, so that both go on where they were.
 
 Pongs and kongs: if the starting network has a claim head (made by tools/make_claim_clone.py), it is
 also asked "pass, pong or kong?" (ml/decisions.py), and those answers are learned in exactly the
@@ -601,6 +601,8 @@ def main(argv=None):
     ap.add_argument("--calm-network", type=float, default=0.0, metavar="SHARE",
                     help="save the average of the network over the rounds. In every round the average keeps at most this share: 0.97 = "
                     "about the last 33 rounds count (see the top of this file)")
+    ap.add_argument("--calm-start", metavar="FILE", help="go on with the average of an earlier run (its NAME.pt). Then --init is the "
+                    "NAME_last.pt of that run. Default: a new average starts")
     ap.add_argument("--workers", type=int, default=1)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--check-every", type=int, default=0,
@@ -624,6 +626,8 @@ def main(argv=None):
         ap.error("--luck and --every-answer need --critic-after")
     if args.every_answer and (args.normalize_advantage or args.advantage_cap):
         ap.error("--every-answer doesn't work with --normalize-advantage or --advantage-cap")
+    if args.calm_start and not args.calm_network:
+        ap.error("--calm-start needs --calm-network")
     if args.baseline == "deal" and args.opponents:
         ap.error("--baseline deal compares plays of the same deal, which differ once bots sit in different seats")
 
@@ -668,6 +672,8 @@ def main(argv=None):
         if saved_critic.get("judge") is not None:
             judge.load_state_dict(saved_critic["judge"])
     calm = copy.deepcopy(model).requires_grad_(False) if args.calm_network else None       # the bot that is saved
+    if args.calm_start:
+        calm.load_state_dict(torch.load(args.calm_start, map_location=device)["state_dict"])
     groups = [{"params": [w for name, w in model.named_parameters()
                           if w.requires_grad and name.startswith(("claim_head.", "chow_head.")) == is_claim_head],
                "lr": lr} for is_claim_head, lr in ((False, args.lr), (True, args.claim_lr or args.lr))]
@@ -814,8 +820,8 @@ def main(argv=None):
             hands = play(iteration + 1, meanwhile=learning)
         play_time = time.time() - start
         whole(learning)                                        # the rest of the lesson
-        if args.calm_network:                                  # at first the plain average of all rounds so far
-            move_towards(calm, model, min(args.calm_network, (iteration - 1) / iteration))
+        if args.calm_network:                                  # a new average starts as the plain average of all rounds so far
+            move_towards(calm, model, args.calm_network if args.calm_start else min(args.calm_network, (iteration - 1) / iteration))
         note(iteration=iteration, seconds=time.time() - start, **numbers)
         if iteration % 10 == 0 or iteration <= 3:
             print(f"iter {iteration:4d}  play {play_time:4.1f}s  all {time.time() - start:4.1f}s  {in_words(numbers)}", flush=True)
@@ -830,9 +836,9 @@ def main(argv=None):
                 "calm": calm.state_dict() if args.calm_network else None,
                 "critic_optimizer": critic_optimizer.state_dict(), "rng": torch.get_rng_state(),
                 "cuda_rng": torch.cuda.get_rng_state() if device == "cuda" else None})
-    save(args.out, args.iterations)
     if args.calm_network:
         save(args.out.replace(".pt", "_last.pt"), args.iterations, model)
+    save(args.out, args.iterations)
     selfplay.close()
     print(f"Saved {args.out}")
 

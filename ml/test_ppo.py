@@ -646,6 +646,12 @@ def test_the_saved_bot_is_the_average_over_the_rounds(tmp_path):
     middle = {name: (after_1[name] + after_2[name]) / 2 for name in average}
     assert apart(middle, average, after_1) < 0.01 and max((after_1[name] - after_2[name]).abs().max() for name in after_1) > 1e-5
 
+    # The next run goes on with that average: one round later it still has 97% of it
+    main(common + ["--iterations", "1", "--out", str(tmp_path / "next.pt"), "--init", str(tmp_path / "rounds2_last.pt"),
+                   "--calm-start", str(tmp_path / "rounds2.pt")])
+    last, following = [load_model(tmp_path / f"{name}.pt").state_dict() for name in ("next_last", "next")]
+    assert apart({name: 0.97 * average[name] + 0.03 * last[name] for name in average}, following, after_1) < 0.01
+
 
 def test_a_table_with_one_answer_per_row_is_the_usual_lesson(played_claims):
     rows, _ = played_claims
