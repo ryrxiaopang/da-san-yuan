@@ -224,16 +224,14 @@ class Tables:
         finally:
             sys.modules["__main__"] = main_script
 
-    def play(self, hands, answer, together=1, meanwhile=None):
+    def play(self, hands, answer, together=1):
         """Play these hands. Returns {number of the hand: its HandResult}.
         hands: list of (number, setup for Game(), 4 players), numbered 0, 1, 2, ... A player is a NetSeat or the
             name of a rule-based bot.
         answer: a function that gets a batch of questions, the columns of play_hands() put together, and returns a
             list with one choice (ml/decisions.py) for each.
         together: this many hands in a row go to the same worker. (Useful if they start with the same tiles:
-            the bots remember some of their calculations.)
-        meanwhile: other work for the main process, cut into small pieces (an iterator). It gets on with one piece whenever the
-            answers have been sent, because then the workers have something to do."""
+            the bots remember some of their calculations.)"""
         for i, (conn, _) in enumerate(self.workers):
             conn.send([hand for hand in hands if hand[0] // together % len(self.workers) == i])
         playing, results = list(self.workers), {}
@@ -255,8 +253,6 @@ class Tables:
             for conn, message in asking:
                 conn.send(choices[start:start + len(message["hand"])])
                 start += len(message["hand"])
-            if meanwhile is not None:
-                next(meanwhile, None)                      # (None: nothing happens if there is no piece left)
         return results
 
     @staticmethod
