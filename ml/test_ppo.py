@@ -738,8 +738,9 @@ def test_hindsight_teaches_the_same_on_average():
             tables = {"usual": torch.zeros(n, 37).scatter_(1, rows["actions"][:, None], gae(rows, values[:n], returns, 0.5)[:, None]),
                       "hindsight": with_dangers(rows, gae(rows, values[:n], returns, 0.5, worse=worse, log_probs=log_probs), worse, log_probs)}
             for name, table in tables.items():
-                average[name][:n] += probs[0, first] * probs[1, second] * table
-                spread[name] += (probs[0, first] * probs[1, second] * table.square().sum()).item()
+                pull = table - probs[:n] * table.sum(dim=1, keepdim=True)      # what the lesson does to the scores of the answers
+                average[name][:n] += probs[0, first] * probs[1, second] * pull
+                spread[name] += (probs[0, first] * probs[1, second] * pull.square().sum()).item()
     assert torch.allclose(average["usual"], average["hindsight"], atol=1e-6) and average["usual"].abs().max() > 0.1
     assert spread["hindsight"] < spread["usual"]
 

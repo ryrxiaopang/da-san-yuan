@@ -208,7 +208,7 @@ def worse_than_expected(dangers, values):
 
 def with_dangers(rows, advantage, worse, log_probs):
     """--hindsight: a table [N, choices] with one advantage for every answer, times how likely the answer is. (Its rows are used like in
-    judge_every_answer.) The answer that was played has its usual advantage. Every tile that somebody would have won on has its price."""
+    judge_every_answer.) The answer that was played has the advantage from gae(). Every tile that somebody would have won on has its price."""
     table = torch.zeros_like(log_probs).scatter_(1, rows["actions"][:, None], advantage[:, None])
     table[:, :NUM_TILE_TYPES] += log_probs[:, :NUM_TILE_TYPES].exp() * worse
     return table
@@ -220,9 +220,9 @@ def gae(rows, values, returns, lam, after=None, luck=1.0, worse=None, log_probs=
     rows like any other: the critic also guesses the chips at that moment.)
     after: its guesses right after every answer (after_values). Then a change of the guess has two parts: what the answer did,
         and what happened until this seat's next question. The second part is mostly luck, and only a share `luck` of it counts.
-    worse, log_probs: only with --hindsight (worse_than_expected, and how likely every answer was). Then a throw on which somebody won gets 0
-        here, because with_dangers() scores the dangerous tiles. And for the answers before it, that throw counts with the average
-        danger of all tiles that the network might have thrown, instead of with the one it happened to pick."""
+    worse, log_probs: only with --hindsight (worse_than_expected, and how likely every answer was). Then it is no longer a matter of luck
+        whether a throw hits: every throw counts with the average danger of all tiles that the network might have thrown. Which of these
+        tiles are the dangerous ones, that is what with_dangers() adds."""
     # Put the discards of one seat in one game next to each other, in playing order
     # (the rows of a game were recorded in playing order, and a stable sort keeps that).
     seat_of_game = rows["game"] * 4 + rows["seat"]
@@ -237,16 +237,13 @@ def gae(rows, values, returns, lam, after=None, luck=1.0, worse=None, log_probs=
         throw = actions < NUM_TILE_TYPES
         won_on = (throw & (worse[order, actions * throw] != 0)).tolist()
         danger = (log_probs[order, :NUM_TILE_TYPES].exp() * worse[order]).sum(dim=1).tolist()
-    passed_on = 0.0                                         # what the answer before this one gets to hear about what followed
     for i in reversed(range(len(who))):
         later = i + 1 < len(who) and who[i + 1] == who[i]   # does this seat discard again later?
         coming = guess[i + 1] if later else result[i]       # if not: compare with the real chips
         middle = between[i] if after is not None and between[i] == between[i] else coming       # (nan is not equal to itself)
         change = middle - guess[i] + luck * (coming - middle)
-        if won_on[i]:
-            change = 0.0
-        advantage[i] = change + lam * passed_on if later else change
-        passed_on = advantage[i] + danger[i]
+        change = danger[i] if won_on[i] else change + danger[i]                                 # (danger is 0 without --hindsight)
+        advantage[i] = change + lam * advantage[i + 1] if later else change
     out = torch.empty_like(values)
     out[order] = torch.tensor(advantage, dtype=values.dtype, device=values.device)
     return out
