@@ -68,6 +68,35 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 
 ## Log
 
+### 2026-12-30: The network's own pongs and kongs: the first results (branch `train-pong-kong`)
+
+**The three long runs** (300 rounds each; the start is `r3_s2` with the balanced bot's fixed pong/kong rule; matches of
+100,000 deals, against the balanced bot 40,000; in brackets the margin):
+
+| Bot | Against its start | Own pongs and kongs against the fixed rule | Against 3 balanced bots | Mixed table |
+|---|---|---|---|---|
+| `claims_s0` | +0.171 (0.054) | +0.048 (0.031) | +1.270 (0.095) | +2.307 (0.102) |
+| `claims_s1` | +0.175 (0.054) | +0.049 (0.031) | +1.262 (0.094) | +2.273 (0.100) |
+| `claims_s2` | +0.161 (0.053) | +0.018 (0.029) | +1.235 (0.094) | +2.279 (0.101) |
+
+- All three beat their start. Only a small part of that comes from the network's own pongs and kongs.
+- Against the balanced bot the discard bot `r3_s2` had +0.65. Most of the jump to about +1.25 comes from the better fixed
+  rule: with the balanced bot's pong rule instead of GreedyBot's, the same network gained +0.333 in a direct match (10,000 deals).
+
+**The average of the three networks** (`claims_avg.pt`, every weight is the mean of the three) beats each of them:
++0.055, +0.041 and +0.055 (margin 0.046).
+
+**A faster recipe** (branch `faster-learning`: one pass over each batch with a higher learning rate, 512 deals a round, 16-bit
+numbers while learning, skipping answers the network was sure of). 300 rounds from the average took 25 minutes and
+gave +0.122 (margin 0.055) against it. **Best bot now: `claims2_3.pt`.** This tests the whole recipe, not its parts.
+
+**Two interruptions.** A Windows update restarted the PC on 29 December at 22:47 (2 h 20 min lost), and the PC was shut
+down on 30 December at 02:35 and was off until 23:51. No finished work was lost: training carried on from its last save.
+The queue doesn't start by itself after a restart.
+
+**Still running:** the control (the same training with the fixed rule, which shows what the own pongs and kongs really add),
+and more rounds with the faster recipe.
+
 ### 2026-12-29: Can the training learn more from the same hands? Measured: no (branch `train-pong-kong`)
 
 **Why.** Every 300 rounds of PPO bring less than the 300 before. PPO learns from one question: did the hand go better than the
