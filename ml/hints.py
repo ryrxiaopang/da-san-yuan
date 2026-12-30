@@ -26,7 +26,7 @@ from engine.shanten import shanten, useful_tiles           # noqa: E402
 from engine.tiles import counts_of                         # noqa: E402
 from engine.view import PlayerView                         # noqa: E402
 from ml.discard_values import DiscardValue                 # noqa: E402
-from ml.model import HINTS, MAX_TAI, VALUE_SCALE, HintNet  # noqa: E402
+from ml.model import HINT_NETS, HINTS, MAX_TAI, VALUE_SCALE  # noqa: E402
 from ml.playouts import in_chunks, input_grids             # noqa: E402
 
 TILE_LINES = 43                    # lines 0-42 of the input grid are about tiles, the others about the wall, bonus and dealer
@@ -48,15 +48,18 @@ SWAPS = suit_swaps()
 def load_hint_net(path, device="cpu"):
     """Load a network saved by ml/train_hints.py, ready to use."""
     saved = torch.load(path, map_location=device)
-    hint_net = HintNet(saved["num_planes"], **saved["size"])
+    hint_net = HINT_NETS[saved.get("model_type", "suitgrid")](saved["num_planes"], **saved["size"])
     hint_net.load_state_dict(saved["state_dict"])
     hint_net.margins = saved.get("margins")                # None until tools/check_hints.py has measured them
     return hint_net.to(device).eval()
 
 
 def ask(hint_net, states):
-    """What the network says about these grids: [n, 49, 34] -> [n, 10, 34]. It is asked about all 12 versions of every hand (see
-    suit_swaps). The right answer is the same for all of them, so the average is closer to it than a single answer."""
+    """What the network says about these grids: [n, 49, 34] -> [n, 10, 34]. HintNet is asked about all 12 versions of every hand (see
+    suit_swaps). The right answer is the same for all of them, so the average is closer to it than a single answer. EqualHintNet gives
+    the same answer for all of them anyway, so there one look is enough."""
+    if hint_net.one_look:
+        return in_chunks(hint_net, states).float()
     total = 0
     for way in SWAPS:
         version = states.clone()

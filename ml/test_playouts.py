@@ -13,27 +13,41 @@ from ml.playouts import favourite_tile, in_chunks, input_grids, play_to_the_end
 from ml.test_encode import views_from_a_hand
 
 
-def small_bot(folder, claims="greedy", seed=0):
-    """A NetworkBot with a tiny untrained network. claims: who decides its pongs and kongs? "network" or a rule."""
+def small_bot(folder, claims="greedy", seed=0, chows="never", model_type="suitgrid"):
+    """A NetworkBot with a tiny untrained network. Who decides its pongs and kongs (claims), and who its chows? "network" or
+    a rule."""
     torch.manual_seed(seed)
     size, file = {"channels": 16, "blocks": 1}, str(folder / "small.pt")
-    network = build_model("suitgrid", NUM_PLANES, claim_head=claims == "network", **size)
-    torch.save({"state_dict": network.state_dict(), "num_planes": NUM_PLANES, "model_type": "suitgrid", "size": size,
-                "claim_head": claims == "network"}, file)
-    return NetworkBot(file, claims=claims)
+    heads = {"claim_head": claims == "network", "chow_head": chows == "network"}
+    network = build_model(model_type, NUM_PLANES, **heads, **size)
+    torch.save({"state_dict": network.state_dict(), "num_planes": NUM_PLANES, "model_type": model_type, "size": size, **heads}, file)
+    return NetworkBot(file, claims=claims, chows=chows)
 
 
-@pytest.mark.parametrize("claims, seed, expected", [
-    ("network", 1, {"pong", "no kong"}),                   # an untrained network that never wants a kong
-    ("network", 6, {"pong", "exposed_kong", "concealed_kong", "added_kong"}),          # and one that likes them
-    ("greedy", 0, {"pong", "concealed_kong", "added_kong"}),
-    ("balanced", 0, {"pong", "concealed_kong", "added_kong"}),
+KONGS = {"exposed_kong", "concealed_kong", "added_kong"}
+
+
+@pytest.mark.parametrize("model_type, claims, chows, seed, expected", [
+    ("suitgrid", "network", "never", 1, {"pong", "no kong"}),          # an untrained network that never wants a kong
+    ("suitgrid", "network", "never", 6, {"pong"} | KONGS),             # and one that likes them
+    ("suitgrid", "greedy", "never", 0, {"pong", "concealed_kong", "added_kong"}),
+    ("suitgrid", "balanced", "never", 0, {"pong", "concealed_kong", "added_kong"}),
+    ("suitgrid", "network", "network", 6, {"pong", "chow"}),           # it decides everything itself
+    ("suitgrid", "network", "balanced", 1, {"pong", "chow"}),          # its own pongs and kongs, but the chows of a fixed rule
+    ("suitgrid", "balanced", "balanced", 0, {"pong", "chow"}),
+    ("equalviews", "network", "never", 0, {"pong", "concealed_kong", "added_kong"}),
+    ("equalviews", "network", "network", 11, {"pong", "exposed_kong", "added_kong", "chow"}),
 ])
-def test_playouts_go_like_hands_of_the_bot(tmp_path, monkeypatch, claims, seed, expected):
+def test_playouts_go_like_hands_of_the_bot(tmp_path, monkeypatch, model_type, claims, chows, seed, expected):
     """The same deals, once played side by side and once by 4 NetworkBots at an ordinary table: the whole
     table must see exactly the same things happen, up to the last tile."""
     monkeypatch.setattr(playouts, "likes_short_numbers", lambda: False)           # calculate just like NetworkBot
-    bot = small_bot(tmp_path, claims, seed)
+    bot = small_bot(tmp_path, claims, seed, chows, model_type)
+    if model_type == "equalviews":
+        # For this network two tiles can be exactly equally good (1m and 9m, if I hold no other characters). Then only rounding
+        # decides, and that is different for one table and for many. So give it a tiny preference for low tiles.
+        scores = bot.model.all_scores
+        bot.model.all_scores = lambda states, allowed, *more: scores(states, allowed, *more) - 0.001 * torch.arange(allowed.shape[1])
     side_by_side, seen = [Game(seed=deal, dealer=deal % 4) for deal in range(25)], []
     play_to_the_end(side_by_side, bot, at_discard=lambda game, view: seen.append((id(game), view.wall_left, view.hand)))
     happened, at_discard = set(), []
@@ -66,8 +80,12 @@ def test_input_grids_are_the_same_as_from_encode():
     assert torch.equal(input_grids(views), torch.stack([encode(view)[0] for view in views]).float())
 
 
-def test_chunks_and_short_numbers_change_almost_nothing(tmp_path):
-    network = small_bot(tmp_path).model
+@pytest.mark.parametrize("model_type", ["suitgrid", "equalviews"])
+def test_chunks_and_short_numbers_change_almost_nothing(tmp_path, monkeypatch, model_type):
+    monkeypatch.setattr(playouts, "likes_short_numbers", lambda: True)
+    network, numbers = small_bot(tmp_path, model_type=model_type).model, []
+    network.blocks[0].register_forward_hook(lambda block, given, out: numbers.append(out.dtype))
     states = input_grids([view for _, view in views_from_a_hand()])
     masks = states[:, 0] > 0
     assert torch.allclose(in_chunks(network, states, masks, chunk=3)[masks].float(), network(states, masks)[masks], atol=0.02)
+    assert set(numbers[:-1]) == {torch.bfloat16} and numbers[-1] == torch.float32       # the short numbers are really used

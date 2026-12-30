@@ -38,7 +38,7 @@ from ml.decisions import questions                         # noqa: E402
 from ml.discard_values import DEALT_IN, NOBODY, PAID, WON, what_happened  # noqa: E402
 from ml.encode import NUM_PLANES, encode_bytes             # noqa: E402
 from ml.hints import SWAPS, TILE_LINES                     # noqa: E402
-from ml.model import HINTS, MAX_TAI, VALUE_SCALE, HintNet  # noqa: E402
+from ml.model import HINT_NETS, HINTS, MAX_TAI, VALUE_SCALE, EqualViewsNet  # noqa: E402
 from ml.packed import NUM_BYTES, unpack_states             # noqa: E402
 from ml.playouts import favourite_choices, likes_short_numbers, play_to_the_end  # noqa: E402
 from ml.train_reader import load_if_same, save_safely      # noqa: E402
@@ -193,16 +193,24 @@ def loss_of(numbers, answers, in_hand, shared_weight=SHARED_WEIGHT):
 
 
 def new_hint_net(bot, dropout):
-    """Start with what the bot already knows about hands: only the last layers are new. They start at 0."""
-    size = {"channels": bot.model.stem.out_channels, "blocks": len(bot.model.blocks)}
-    hint_net = HintNet(NUM_PLANES, dropout=dropout, **size)
-    last_layers = ("tile_head.", "global_head.5.")
-    hint_net.load_state_dict({**hint_net.state_dict(), **{name: weight for name, weight in bot.model.state_dict().items()
-                              if name in hint_net.state_dict() and not name.startswith(last_layers)}})
-    for layer in (hint_net.tile_head, hint_net.global_head[-1]):
-        torch.nn.init.zeros_(layer.weight)
-        torch.nn.init.zeros_(layer.bias)
-    return hint_net, size
+    """Start with what the bot already knows about hands: only the last layers are new. They start at 0. The hint network is of the
+    same type as the bot. Returns the network, its type and its size."""
+    model = bot.model
+    if isinstance(model, EqualViewsNet):                       # (this type has no dropout)
+        kind, size, last_layers = "equalviews", {"channels": model.honour_tile.in_features}, ["suit_tile", "honour_tile", "suit_out", "honour_out"]
+        more = {}
+    else:
+        kind, size, last_layers = "suitgrid", {"channels": model.stem.out_channels}, ["tile_head", "global_head.5"]
+        more = {"dropout": dropout}
+    size["blocks"] = len(model.blocks)
+    hint_net = HINT_NETS[kind](NUM_PLANES, **size, **more)
+    known = {name: weight for name, weight in model.state_dict().items()
+             if name in hint_net.state_dict() and name.rpartition(".")[0] not in last_layers}
+    hint_net.load_state_dict({**hint_net.state_dict(), **known})
+    for name in last_layers:
+        torch.nn.init.zeros_(hint_net.get_submodule(name).weight)
+        torch.nn.init.zeros_(hint_net.get_submodule(name).bias)
+    return hint_net, kind, size
 
 
 def better_answers(hint_net, data, answers, lam, device, chunk=4096):
@@ -273,6 +281,7 @@ def check(hint_net, data, device, shared_weight=SHARED_WEIGHT, chunk=1024):
 def main(command=None):
     ap = argparse.ArgumentParser(description="Train the hint network (see the top of this file)")
     ap.add_argument("--bot", default="net:runs/claims_s0.pt", help="the bot that plays all hands, with the names of tools/evaluate.py")
+    ap.add_argument("--start", help="start with the body of this bot instead (same names). The hint network gets the same type")
     ap.add_argument("--hands", type=int, default=100_000, help="hands of self-play to learn from (about 4 positions each)")
     ap.add_argument("--test-hands", type=int, default=2000, help="extra hands, only for checking")
     ap.add_argument("--keep", type=float, default=0.05, help="share of the discards at which we stop and try everything")
@@ -318,7 +327,7 @@ def one_tile(tiles, answers):
 def train(args, data, test):
     """Step 2: learn from the positions in `data`, and keep the pass that does best on the ones in `test`."""
     torch.manual_seed(args.seed)
-    hint_net, size = new_hint_net(make_bot(args.bot, None), args.dropout)
+    hint_net, kind, size = new_hint_net(make_bot(args.start or args.bot, None), args.dropout)
     hint_net.to(args.device)
     optimizer = torch.optim.AdamW(hint_net.parameters(), lr=args.lr, weight_decay=0.01)
     steps = args.passes * (len(data[0]) // args.batch)
@@ -340,7 +349,7 @@ def train(args, data, test):
             batch = [torch.cat(columns).to(args.device) for columns in ((positions[picked], next_seen[some]),
                                                                         (answers[picked], more_answers), (in_hand[picked], more_tiles))]
             batch[0] = unpack_states(batch[0])
-            if args.swap_suits:
+            if args.swap_suits and not hint_net.one_look:              # (that one can't tell the versions apart anyway)
                 batch = swap_suits(*batch)
             loss = loss_of(hint_net(batch[0]), batch[1], batch[2], args.shared_weight)
             optimizer.zero_grad()
@@ -356,7 +365,7 @@ def train(args, data, test):
               f"({time.time() - start:.0f}s)", flush=True)
         if best is None or found["loss"] < best:             # keep the pass that does best on new hands
             best = found["loss"]
-            save_safely({"state_dict": hint_net.state_dict(), "num_planes": NUM_PLANES, "size": size, "hints": HINTS,
+            save_safely({"state_dict": hint_net.state_dict(), "num_planes": NUM_PLANES, "model_type": kind, "size": size, "hints": HINTS,
                          "bot": args.bot, "check": found}, args.out)
     print(f"Saved {args.out}")
 

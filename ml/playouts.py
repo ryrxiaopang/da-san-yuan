@@ -9,8 +9,8 @@ A network needs about as long for one question as for a hundred, so all hands go
 the network answers the questions of all hands at once.
 
 Everybody plays exactly like NetworkBot does at the table (ml/test_playouts.py checks it): the network
-answers the questions of ml/decisions.py. That is always "which tile do you throw?", and also "pass, pong or
-kong?" if the bot decides those itself. If not, a fixed rule does (bot.claim_rule).
+answers the questions of ml/decisions.py. That is always "which tile do you throw?", and also "pass, pong,
+kong or chow?" if the bot decides those itself. If not, fixed rules do (bot.rules).
 
 ml/tables.py does the same for matches and training. But it deals new hands and only gives back the chips.
 Here the hands have already started, and afterwards we want to see what happened in them.
@@ -20,8 +20,9 @@ from functools import lru_cache
 
 import torch
 
+from engine.game import PASS
 from engine.view import view_for
-from ml.decisions import fixed_move, move, questions, rule_choice
+from ml.decisions import PASS_CHOICE, fixed_move, move, questions, rule_choice
 from ml.encode import encode_bytes
 from ml.packed import unpack_states
 
@@ -31,15 +32,19 @@ def next_question(game, bot):
     it), or None if the hand is over."""
     while not game.is_over():
         seat = game.to_act()
-        view = view_for(game, seat)
-        action = fixed_move(view)                                       # a win, or nothing to decide
-        todo = questions(view) if action is None else []
-        while action is None and todo[0].is_claim() and bot.claim_rule is not None:       # a fixed rule decides it
-            action = move(view, todo[0], rule_choice(bot.claim_rule, view, todo[0]))
+        legal = game.legal_actions(seat)
+        if legal[0].kind == "chow" and not bot.may_chow:                # nothing but a chow is possible: no need to look
+            game.apply(seat, PASS, legal)
+            continue
+        view = view_for(game, seat, legal)
+        action = fixed_move(view, bot.may_chow)                         # a win, or nothing to decide
+        todo = questions(view, bot.may_chow) if action is None else []
+        while action is None and todo[0].is_claim() and bot.claims != "network":          # fixed rules decide it
+            action = move(view, todo[0], rule_choice(bot.rules, view, todo[0]))
             todo = todo[1:]
         if action is None:
             return view, todo
-        game.apply(seat, action)
+        game.apply(seat, action, legal)
     return None
 
 
@@ -51,13 +56,15 @@ def play_to_the_end(games, bot, at_discard=None):
         choices = favourite_choices(bot, [(view, todo[0]) for _, view, todo in waiting])
         hands, waiting = waiting, []
         for (game, view, todo), choice in zip(hands, choices):
+            if choice == PASS_CHOICE and todo[0].can_chow() and bot.chows != "network":
+                choice = rule_choice(bot.rules, view, todo[0])          # its own pongs and kongs, but a fixed chow rule
             action = move(view, todo[0], choice)
             if action is None:                                          # "no kong": on to this player's next question
                 waiting.append((game, view, todo[1:]))
                 continue
             if at_discard and action.kind == "discard":
                 at_discard(game, view)
-            game.apply(view.seat, action)
+            game.apply(view.seat, action, view.legal)
             if found := next_question(game, bot):
                 waiting.append((game, *found))
 

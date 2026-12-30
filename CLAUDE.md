@@ -80,6 +80,9 @@ from `r3_s2` with a copy of the balanced bot's rule beat their start by +0.16 to
 that is the better rule and better discards; the own pongs and kongs beat a control run with the fixed rule by +0.08. The
 average of the three networks is better than each of them, and 300 more rounds with the faster recipe (branch `faster-learning`) gave another
 +0.12. **Best bot: `claims2_3.pt`.** Details in PROGRESS.md.
+Chow (2026-12-28, step 4): the code is ready and tested too. Its training waits until the pong/kong bots have been
+checked, because it starts from the best of them. The fixed chow rule was checked on 204,000 questions played out both ways: it
+is right, and hard to beat. The network copies it badly from few hands, so `--chow` learns from 287,000.
 Explaining discards (2026-12-28, for the learning platform): `tools/explain_discards.py` gives every possible discard a
 value in chips, with a margin of error and the reason. Checked against the real hidden hands on 2,000 positions with two bots: the gaps
 between discards have the right size (slope 1.01 ± 0.09 and 0.99 ± 0.13), the values are right on average (+0.10 ± 0.21 chips off, both
@@ -101,9 +104,16 @@ The old Rust project lives on the `old` branch.
   all). Every pong/kong moment is one question about one tile: "pass, pong or kong?" (`ml/decisions.py`; choices
   34, 35, 36 after the 34 tiles). Kongs on my own turn are asked first, one tile at a time, then the discard. The
   tile and who gives it go straight into the claim head, so **the 49-line input grid didn't change**. Win (always)
-  and chow (never) are still fixed. The claim head first copies a fixed rule (`tools/make_claim_clone.py`: discards
+  is still fixed. The claim head first copies a fixed rule (`tools/make_claim_clone.py`: discards
   stay exactly the parent's), then PPO trains discards and claims together. A network file without a claim head
   plays with a fixed rule, exactly as before.
+- **Chow: a chow head next to the claim head** (`chow_head=True`, needs a claim head, +39k weights: 1.96M, or 1.99M
+  with the critic). A chow is one more answer to the same question, so pong and chow of one tile are weighed against each
+  other. Choices 37, 38, 39 = the offered tile is the lowest, middle, highest of the run. The head judges one run at a
+  time, from what the body knows about its three tiles. Its score means "how much better than passing", so adding it
+  changes no discard, pong or kong. It is trained like the claim head (`tools/make_claim_clone.py --chow`, then PPO on
+  everything). A network file without a chow head never chows, unless the file says `chow_rule: balanced`: then
+  `BalancedChowBot`'s rule decides whenever the network passes, at the table and in training.
 - **"Greedy"** = picks the discard that keeps the hand closest to winning
   (lowest shanten), no lookahead, no defence, ignores tai.
 - **Model:** start with a simple MLP (`DiscardNet`). Switch to a 1-D/2-D
@@ -125,6 +135,12 @@ The old Rust project lives on the `old` branch.
   whole-table summary (squeeze-and-excitation) at the end of every block.
   128 channels × 6 blocks, 1.85M weights, no BatchNorm, dropout 0.1 while
   training. See PROGRESS.md for how it was found and checked.
+- **`EqualViewsNet` ("equalviews", 2026-12-31):** the three suits are worth the same, and 1 to 9 is the same as 9 to 1, so every table can be
+  shown in 48 equal ways ("views", `ml/views.py`). This network gives the same answer in all 48, because of how it is built: one set of weights
+  for all suits, every filter is also used turned around, and the hand layer reads all suits and directions with the same weights. Same input grid,
+  same heads (value, claim, chow), 0.84M weights instead of 1.92M. It starts by copying a trained `suitgrid`
+  network: `tools/teach_views.py --new-network`. With `same_honours=True` the names of the winds, dragons and flowers don't matter
+  either: 2,304 equal views. Train it with half the learning rate of `suitgrid`: `--lr 1.05e-4 --claim-lr 1.05e-4` with `--epochs 1`.
 - **Comparing models:** same games, same test split, and two numbers — test
   accuracy and agreement with GreedyBot at the table. A bigger model is only kept
   if it clearly beats the simpler one on both. Always keep "save the best epoch".
@@ -165,7 +181,8 @@ The old Rust project lives on the `old` branch.
     prevailing wind) or it lowers shanten. Never chow.
   - Always declare own kongs (concealed, or adding to own pong).
 
-- **Opponent bots (playstyles):** rule-based, never trained, only use `PlayerView`, never chow.
+- **Opponent bots (playstyles):** rule-based, never trained, only use `PlayerView`, never chow (except
+  `balanced_chow`).
   - `balanced` / `hightai` (`PlanBot`): value of a plan = tai (max 5) − `step_cost` × steps away;
     `step_cost` 2.0 / 0.7. Discard, pong and kong all follow the best value. `hightai` passes on
     wins under 3 tai while more than 50 tiles are left.
@@ -173,6 +190,9 @@ The old Rust project lives on the `old` branch.
     (measured `RISK` table).
   - `balanced_discards`: balanced discards with GreedyBot's rules for everything else. The teacher for
     the balanced clone, because our networks also only decide discards.
+  - `balanced_chow`: balanced, plus chows that make the hand worth at least 1.5 more: a full step closer without
+    losing a tai. That is the chow rule the network starts from. Beats `balanced` by +0.33 ± 0.12 chips per hand (4,000
+    practice deals), so it is our strongest rule-based bot.
   - Tune them on walls from 7,000,000, never on the evaluation walls (5,000,000 up).
 
 - **What a discard is worth (Dec 2026, `ml/discard_values.py`):** playouts, not a new network output.
@@ -191,8 +211,8 @@ The old Rust project lives on the `old` branch.
   - **Pick test positions before you know how the hand ends:** draw a turn number first, then play. Playing a hand and picking one of its
     discards gives short hands too much weight, and those are the hands in which somebody was strong. That mistake made honest values look
     0.2 to 0.3 chips too high (2026-12-31).
-  - All of this plays hands with `ml/playouts.py`, which must play exactly like `NetworkBot`: it asks the network about pongs and
-    kongs too if the bot decides those itself. **When the bot learns to decide more (chow), change it there too.** Its test compares the two.
+  - All of this plays hands with `ml/playouts.py`, which must play exactly like `NetworkBot`: it asks the network about pongs,
+    kongs and chows too if the bot decides those itself. **When the bot learns to decide more, change it there too.** Its test compares the two.
   - **Quick version for a hint button (`ml/hints.py`, small trial only):** a "hint network" learns from hands in which every discard was played out with
     the real hidden tiles, and answers at once. Less exact, and no better than the bot at choosing. So a hint names the bot's own choice as the best one,
     unless another discard is clearly better.
@@ -271,22 +291,22 @@ One row per discard, from all 4 bots, each from that bot's own point of view.
 | `engine/test_*.py`, `bots/test_bots.py` | Tests. Run before every commit. |
 | `bots/random_bot.py` | `RandomBot`: wins when it can, otherwise random legal moves. Lowest benchmark. |
 | `bots/greedy_bot.py` | `GreedyBot`: the teacher, rules under "GreedyBot details" above. |
-| `bots/plan_bot.py` | `BalancedBot` and `HighTaiBot`: weigh tai against speed. Tests in `bots/test_plan_bot.py`. |
+| `bots/plan_bot.py` | `BalancedBot` and `HighTaiBot`: weigh tai against speed. `BalancedChowBot` also chows. Tests in `bots/test_plan_bot.py`. |
 | `bots/defensive_bot.py` | `DefensiveBot`: stops throwing risky tiles when someone looks close to winning. Tests in `bots/test_defensive_bot.py`. |
 | `tools/play_bots.py` | Bots play each other; prints points per hand, wins, deal-ins, tai. |
 | `tools/analyze_value.py` | How well a value head predicts chips, early/middle/late in the hand, with a 95% CI (whole hands re-drawn). |
-| `tools/evaluate.py` | Duplicate evaluation: tested bot vs 3 baseline bots on the same deals, seats rotated. Chips per hand with a 95% CI. `--vs a,b,c` plays a mixed table. `net-rule:FILE` = that network with the fixed pong/kong rule it started from. The networks run on the graphics card if there is one (`--device`). Tests in `tools/test_evaluate.py` and `ml/test_tables.py`. |
+| `tools/evaluate.py` | Duplicate evaluation: tested bot vs 3 baseline bots on the same deals, seats rotated. Chips per hand with a 95% CI. `--vs a,b,c` plays a mixed table. `net-rule:FILE` = that network with the fixed rules it started from, `net-nochow:FILE` = the same network without its chows. The networks run on the graphics card if there is one (`--device`). Tests in `tools/test_evaluate.py` and `ml/test_tables.py`. |
 | `tools/merge_data.py` | Combine data files (renumbers game_id so the split by game stays honest). |
 | `tools/crosscheck_old_data.py` | One-off check that the engine (and shanten, with `--shanten`) matches the old Rust engine on its recorded games. |
 | `ml/encode.py` | `encode(view)`: the 49 × 34 input grid and the legal-discard mask. `encode_bytes(view)`: the same grid packed into 205 bytes, faster and without PyTorch. |
 | `data/collect_data.py` | 4 copies of the teacher (`--teacher greedy` or `balanced_discards`) play hands with the real engine; every discard saved as a row. |
 | `tools/make_balanced_clone.py` | Makes the clone of the balanced bot in one command: collect, train, critic, checks, matches. Skips finished steps when run again. |
 | `ml/test_encode.py` | Checks every grid line, no hidden information, and that the data file loads in `train_bc.py`. |
-| `ml/model.py` | The networks: `DiscardNet` ("mlp"), `DiscardResNet` ("resnet") and `SuitGridResNet` ("suitgrid"). `load_model(path)` loads any saved one. Training, bots and RL all import from here. |
+| `ml/model.py` | The networks: `DiscardNet` ("mlp"), `DiscardResNet` ("resnet"), `SuitGridResNet` ("suitgrid") and `EqualViewsNet` ("equalviews"). `load_model(path)` loads any saved one. Training, bots and RL all import from here. |
 | `ml/train_bc.py` | Behavioral cloning. Loads one or more data files (packed onto the GPU), splits by game or uses a separate `--test-data` file, trains `--model mlp/resnet/suitgrid`, saves the best model by test accuracy. Also `--seed` and `--shuffle-labels` (sanity check). Value head: `--value-weight` (both heads together) or `--init clone.pt --value-only` (frozen clone, critic only). |
 | `ml/train_reinforce.py` | REINFORCE self-play. `--init bc_model.pt` starts from the clone, `--init scratch` from random weights. Writes a learning-curve file (`runs/NAME.jsonl`) and, with `--check-every`, plays duplicate deals during training. Tests in `ml/test_reinforce.py`. |
-| `ml/train_ppo.py` | PPO self-play from the clone: same self-play as REINFORCE, but each batch is learned from in several passes, with the clip and a `--target-kl` brake. `--baseline critic` (GAE, `--gae-lambda`, default 0.95; 0.5 was used) or `deal`. `--normalize-advantage` and `--advantage-cap` scale the rewards (tried, no gain). Also learns pongs and kongs if `--init` has a claim head (`--claim-lambda`, `--claim-lr`, `--only-claims`). Tests in `ml/test_ppo.py`. |
-| `ml/playouts.py` | Plays many hands that have already started to the end, side by side, with one `NetworkBot` in all 4 seats (its discards, and its pongs and kongs if it decides those). The hand reader and the discard values all play through this file, so it is the one place to change when the bot learns to decide more. Tests in `ml/test_playouts.py`. |
+| `ml/train_ppo.py` | PPO self-play from the clone: same self-play as REINFORCE, but each batch is learned from in several passes, with the clip and a `--target-kl` brake. `--baseline critic` (GAE, `--gae-lambda`, default 0.95; 0.5 was used) or `deal`. `--normalize-advantage` and `--advantage-cap` scale the rewards (tried, no gain). `--short-numbers`: learn with 16-bit numbers in the body, so a round takes about half the time on a graphics card. `--skip-sure 0.99`: don't learn from answers where the network was more than 99% sure (more than half of them, with 1% of what there is to learn; only with `--kl-weight 0`). `--deals 512` with half as many rounds is faster than 256 deals. Also learns pongs and kongs if `--init` has a claim head, and chows if it has a chow head; otherwise the fixed rules in its file decide those (`--claim-lambda`, `--chow-lambda`, `--claim-lr`, `--only-claims`). Tests in `ml/test_ppo.py`. |
+| `ml/playouts.py` | Plays many hands that have already started to the end, side by side, with one `NetworkBot` in all 4 seats (its discards, and its pongs, kongs and chows if it decides those). The hand reader and the discard values all play through this file, so it is the one place to change when the bot learns to decide more. Tests in `ml/test_playouts.py`. |
 | `ml/discard_values.py` | What every discard is worth in chips, with a margin of error and where the chips come from (won / dealt in / others' self-draws). Tests in `ml/test_discard_values.py`. |
 | `ml/read_hands.py` | The hand reader at work: guesses the three hidden hands, one tile at a time, from a `PlayerView`. Tests in `ml/test_read_hands.py`. |
 | `ml/train_reader.py` | Trains the hand reader on self-play of a bot. Can be stopped and started again. |
@@ -296,17 +316,19 @@ One row per discard, from all 4 bots, each from that bot's own point of view.
 | `ml/hints.py` | Quick chip values from one look at the table, for a hint button: `quick_values(view, hint_net)`. The same kind of list as `ml/discard_values.py`, but less exact. Tests in `ml/test_hints.py`. |
 | `ml/train_hints.py` | Trains the hint network: throws every discard, plays on with the real hidden tiles, and lets the network learn the average from what the player sees. Can be stopped and started again. |
 | `tools/check_hints.py` | How exact are the quick values? Compares them with a saved check of the exact way, and saves the margins of error with the network. Tests in `tools/test_check_hints.py`. |
-| `tools/compare_baselines.py` | Measures which way of scoring discards (same deal, critic with different GAE lambdas) gives a learning direction closest to the true one. `--claims`: the same for pongs and kongs. Trains nothing. |
+| `tools/compare_baselines.py` | Measures which way of scoring discards (same deal, critic with different GAE lambdas) gives a learning direction closest to the true one. `--claims`: the same for pongs and kongs, `--chows`: for chows. Trains nothing. |
 | `tools/run_queue.py` | Runs a list of long jobs one after another, unattended: restarts crashed ones from their last save, stops unhealthy training runs. The queue file format is at the top of the script. Tests in `tools/test_run_queue.py`. |
+| `ml/views.py` | The 2,304 equal ways to look at a table (48 for the suits, times 48 for winds, dragons and flowers): renames the tiles in a grid, and turns the scores back. `average_scores` = a network's average answer over several views. Tests in `ml/test_views.py`. |
+| `tools/teach_views.py` | A network plays hands, its scores averaged over 8 views are the answers, and a network learns them: itself, or with `--new-network` a fresh "equalviews" network. `--same-honours`: from now on the winds, dragons and flowers have equal views too. Tests in `tools/test_teach_views.py`. |
 | `ml/packed.py` | Packs the grid into 205 bytes (bits) so 100k+ hands fit on the GPU while training; unpacks it exactly. |
 | `ml/tables.py` | Plays hundreds of hands side by side in worker processes, so that a network answers many questions in one go. Used by the matches and by self-play. No PyTorch in here or in what it imports: every worker would need about 0.5 GB more memory (and reserve 1.4 GB). Tests in `ml/test_tables.py`. |
 | `tools/verify_bc.py` | Checks a clone's score is real: no test hands in training, baselines (random legal tile 10.0%, untrained 12.4%), 95% confidence interval. |
 | `tools/analyze_bc.py` | Sorts a clone's disagreements with GreedyBot: same quality (tie-break only), fewer useful tiles, worse shanten. |
 | `PROGRESS.md` | Dated log of what was done, results and decisions. Add to it after every step. |
-| `bots/network_bot.py` | `NetworkBot`: a trained model chooses discards, and pongs/kongs if it has a claim head (otherwise a fixed rule). Always wins when allowed, never chows. Reports how often its discards match GreedyBot's. |
-| `ml/decisions.py` | The questions a network is asked (which tile to throw, or "pass, pong or kong?") and how its answer becomes a move. Used by self-play and by `NetworkBot`, so training and real play ask the same things. Tests in `ml/test_decisions.py`. |
-| `tools/make_claim_clone.py` | Gives a discard network a claim head that copies a fixed pong/kong rule: the start for PPO on claims. Chooses the parent, the rule and the GAE lambda for claims by measuring. Skips finished steps when run again. Tests in `tools/test_claims.py`. |
-| `tools/analyze_claims.py` | What a network does with pongs and kongs compared with the fixed rules, and whether each kind pays: every question is played out both ways on the same wall. |
+| `bots/network_bot.py` | `NetworkBot`: a trained model chooses discards, pongs/kongs if it has a claim head (otherwise a fixed rule), and chows if it has a chow head (otherwise never). Always wins when allowed. Reports how often its discards match GreedyBot's. |
+| `ml/decisions.py` | The questions a network is asked (which tile to throw, or "pass, pong, kong or chow?") and how its answer becomes a move. Used by self-play and by `NetworkBot`, so training and real play ask the same things. Tests in `ml/test_decisions.py` and, for chows, `ml/test_chow.py`. |
+| `tools/make_claim_clone.py` | Gives a discard network a claim head that copies a fixed pong/kong rule: the start for PPO on claims. Chooses the parent, the rule and the GAE lambda for claims by measuring. `--chow`: the same for chows, from a network that has learned pongs and kongs. Skips finished steps when run again. Tests in `tools/test_claims.py`. |
+| `tools/analyze_claims.py` | What a network does with pongs and kongs (`--chows`: and chows) compared with the fixed rules, and whether each kind pays: every question is played out both ways on the same wall. |
 | `ml/test_model.py` | Network masking, NetworkBot legality, and a tiny end-to-end training run. |
 | `bc_model.pt` | Saved BC weights: `{"state_dict", "num_planes", "model_type", "dropout", "size", "value_head", "value_scale"}` (the last two only in Week 2+ files). Load with `ml.model.load_model`. Loaded by the RL stage. |
 
@@ -316,14 +338,15 @@ engine/   tiles.py, game.py, scoring.py, shanten.py, view.py, imagine.py, test_*
 bots/     random_bot.py, greedy_bot.py, plan_bot.py, defensive_bot.py, network_bot.py,
           test_bots.py, test_plan_bot.py, test_defensive_bot.py
 data/     collect_data.py
-ml/       encode.py, model.py, decisions.py, packed.py, tables.py, train_bc.py, train_reinforce.py, train_ppo.py,
+ml/       encode.py, model.py, views.py, decisions.py, packed.py, tables.py, train_bc.py, train_reinforce.py, train_ppo.py,
           playouts.py, read_hands.py, train_reader.py, discard_values.py, hints.py, train_hints.py,
-          test_encode.py, test_model.py, test_decisions.py, test_tables.py, test_reinforce.py, test_ppo.py,
-          test_playouts.py, test_read_hands.py, test_discard_values.py, test_hints.py
+          test_encode.py, test_model.py, test_decisions.py, test_chow.py, test_tables.py, test_reinforce.py,
+          test_ppo.py, test_views.py, test_playouts.py, test_read_hands.py, test_discard_values.py, test_hints.py
 tools/    crosscheck_old_data.py, play_bots.py, merge_data.py, verify_bc.py, analyze_bc.py,
           evaluate.py, test_evaluate.py, analyze_value.py, compare_baselines.py, run_queue.py,
-          make_balanced_clone.py, make_claim_clone.py, analyze_claims.py, test_claims.py,
-          explain_discards.py, check_discard_values.py, check_zero_sum.py, test_explain_discards.py, check_hints.py, test_check_hints.py
+          make_balanced_clone.py, make_claim_clone.py, analyze_claims.py, test_claims.py, teach_views.py,
+          test_teach_views.py, explain_discards.py, check_discard_values.py, check_zero_sum.py, test_explain_discards.py,
+          check_hints.py, test_check_hints.py
 ```
 
 ## Commands
@@ -394,6 +417,20 @@ python tools/evaluate.py --bot net:runs/claims_s0.pt --vs net:runs/claims/parent
 python tools/evaluate.py --bot net:runs/claims_s0.pt --vs net-rule:runs/claims_s0.pt --deals 100000 --workers 14      # what do its own pongs and kongs bring?
 python tools/analyze_claims.py runs/claims_s0.pt --hands 10000 --workers 14      # which pongs and kongs does it take, and do they pay?
 ```
+Move a trained network into the "equalviews" design (about 15 minutes), then train it on like any other network. `--critic-head` takes its critic along:
+```bash
+python tools/teach_views.py --new-network --init runs/claims2_3.pt --critic-head runs/claims2_3_resume.pt --out runs/equal_0.pt --hands 100000 --passes 10 --lr 0.001 --workers 14
+python tools/evaluate.py --bot net:runs/equal_0.pt --vs net:runs/claims2_3.pt --deals 100000 --workers 14      # is the copy as strong?
+python tools/teach_views.py --same-honours --init runs/equal_0.pt --critic-head runs/equal_0_resume.pt --out runs/equal_0h.pt --hands 40000 --passes 6 --workers 14      # winds, dragons and flowers too
+```
+Chow (the same steps, starting from the best network that has learned pongs and kongs):
+```bash
+python tools/make_claim_clone.py --chow --parent runs/claims_s0.pt runs/claims_s1.pt runs/claims_s2.pt --critic runs/balanced_clone/clone_with_critic.pt --out runs/chow --workers 14
+python ml/train_ppo.py --resume --init runs/chow/clone.pt --critic runs/balanced_clone/clone_with_critic.pt --critic-head runs/chow/critic_head.pt --baseline critic --gae-lambda 0.5 --kl-weight 0.005 --claim-lr 2e-4 --short-numbers --iterations 300 --seed 31 --workers 14 --check-every 100 --check-vs net:runs/chow/parent_rule.pt --out runs/chow_s0.pt
+python tools/evaluate.py --bot net:runs/chow_s0.pt --vs net:runs/chow/parent.pt --deals 10000 --workers 14      # better than the bot it started from?
+python tools/evaluate.py --bot net:runs/chow_s0.pt --vs net-nochow:runs/chow_s0.pt --deals 10000 --workers 14      # what do its chows bring?
+python tools/analyze_claims.py runs/chow_s0.pt --chows --hands 5000 --workers 14      # which chows does it take, and do they pay?
+```
 Many long runs in a row, unattended (the queue file format is explained at the top of the script):
 ```bash
 python tools/run_queue.py runs/queue.jsonl      # what it is doing now: runs/queue_status.txt; everything it did: runs/queue.log
@@ -447,6 +484,7 @@ take about 4 minutes and make a 2.9 GB file (850,343 discards). While training,
 - **RL / PPO:** learning from rewards (chips) instead of answers; PPO is the algorithm.
 - **Agent / environment:** the network / the engine plus the other three players.
 - **State / observation:** the full game vs. what one seat can see (the 49×34 grid).
+- **Equal views:** ways to look at a table that change nothing but the names: other names for the suits, winds or dragons, or 9 to 1 instead of 1 to 9.
 - **Mask:** marks legal actions; illegal ones get probability 0.
 - **Adam:** the optimizer that adjusts weights; `lr` is its step size.
 - **Shanten:** number of tiles away from a ready hand.
@@ -457,8 +495,8 @@ take about 4 minutes and make a 2.9 GB file (850,343 discards). While training,
 - **GAE (generalized advantage estimation):** scores a discard by how the critic's guess changed right after it, plus a shrinking share (lambda) of later changes. Lambda 1 = final chips minus the guess; lower lambda = calmer, but leans on the critic.
 - **Entropy:** how unsure the network is. 0 = always the same tile. An entropy bonus rewards staying unsure, so it keeps trying things.
 - **Temperature:** divides the scores before picking a tile; above 1 = more random choices during training.
-- **Claim:** taking a tile someone else threw (pong, kong, chow or win). In the code "claims" means the pong/kong decisions, kongs on my own turn included.
-- **Head:** a small last part of the network that turns what the shared body knows into one kind of answer. Ours has up to three: discard head, claim head (pass, pong, kong) and value head (the critic).
+- **Claim:** taking a tile someone else threw (pong, kong, chow or win). In the code "claims" means the pong/kong decisions, kongs on my own turn included. Chows have their own word: "chows".
+- **Head:** a small last part of the network that turns what the shared body knows into one kind of answer. Ours has up to four: discard head, claim head (pass, pong, kong), chow head (three possible runs) and value head (the critic).
 - **Actor / critic:** the discard head (picks moves) / the value head (guesses how many chips the hand will bring). RL uses the critic's guess as a baseline: a move is good if things went better than the critic expected.
 - **Explained variance:** how much of the spread in results the critic predicts. 0% = no better than always guessing the average; 100% = perfect.
 - **Playout (rollout):** play the hand to the end from here, to see how it goes. One playout is mostly luck; the average of many is a good estimate.

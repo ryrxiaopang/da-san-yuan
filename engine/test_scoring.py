@@ -6,9 +6,13 @@ Run:  python -m pytest engine -q
 Each expected number was worked out by hand from RULES.md, not copied from the code.
 """
 
+import random
+
 import pytest
 
-from engine.scoring import Meld, WinContext, payments, score_hand, is_winning_shape
+from engine.scoring import (
+    Meld, WinContext, is_thirteen_orphans, is_winning_shape, payments, readings, score_hand,
+)
 from engine.tiles import counts_of, parse_tiles
 
 
@@ -42,6 +46,38 @@ def test_winning_shapes():
     assert not is_winning_shape(counts_of(parse_tiles("123m 456p 789s 123s 9m 8m")), 0)
     # Seven pairs is not a winning hand.
     assert score("11m 22m 33p 44p 55s 66s E E", "E") is None
+
+
+def random_hand(dice, n_melds):
+    """A random winning hand (34 counts): a pair and 4 - n_melds sets. Half of the time one tile is then swapped for
+    another one, so many hands just miss."""
+    counts = [0] * 34
+    counts[dice.randrange(34)] = 2
+    while sum(counts) < 14 - 3 * n_melds:
+        t = dice.randrange(34)
+        chow = t < 27 and t % 9 <= 6 and dice.random() < 0.7
+        for x in (t, t + 1, t + 2) if chow else (t, t, t):
+            counts[x] += 1
+        if max(counts) > 4:                                    # there is no fifth copy: take this set out again
+            for x in (t, t + 1, t + 2) if chow else (t, t, t):
+                counts[x] -= 1
+    if dice.random() < 0.5:
+        counts[dice.choice([t for t in range(34) if counts[t] > 0])] -= 1
+        counts[dice.choice([t for t in range(34) if counts[t] < 4])] += 1
+    return counts
+
+
+def test_quick_look_at_the_suits_never_misses_a_win():
+    """is_winning_shape looks at one suit after the other, because that is quick. readings() doesn't: it tries every
+    way to split the hand. Both must agree, on hands that win and on hands that just miss."""
+    dice, wins = random.Random(0), 0
+    for _ in range(5000):
+        n_melds = dice.randrange(5)
+        counts = random_hand(dice, n_melds)
+        win = bool(readings(counts)) or is_thirteen_orphans(counts, n_melds)
+        assert is_winning_shape(counts, n_melds) == win, counts
+        wins += win
+    assert 2500 < wins < 4500                                  # so there were plenty of both
 
 
 # ------------------------------------------------------------ simple patterns

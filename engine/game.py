@@ -30,9 +30,11 @@ import random
 from dataclasses import dataclass, field
 from typing import NamedTuple
 
-from engine.scoring import MIN_TAI, Meld, Score, WinContext, flower_win_score, payments, score_hand
+from engine.scoring import (
+    MIN_TAI, Meld, Score, WinContext, flower_win_score, is_winning_shape, payments, score_hand,
+)
 from engine.tiles import (
-    NUM_TILE_TYPES, WALL_SIZE, full_set, is_bonus, is_flower, is_suited, number, tile_name,
+    NUM_TILE_TYPES, WALL_SIZE, full_set, is_bonus, is_flower, number, tile_name,
 )
 
 RESERVE = 15          # the hand is a draw when this many live tiles are left
@@ -41,8 +43,7 @@ RESERVE = 15          # the hand is a draw when this many live tiles are left
 # --------------------------------------------------------------------------
 # Small data types
 # --------------------------------------------------------------------------
-@dataclass(frozen=True)
-class Action:
+class Action(NamedTuple):
     """
     kind is one of:
       "discard"       tile = the tile thrown
@@ -62,6 +63,16 @@ class Action:
 
 PASS = Action("pass")
 WIN = Action("win")
+PONG, TABLE_KONG = Action("pong"), Action("exposed_kong")
+# The actions with a tile, made only once. A hand needs hundreds of them. DISCARD[3] = Action("discard", 3), and so on.
+DISCARD, KONG, CHOW = [[Action(kind, t) for t in range(NUM_TILE_TYPES)] for kind in ("discard", "kong", "chow")]
+# RUNS[t]: the runs that tile t fits in. Each one is (its lowest tile, the two tiles I need for it besides t).
+RUNS = [[] for _ in range(NUM_TILE_TYPES)]
+for low in range(27):
+    if number(low) <= 7:
+        RUNS[low].append((low, low + 1, low + 2))
+        RUNS[low + 1].append((low, low, low + 2))
+        RUNS[low + 2].append((low, low, low + 1))
 
 
 class Event(NamedTuple):
@@ -101,7 +112,7 @@ class PlayerState:
         return sum(self.hand)
 
     def hand_tiles(self):
-        return [t for t in range(NUM_TILE_TYPES) for _ in range(self.hand[t])]
+        return [t for t, count in enumerate(self.hand) if count for _ in range(count)]
 
 
 @dataclass
@@ -285,10 +296,14 @@ class Game:
     def win_score(self, seat):
         """The Score if `seat` may win right now (at least MIN_TAI), else None."""
         p = self.players[seat]
+        counts = list(p.hand)
+        if self.phase in ("claim", "rob") and seat != self.offer_from:
+            counts[self.offer_tile] += 1
+        if not is_winning_shape(counts, len(p.melds)):       # most hands stop here, and this is quick to see
+            return None
         if self.phase == "turn":
             if seat != self.current or self.after_claim:
                 return None
-            counts = list(p.hand)
             if self.drawn is not None:
                 win_tiles = [self.drawn]
             else:
@@ -300,8 +315,6 @@ class Game:
                 if s is not None and (best is None or (s.tai, s.raw_tai) > (best.tai, best.raw_tai)):
                     best = s
         elif self.phase in ("claim", "rob") and seat != self.offer_from:
-            counts = list(p.hand)
-            counts[self.offer_tile] += 1
             best = score_hand(counts, p.melds, self._win_context(seat, self.offer_tile, False))
         else:
             return None
@@ -320,30 +333,21 @@ class Game:
                 actions.append(WIN)
             # A kong needs a replacement tile, so it's only allowed while tiles remain.
             if not self.after_claim and self.draws_left() > 0:
-                for t in range(NUM_TILE_TYPES):
-                    four_in_hand = p.hand[t] == 4
-                    adds_to_pong = p.hand[t] >= 1 and any(m.kind == "pong" and m.tile == t for m in p.melds)
-                    if four_in_hand or adds_to_pong:
-                        actions.append(Action("kong", t))
-            for t in range(NUM_TILE_TYPES):
-                if p.hand[t] > 0:
-                    actions.append(Action("discard", t))
+                my_pongs = [m.tile for m in p.melds if m.kind == "pong"]
+                if my_pongs or 4 in p.hand:
+                    actions += [KONG[t] for t, count in enumerate(p.hand) if count == 4 or count and t in my_pongs]
+            actions += [DISCARD[t] for t, count in enumerate(p.hand) if count]
 
         elif self.phase == "claim" and seat != self.offer_from and seat not in self.answers:
             t = self.offer_tile
             if self.win_score(seat):
                 actions.append(WIN)
             if p.hand[t] >= 2:
-                actions.append(Action("pong"))
+                actions.append(PONG)
             if p.hand[t] == 3 and self.draws_left() > 0:
-                actions.append(Action("exposed_kong"))
-            if seat == (self.offer_from + 1) % 4 and is_suited(t):   # only the next player may chow
-                for low in (t - 2, t - 1, t):
-                    run = [low, low + 1, low + 2]
-                    if number(low) <= 7 and low >= 0 and all(x // 9 == t // 9 for x in run):
-                        others = [x for x in run if x != t]
-                        if all(p.hand[x] > 0 for x in others):
-                            actions.append(Action("chow", low))
+                actions.append(TABLE_KONG)
+            if seat == (self.offer_from + 1) % 4:                    # only the next player may chow
+                actions += [CHOW[low] for low, a, b in RUNS[t] if p.hand[a] and p.hand[b]]
             actions.append(PASS)
 
         elif self.phase == "rob" and seat != self.offer_from and seat not in self.answers:
@@ -354,11 +358,17 @@ class Game:
         return actions
 
     # ------------------------------------------------------------------ making moves
-    def apply(self, seat, action):
-        """Carry out `action` for `seat`. Raises ValueError if it isn't legal."""
+    def apply(self, seat, action, legal=None):
+        """
+        Carry out `action` for `seat`. Raises ValueError if it isn't legal.
+        legal: what legal_actions(seat) says right now, if you have just asked for it (it is in every PlayerView).
+               That saves working it out a second time.
+        """
         if self.is_over():
             raise ValueError("the hand is over")
-        if seat != self.to_act() or action not in self.legal_actions(seat):
+        if legal is None:
+            legal = self.legal_actions(seat)
+        if seat != self.to_act() or action not in legal:
             raise ValueError(f"seat {seat} can't {action} now")
 
         if self.phase == "turn":

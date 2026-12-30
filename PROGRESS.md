@@ -17,6 +17,16 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 | Bots that decide their own pongs and kongs | Done: `claims_avg` has its own hand reader. The next one comes when the best bot is settled |
 | Live hints: one fast network that learned from these playouts | A small trial works: it knows 73% of the gaps between discards (branch `hint-network`). The real one comes when the demo's bot is final |
 
+### Learned chows (from 2026-12-28): step 4 of the roadmap
+
+| Task | Status |
+|---|---|
+| Find out on practice hands when a chow pays, and make that the starting rule (`BalancedChowBot`) | Done: `bots/plan_bot.py` |
+| The network can answer "chow, and which run?" (chow head), in self-play, PPO and at the table | Done: `ml/decisions.py`, `ml/model.py` |
+| Is that rule right, and does the network copy it well? | Done 29 Dec: the rule stays, and the copy learns from 3.5 times as many hands |
+| Training that keeps the fixed chow rule, for a fair control run | Done 29 Dec: `ml/train_ppo.py` |
+| Copy the rule (`tools/make_claim_clone.py --chow`), check run, 3 long runs, 100,000-deal tests, control run | Commands written and rehearsed, not started. The pong/kong bots have to be checked first |
+
 ### Learned pongs and kongs (from 2026-12-28): step 3 of the roadmap
 
 | Task | Status |
@@ -79,6 +89,100 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 | Save the work on a branch + PR, update docs for teammates | Done: branch `week1-clone` |
 
 ## Log
+
+### 2026-12-31: The winds, dragons and flowers have equal views too, and averaging two runs helps a lot (branch `equal-honours`)
+
+**The idea.** After the suits (entry below) the honours were left. What counts about a wind is whose wind it is, not its name: move all four winds on by one,
+together with everybody's seat wind, the round wind and the flower numbers, and the table is still the same problem. The three dragons are worth the same, and so
+are the two sets of flowers. That makes 4 × 6 × 2 = 48 more equal views, and 48 × 48 = **2,304 together** (`ml/views.py`).
+
+**How the network does it** (`same_honours=True` in `EqualViewsNet`). Before it looks at a table, it puts the honours in a fixed order: my own wind first, then those
+of the next, the opposite and the previous player. The dragon I hold most of comes first, and so on. So it always feels as if it was sitting East. At the
+end the scores go back to the real tiles. It doesn't need more weights or more time.
+
+**Teaching it** (`tools/teach_views.py --same-honours`, 4 minutes). `equal_0` answered 40,000 hands in different views, and its copy learned the averages in 6 passes. On other
+hands it now picks the same favourite as the average of 48 views in 97.2% of the questions (before: 93.4%).
+
+**Then six training steps with the right learning rate** (`--lr 1.05e-4 --claim-lr 1.05e-4`, half as fast as the old network, 100 rounds of 4,096 hands each). `a` and `b`
+both start from `equal_0h`. `b` uses temperature 16 instead of 8, so it tries more other moves.
+
+**Results** (100,000 deals each)
+
+| Match | Chips per hand |
+|---|---|
+| `equal_0h` (the honours have equal views too) against `equal_0` | +0.004 (−0.039 to +0.048): level |
+| `equal_a3` (three steps, temperature 8) against `equal_0h` | +0.055 (−0.000 to +0.110) |
+| `equal_b3` (three steps, temperature 16) against `equal_a3` | +0.042 (−0.014 to +0.097) |
+| **`equal_ab`** (the average of the weights of `a3` and `b3`) against `equal_a3` | **+0.130** (+0.082 to +0.178) |
+
+**What I learned from it**
+- The smaller learning rate is right: all six steps stayed healthy, and pongs were taken 36% to 49% of the time. Only one single round (round 70 of `b2`) moved the network
+  much further than the others, and the rounds after it were normal again.
+- Teaching the equal honours brought nothing at the table, but cost nothing either. New lessons about one wind or dragon now count for all of them.
+- Temperature 16 is probably a little better, but the difference is too small to be sure. After 300 rounds the network was almost as sure of itself as with 8, because
+  it simply made its scores bigger.
+- *Averaging is worth more than 300 rounds of training.* Every lesson moves the network a bit in the right direction, and a bit in a random one, because of the luck in its
+  4,096 hands. The two runs started at the same place, but the ways they went only match by 0.40 (1 = the same direction, 0 = nothing in common). In the average the
+  two chance parts partly cancel out. A rough estimate from these matches: chance costs every single run 0.1 to 0.3 chips per hand. So the next step is to make the
+  lessons less random (a better critic), and to save an average of the network over many rounds.
+
+**Best bot so far: `equal_ab.pt`.**
+
+**Checked**
+- A whole hand played in one view and again in another, with all moves renamed, now with random winds, dragons and flowers too: the same moves are allowed at every
+  step, and the same chips at the end.
+- A network with `same_honours=True` and random weights gives the same scores in all kinds of views.
+
+**How to check:** `python -m pytest ml/test_views.py tools/test_teach_views.py ml/test_model.py -q`
+
+### 2026-12-31: The three suits are worth the same, and now the network knows it (branch `equal-views`)
+
+**Why.** Two hands that only differ in the name of a suit are the same problem: a hand with 123 in dots is as good as the same hand with 123 in bamboo. And
+1 to 9 is the same as 9 to 1. So every table can be looked at in 48 equal ways: 6 orders of the suits × each suit forwards or backwards (2 × 2 × 2).
+(The only exception is the very rare "pure green" hand, which only exists in bamboo.) The right answer is always the same tile, just under another name. Our
+networks don't know that. They have to learn every lesson again for each suit, and what they learned by accident in one suit is wrong in the others.
+
+**How big is the problem?** Measured with the best bot, `claims2_3`:
+- When all numbers are turned around, it throws another tile in 25% of the cases. Its favourite differs from the average of its own 48 answers in 12%.
+- *A test without any training:* the same network, but it looks at every hand in 8 of the 48 ways and averages its scores. It beats itself by **+0.105 chips
+  per hand** (+0.053 to +0.157, 100,000 deals). That is almost as much as the last 300 rounds of training brought (+0.122).
+
+Looking 8 times makes the network's part of a game 8 times slower, so this is only a test. The better way is a network that can't tell the 48 ways apart.
+
+**The new network, `EqualViewsNet` ("equalviews" in `ml/model.py`).** It looks like the old one (`suitgrid`: 128 channels, 6 blocks), with three changes:
+- All three suits go through the same weights, and only the average over the suits tells a suit what is in the other ones.
+- Every filter that slides along the numbers 1 to 9 is used twice, forwards and turned around. If a pattern counts at 2-3-4, it counts at 8-7-6 as well.
+- The last layer reads the whole hand six times (three suits × two directions) with the same weights. In the old network that layer had 1.2 million weights.
+
+So it has 838,549 weights instead of 1,915,750, and its answers are the same in all 48 ways, whatever the weights are. Playing takes about the same time as before,
+learning from a batch about 20% longer. The input grid didn't change.
+
+**Moving the best bot into the new network** (`tools/teach_views.py`, 13 minutes). `claims2_3` played 100,000 hands (5.1 million questions) and answered each question in
+8 views. A fresh network learned the averaged answers in 10 passes. On other hands it gives the same answer as the average of all 48 views in 92.5% of the
+questions. `claims2_3` itself does that in 87.7%.
+
+**Results** (100,000 deals each)
+
+| Match | Chips per hand |
+|---|---|
+| `claims2_3` that averages 8 views, against itself | +0.105 (+0.053 to +0.157) |
+| **`equal_0`** (the copy in the new network) against `claims2_3` | **+0.114** (+0.060 to +0.168) |
+
+So the copy is better than the bot it learned from, with half as many weights. **Best bot so far: `equal_0.pt`.**
+
+**The new network needs a smaller learning rate.** The first training step (`equal_1`) used the settings of the old network (`--lr 2.1e-4 --claim-lr 8.4e-4`).
+Every round moved it about three times as far (KL 0.02 instead of 0.007). After 43 rounds its pong answers suddenly jumped: it took 14% of the pongs instead of 41%.
+That bot was thrown away. The reason: one weight now takes part in many more answers. I measured how far a single learning step can move "take the pong" against "pass",
+if all weights move together: 39 points in `equal_0`, but 21 and 24 in two old networks (at temperature 8 a difference of 8 points already changes a 50% chance to 73%).
+So the next runs use half the learning rate, and the claim head no longer learns faster than the rest.
+
+**Checked**
+- A whole hand played in one view and again in another, with all moves renamed: the same moves are allowed at every step, and the same chips at the end.
+- The new network with random weights gives the same scores in all 48 views. The old network doesn't.
+- The new network can learn: from the same 300 hands it copies the best bot as well as a fresh old network does (63.3% and 63.8% same discards).
+- PPO, the matches and the chow head work with it. The tests for the network, PPO and the decisions run with both networks.
+
+**How to check:** `python -m pytest ml/test_views.py tools/test_teach_views.py ml/test_model.py ml/test_ppo.py -q`
 
 ### 2026-12-31: The chip values are not too high, our check was unfair (branch `discard-values-pong-kong`)
 
@@ -171,7 +275,15 @@ One training run each, on one CPU core. The bigger one was cut off after 6 of 8 
 hands would explain about 80% and 100,000 hands about 87%. That is a guess from two points. 25,000 hands take about half an hour with 14 workers and the
 graphics card, 100,000 about 2 hours (also estimates).
 
-**Does it play better than its bot now?** The match is running.
+**Does it play better than its bot now?** No. The same kind of match as on 2026-12-29 (2,048 deals, walls from 7,500,000, one look per hand):
+
+| The player throws ... | Chips per hand against the bot | Other tile than the bot |
+|---|---|---|
+| always the tile with the highest quick value | −0.82 ± 0.34 (small network: −1.17 ± 0.35) | 47% of the discards |
+| ... only if it is more than 1 chip better than the bot's tile | +0.02 ± 0.27 | 7% |
+| ... only if it is more than 2 chips better | +0.16 ± 0.19 | 2% |
+
+So it is getting closer, but `quick_values()` keeps naming the bot's own choice as the best one, unless another tile is clearly better.
 
 **Also repaired:** the training stopped a second time at *one* later moment of every position. That is the mistake from the check of the exact tool (see the
 entry above this one): short hands count too much. Now every later moment has the same small chance. The two networks in the table were still trained the old way.
@@ -243,6 +355,86 @@ restart.
 **Next:** more rounds with the faster recipe, a trial in which the network tries more other moves while it trains, and a network that treats
 equal suits the same (branch `equal-views`). Chows (step 4 of the roadmap) wait for a go.
 
+### 2026-12-30: The games themselves take half the processor time (branch `faster-games`)
+
+**Why.** The graphics card answers the network's questions so quickly now that a training round mostly waits for the games: the rules, what a player
+sees, and the input grid. All of that is ordinary Python in 14 worker processes. The games must stay exactly the same, so I only looked for work that
+is done twice or for nothing.
+
+**What changed**, with the processor time of one hand after each step (measured next to a running training, so everything is slower than on a free PC):
+
+| Step | Milliseconds per hand |
+|---|---|
+| Before | 7.1 |
+| *Win check, one suit after the other.* After every discard three players are checked for a win. No set mixes two suits, so every suit can be judged alone. The same few tiles come up again and again, and Python remembers the answers (`_pairs_left` in `engine/scoring.py`) | 6.4 |
+| *Ready-made moves.* The moves "discard 5m", "chow from 3p" and so on are made once, when the program starts, and not again for every question. The same for the list of runs that a tile fits in (`RUNS` in `engine/game.py`) | 5.4 |
+| *Ready-made pieces of the input grid.* Between two questions of a player most piles on the table stay the same. So the four lines of a pile are remembered as 17 finished bytes (`copies` in `ml/encode.py`) | 4.4 |
+| *No look at the table for nothing.* If a player could only chow, but never chows, its view isn't built any more (`ml/tables.py`) | **4.1** |
+
+Old and new code measured in turns: 5.0 against 2.6 milliseconds (the training was at a quieter moment). In a longer test with 12,000 to 17,000 hands: 6.2 to
+6.6 against 3.2 to 3.3. So the processor needs **half the time per hand**.
+
+**Checked**
+- 6,000 mixed hands (networks with and without chows, and all rule-based bots): the same 116,625 questions with the same input grids, and the same results,
+  with the old and the new code.
+- A new test looks for every possible chow one by one, in 3,000 random hands, and compares that with the ready-made list. The older test that compares the
+  win check with a full search (5,000 hands) passes too.
+
+**Tried, brought nothing:** switching off Python's own clean-up of memory in the workers. It isn't faster in long runs, and the memory fills up slowly.
+
+**How to check:** `python -m pytest engine bots ml tools -q` (251 passed, 1 skipped)
+
+### 2026-12-30: Learning only where there was something to choose, and other savings (branch `faster-learning`)
+
+**Why.** The bot still gets better with every round. So how good it gets in a night depends on how many hands it can play and learn from. This
+time I looked for work that a round does without needing it.
+
+**What changed**
+- *Skip the answers where the network was almost sure* (new option `--skip-sure 0.99`). When it gives its favourite more than 99%, there was
+  hardly a choice, so a good or bad result teaches almost nothing. In 49,152 stored answers of `claims_s1`, played at temperature 8:
+
+  | How sure was the network? | Share of the answers | Share of what there is to learn |
+  |---|---|---|
+  | up to 80% | 15% | 67.7% |
+  | 80% to 95% | 13% | 25.3% |
+  | 95% to 99% | 12% | 5.9% |
+  | more than 99% | **59%** | **1.2%** |
+
+  ("What there is to learn" = 1 minus the sum of the squared probabilities, which is 0 for a sure answer.) The direct test: with and without the
+  sure answers, a batch pulls the weights in the same direction (alike 0.998, where 1 is exactly the same) and equally hard. Just
+  shuffling the rows differently changes more than that (alike 0.967, see the entry about learning from a batch). A learning step still stands for
+  8,192 answers, but only works on the useful ones.
+- *Note how likely every answer was while playing.* PPO compares the new probability of an answer with the one it had when it was played.
+  Until now that was worked out again afterwards, with an extra trip of the whole batch through the network.
+- *What would the fixed rule say?* Only the log needs that, to show how the network's pongs differ from the rule's. Working it out took a fifth
+  of the workers' time. Now only every ninth hand has it.
+- *Play with 32-bit numbers, learn with 16-bit numbers.* While playing, the network only gets a few hundred questions at a time, and for so few
+  the 16-bit numbers are slower.
+- *Bigger rounds* (`--deals 512` and half as many rounds, no new code). At the end of a round the last few hands are played in tiny
+  batches, and with bigger rounds that happens half as often. The number of hands and of learning steps stays the same.
+
+**Measured** on the graphics card, seconds per 2,048 hands:
+
+| | Before | Now |
+|---|---|---|
+| Playing | 1.97 | **1.55** |
+| Learning (one pass, critic included) | 1.74 | **0.80** |
+| Together | 3.7 | **2.35** |
+
+- *Playing*, one saving after the other: 1.97 at first, 1.77 with 32-bit numbers, 1.68 with the rule's answer only in every ninth hand, 1.55 with 512
+  deals. 1,024 deals bring nothing more (1.59). With 512 deals the two kinds of numbers are equally fast (1.55 and 1.52).
+- *Learning*: 1.74 at first, 0.97 without the sure answers, 0.80 with 512 deals as well.
+- In real training (`claims2_1`, one pass, 512 deals) a round of 4,096 hands takes 4.0 s. The three long runs `claims_s0` to `_s2` needed 13.5 s for
+  2,048 hands, with three passes and the older code. So the same time now gives **almost 7 times as many hands**.
+
+**Checked**
+- New tests: the noted probabilities are right and give the same lesson; skipped answers have no influence, however good or bad they look;
+  without the rule's answers the hands stay the same, and the log only compares where it knows them.
+- The test for carrying on after a power cut found a mistake in my first version: loading the second copy of the network used up some random
+  numbers, so a run that was cut off went on with other hands.
+
+**How to check:** `python -m pytest ml -q`
+
 ### 2026-12-29: Quick chip values for a hint button, first small trial (branch `hint-network`)
 
 **Goal.** `ml/discard_values.py` plays hundreds of hands to the end for every question. That is too slow for the hint button of the web demo. A
@@ -282,6 +474,191 @@ core, with one training run per line.
 always throwing the tile with the highest quick value lost 1.17 ± 0.35 chips per hand. Only following it when it saw more than 1 chip was level
 (−0.01 ± 0.29). So `quick_values()` calls the bot's own choice the best one, unless another tile is clearly better. The quick values are for
 explaining, not for playing.
+
+### 2026-12-29: The processor and the graphics card work at the same time (branch `faster-learning`)
+
+**Why.** While hands are played side by side (`ml/tables.py`), the work goes back and forth: the worker processes play until every hand has a
+question for the network, then the graphics card answers them all. Until now they took turns, so one of them was always waiting.
+
+**What changed.** Every worker now has two groups of hands. While one group waits for its answers, the worker plays on with the other one.
+Nothing else is different, neither for the training nor for the matches.
+
+**Measured** on the graphics card with 14 workers and the network `claims_s1`, each way twice:
+
+| | Hands in one go | With two groups |
+|---|---|---|
+| The 2,048 hands of a training round | 2.1 s | **1.6 s** |
+| A match of 3,000 deals | 12.7 s | **8.9 s** |
+
+(Before the change in the next entry, the hands of a round took about 3.5 seconds.) With `--short-numbers` the playing takes 1.8 instead of 2.1
+seconds. For small batches the 16-bit numbers don't help, they are for the learning.
+
+**Checked**
+- With 14 workers on the graphics card, 11,997 of 12,000 match hands ended exactly as before. The other three are ties: the graphics card rounds a
+  little differently if other questions are in the same batch, so when two answers score almost the same, it can pick the other one.
+- On the processor every hand is the same as when the hands are played one after another (`ml/test_tables.py`). That test also found a mistake in
+  my first version: at a table without any network, half of the hands were not played.
+
+**How to check:** `python -m pytest ml/test_tables.py -q`
+
+### 2026-12-29: Playing a hand takes a third less time (branch `faster-learning`)
+
+**Why.** With the faster learning step (next entry), playing the hands is half of a training round. Most of that time goes into
+ordinary Python: which moves are legal, what a player sees, what the fixed rules would do. A profile (a list of where the time goes)
+showed that a good part of it was not needed.
+
+**What changed.** The games stay exactly the same, there is only less to calculate:
+- *Is this hand a win?* (`engine/scoring.py`) No set mixes two suits. So first count the tiles of every suit: each one must have 0, 3, 6 ...
+  tiles, and the one with the pair 2, 5, 8 ... Most hands fail that quick look, and don't have to be split into sets.
+- *Is this move legal?* (`engine/game.py`) The list of legal moves was worked out twice for every move: once for the player's view, and
+  again when the move was made. Now `apply()` takes the list from the view, if you give it.
+- *Is this pong worth it?* (`bots/plan_bot.py`) The balanced bot also worked out which of two equally good tiles it would throw
+  after the pong. It only needs to know how good the hand is.
+- *The input grid* (`ml/encode.py`): a shorter way to write "I have 1, 2, 3, 4 copies of this tile".
+
+**Measured** with recorded answers, so without the network: 9.7 milliseconds per hand before, 6.5 after (average of three runs each).
+Matches get faster too, because they use the same code.
+
+**Checked**
+- 6,000 mixed hands (networks with and without chows, and all rule-based bots) with the old and the new code: every question to a
+  network and every result is the same.
+- New test: the quick look at the suits never misses a win. 5,000 random hands, half of them just miss, against a search that
+  tries every split. With a mistake made on purpose the test fails.
+- New test: a game goes on exactly the same if the legal moves are handed over, and an illegal move is still refused.
+
+**How to check:** `python -m pytest engine bots ml -q`
+
+### 2026-12-29: Learning from a batch takes a third of the time (branch `faster-learning`)
+
+**Why.** One round of training takes 13.5 seconds: about 3.5 for playing 2,048 hands and 10 for learning from them. Since the
+playing got faster, the graphics card is what we wait for. More rounds are what makes the bot better, so faster rounds
+mean a better bot after the same night.
+
+**What changed** (`ml/train_ppo.py`, `ml/model.py`)
+- *Measure less.* After every pass over the hands, the training asked the network about all 104,000 answers again, only to
+  see how far it had moved (for the log and for the `--target-kl` brake). Now it asks about 35,000 of them, spread evenly
+  over the hands.
+- *Shorter numbers*, with the new option `--short-numbers`. While the network plays and learns, its body calculates with
+  16-bit numbers instead of 32-bit ones. A graphics card has special units for those. The weights, the heads, the checks
+  and the saved network keep the normal 32-bit numbers, so nothing else has to know about it.
+
+**Measured on the graphics card.** One real batch of 104,179 answers, starting from the end of the run `claims_s1`. "Alike"
+compares how the weights moved with how the old code moves them (1 = exactly the same direction):
+
+| Learning step | Seconds | Alike |
+|---|---|---|
+| Old code | 10.3 | 1 |
+| Measure only a sample | 8.4 | 0.9996 |
+| ... and 16-bit numbers (`float16`) | 4.8 | 0.996 |
+| ... and the numbers of one tile next to each other in memory ("channels last") | **3.5** | 0.996 |
+| The same with the other kind of 16-bit numbers (`bfloat16`) | 3.4 | 0.978 |
+| Old code, but the rows shuffled differently | 10.0 | 0.967 |
+| Old code, but other hands | 10.0 | 0.069 |
+
+- The last two rows show what counts as small. Just shuffling the same rows differently changes the lesson ten times more than the
+  short numbers do, and which hands were dealt changes nearly everything.
+- `bfloat16` is as fast, but it rounds ten times more coarsely. It would pick another favourite tile in 0.33% of the
+  answers, `float16` in 0.035%. So `float16` it is.
+- *Tried, no gain:* Adam's own faster version, letting the graphics card search for the fastest way to calculate a
+  convolution, and writing the 1x3 filters as one big matrix multiplication (105 instead of 62 milliseconds per step).
+
+With the faster playing (the two entries above) a whole round should take less than half of the 13.5 seconds. The next training
+run will show it.
+
+**Checked**
+- Measuring a sample gives exactly the same network as measuring everything (test, on the processor).
+- One step with short numbers moves every part of the network in the same direction (alike > 0.999, test).
+- A stopped run carries on exactly, also with short numbers, and the saved weights are 32-bit (test).
+- 16-bit numbers end at 65,504. If a step ever goes beyond that, PyTorch leaves the step out. The log then stays normal and counts
+  it (`left_out`), so that the queue doesn't stop a healthy run because of one infinite number (test).
+
+**How to check:** `python -m pytest ml/test_ppo.py -q`. In a training run, look at "all ... s" in the log.
+
+### 2026-12-29: The test of the side-by-side hands now covers kongs (branch `learn-chow`)
+
+`ml/test_tables.py` checks that hands played side by side are exactly the hands played one after another. It uses tiny
+untrained networks. The thread that works on the chip estimates found a gap: the network with pong/kong answers never took a kong in
+those hands, so a mistake with a thrown fourth tile would have gone unnoticed. Now its random seed is chosen so that it takes
+pongs and all three kinds of kong, the network with chows takes pongs and chows, and the test itself asks for that.
+
+**Checked.** With the real code the test passes, so matches and training were right all along. With two mistakes made on purpose
+(own kongs forgotten, a kong of a thrown tile turned into a pong) the new test fails. The old one missed the second mistake.
+
+**How to check:** `python -m pytest ml/test_tables.py -q`
+
+### 2026-12-29: Training can keep the fixed chow rule (branch `learn-chow`)
+
+**Why.** The chow plan ends with a control run: the same training without the new thing, to see what the new thing brings.
+In the first plan nobody ever chowed in that run. That comparison is too easy, because we know already that chowing by the fixed
+rule is worth about 0.3 chips per hand. The real question is whether *learned* chows are better than that rule. And because
+the network copies the rule badly, a bot that keeps the fixed rule might even be the stronger one.
+
+**What changed.** `ml/train_ppo.py` can now start from a network that chows by a fixed rule (`chow_rule: balanced` in its
+file). The network first says whether it wants a pong or a kong. If not, the rule decides about the chow. Before, training refused
+such a network, because nobody would have chowed. The control run now starts from the same bot as the long runs, with the same
+settings. The only difference is who decides the chows.
+
+Matches use the same code: a fixed chow rule now works in the processes that play the hands, without asking the network again.
+
+**Checked.** Training games with the fixed chow rule are exactly the games of four such bots at a table, both with the
+network's own pongs and with a fixed pong rule. Two matches with a real network (200 hands) gave exactly the same hands as
+before the change.
+
+**How to check:** `python -m pytest ml/test_chow.py ml/test_ppo.py ml/test_tables.py -q`
+
+### 2026-12-29: The fixed chow rule is right, but the network copied it badly (branch `learn-chow`)
+
+**Why.** The chow training will start from a copy of a fixed rule: chow only if that brings the hand a full step closer
+without losing a tai (`BalancedChowBot`). While the PC tuned PPO, one processor core checked two things: is that rule right,
+and does the network copy it well?
+
+**Is the rule right? Yes.** One of the round 3 bots (`r3_s0`, with quick copies of the better pong rule and of this chow rule)
+played 25,000 practice hands against itself. Each of its 204,000 chances to chow was played to the end both ways on the same
+wall (with the tool of pull request 15). Worth = chips after the chow minus chips after passing.
+
+| The bot could chow, and ... | Per 100 hands | Worth of the chow |
+|---|---|---|
+| **the rule chows** | 60 | **+2.30 ± 0.45** |
+| ... my hand is open already | 49 | +2.49 ± 0.49 |
+| ... my hand is still closed | 11 | +1.27 ± 1.14 |
+| **the rule passes** | 753 | **−3.20 ± 0.15** |
+| ... closed hand, a step closer, but a tai lost (the closest call) | 220 | −0.70 ± 0.24 |
+| ... open hand, no step closer | 70 | −1.36 ± 0.40 |
+
+A looser rule that also takes those closest calls would cost 0.38 ± 0.13 chips per hand for each player, and never chowing
+0.34 ± 0.07. So the limit of 1.5 in `bots/plan_bot.py` stays.
+
+**Can the network learn better chows from these results? No.** Learning which answer brought more chips (the extra step of
+pull request 15) made its chows worse than the rule: −0.09 ± 0.04 chips per question, and still −0.07 ± 0.04 if it could also see
+the rule's own estimate of the hand. It is the same as with pongs, so that step stays out of this plan too.
+
+**Does the network copy the rule well? No, and that was easy to miss.** After learning from 177,000 questions the new head gave
+the rule's answer 95.7% of the time. That sounds good, but the rule chows at only 7 of 100 chances: a network that never chows
+would score 92.6%. Of the rule's chows it found only 57%. (For pongs and kongs the same check is fine: 95% of the rule's
+answers, and the few other answers cost nothing.)
+
+| Way of copying | Finds of the rule's chows | Chows where the rule passes |
+|---|---|---|
+| as planned until now | 57% | 1.2% |
+| bigger steps at the start, then smaller and smaller ones | 62% | 1.4% |
+| ... with a quarter of the hands | 52% | 1.8% |
+| ... and the whole network learns, pulled back to its old discards and pongs | 70% | 1.0% |
+
+A bigger head, or learning the rule's own estimate first, brought almost nothing (57% to 65%).
+
+**Changed in `tools/make_claim_clone.py`**
+- The steps (the learning rate) start 3 times bigger and shrink toward 0. This is also for pongs and kongs.
+- `--chow` learns from 100 more batches: 287,000 hands instead of 82,000. Only the chow questions of the extra hands are kept, so
+  they need little memory. That takes about 10 minutes more, an estimate from the speed of the PPO runs.
+
+Every time the hands doubled, the copy lost about a sixth of its mistakes. If that goes on, it will find about 80% of the
+chows. That is a guess: `copy.json` will show the real number ("rule chows"). Letting the whole network learn stays out for now.
+It would change 1% of the discards before the training has even started, more hands should bring as much, and PPO trains
+the whole network anyway.
+
+**How to check:** `python -m pytest tools/test_claims.py -q`. A new test makes sure that the extra hands bring exactly the same
+questions as normal ones.
+
 
 ### 2026-12-29: Chip values for bots that decide pongs and kongs themselves (branch `discard-values-pong-kong`)
 
@@ -520,6 +897,7 @@ The network plays against the same network with the fixed rule deciding its pong
 **+0.029 chips per hand for its own answers (95% CI −0.001 to +0.058, 100,000 deals)**. So they are at least as good after only
 60 rounds. The long runs keep KL weight 0.
 
+
 ### 2026-12-29: PPO round 3: the tuned settings confirmed, a new best bot (branch `ppo-tuning`)
 
 **Runs.** 300 more rounds from the best bot (`r2_selfplay_s0.pt`), self-play only. Three seeds with the best pair of the
@@ -579,6 +957,18 @@ run. The best of nine is also partly the luckiest of nine, and adding a change t
 worse. So the best pair had to prove itself again from another start, with other seeds and on other deals.
 
 Not run: temperature 3 (more exploration was the better direction) and KL weight 0.02 (lost to 0.005 on 2026-12-23).
+
+### 2026-12-29: The faster matches work with chows too (branch `learn-chow`)
+
+The chow code now has `faster-matches` in it (the two entries below). New: a network player at the tables also says whether
+it may chow, and which fixed rule could decide that (`NetSeat` in `ml/tables.py`).
+
+**Checked, with small tests on the processor.** The old and the new chow code give exactly the same
+- training games: 40,303 rows, for every way to decide about chows, with and without worker processes;
+- matches, for all the names of `tools/evaluate.py` (`net-nochow`, `net-balancedchow`, ...);
+- moves of the chow bot in 4,678 positions, and the same value for every possible chow.
+
+All tests pass, except one that needs the graphics card and was skipped.
 
 ### 2026-12-29: The rule-based bots think faster, with the same choices (branch `faster-matches`)
 
@@ -678,6 +1068,118 @@ folder (the tool skips steps whose result is already in the folder).
   | Adam's memory is forgotten (the optimizer keeps running averages of the past steps) | 27% to 78% |
   | The random numbers start again | 49% to 70% |
   | The same deals are played again | 50% to 59% |
+### 2026-12-28: Does it ever pay to pass on a win? Almost never (branch `learn-chow`)
+
+**Why.** Winning is the last claim that still follows a fixed rule (always win). Before building anything for it, I measured
+how much there is to gain. Four copies of the best round 2 bot (`r2_selfplay_s0`, with the better pong/kong and chow rules)
+played 6,000 practice hands. At each of the 5,867 wins on offer, the hand was finished both ways on the same wall: winning
+now, and passing, then winning at the next chance.
+
+| Win on offer | Times | Win now | Passing brings |
+|---|---|---|---|
+| 1 tai | 1,356 | +4.4 | **−4.3 ± 1.0** |
+| 2 tai | 1,857 | +8.8 | **−7.4 ± 0.7** |
+| 3 tai | 1,138 | +17.9 | **−11.4 ± 1.2** |
+| 4 tai | 585 | +35.6 | **−24.2 ± 2.4** |
+| 5 tai | 931 | +71.3 | **−43.1 ± 2.8** |
+
+After passing, the bot still wins the hand only 45% of the time, and mostly with the same tai. Even with more than 60 tiles
+left, passing on 1 tai costs 2.0 ± 1.8 chips.
+
+**One exception:** a closed hand that draws its own 1-tai win (95 times). Passing brought **+10.6 ± 7.0** there. Those hands are
+nearly a ping hu: four runs and a plain pair, but the last tile filled a gap, so only 1 tai counts. If the hand is played on, it
+can still win with 5 tai. I found this group by looking at many small groups, so the true gain may well be smaller.
+
+**What it means:** training the network on wins isn't worth it for now. The exception comes up in 1 or 2 of 100 hands, which makes
+about +0.04 chips per hand. The better pong/kong and chow rules brought +0.57 together. If we ever want it, one small fixed
+rule for that kind of hand is enough. (Measured with a one-off script that isn't in the repo. A bot that builds bigger hands on
+purpose after passing could gain a bit more than this test shows.)
+
+### 2026-12-28: The network can decide chows too (branch `learn-chow`)
+
+**Why.** Step 4 of the roadmap. Until now none of our bots ever chowed. This is the code, its tests and some small
+measurements. **Nothing is trained yet:** the training starts from the best pong/kong bot, and that one has to be
+trained and checked first.
+
+**How the decision works.** It is still one question about one tile, now with up to three more answers: pass, pong, kong,
+or chow with that tile as the lowest, the middle or the highest of the run. So when a tile could be a pong as well as
+a chow, the network weighs them against each other. The new *chow head* is a fourth small part next to the claim head
+(39,000 weights; the network is now 1.96M, or 1.99M with the critic; limit 2M). It judges the possible runs one by one,
+from what the network knows about the run's three tiles, the table and my hand, and says how much better than passing
+that chow is. That way, adding it changes nothing the network has learned about discards, pongs and kongs. Networks
+without a chow head play exactly as before and never chow.
+
+**When does a chow pay?** I asked that for two kinds of players: four balanced bots, which here chowed whenever their hand
+looked better for it (1,000 practice hands), and four copies of the round 2 bot `r2_s0`, a network that never chows (2,000
+hands). At every chance to chow, the hand was played to the end both ways on the same wall. "Worth" = my chips after the
+chow minus my chips after passing.
+
+| My hand | The chow brings it a step closer? | Worth for the balanced bots | Worth for the network |
+|---|---|---|---|
+| already open | yes | **+1.75 ± 1.30** | **+1.56 ± 1.18** |
+| already open | no | −0.19 ± 0.94 | **−0.90 ± 0.87** |
+| still closed | yes | −0.75 ± 0.99 | **−1.36 ± 0.58** |
+| still closed | no | **−3.90 ± 1.05** | **−4.82 ± 0.56** |
+
+A chow is worth less than a pong, for two reasons. Passing isn't giving up: I'm next, so instead of the chow I draw a
+tile, and that may help just as much. And the first chow opens the hand, which costs the tai for a closed hand.
+
+**The rule to start from** is a new bot, `BalancedChowBot`: chow only if the hand is worth at least 1.5 more afterwards,
+so a full step closer (worth 2) without losing a tai. In the balanced bots' practice hands that was about one chow per hand,
+and it brought +1.65 chips per hand (both added up over the 4 players). Without the limit it was 2.5 chows for only +0.81.
+
+The rule fits the network too. The chows it picks would bring the network +2.39 ± 1.25 chips each, which makes +0.47 ± 0.28
+chips per hand for one player, if every chow is counted on its own. In a real match over 4,000 practice deals, the network
+with this rule beat itself without chows by **+0.23 ± 0.14 chips per hand**. So chowing helps even before any training, and
+the training starts from there. For the balanced bot the rule brings even more, **+0.33 ± 0.12** over 4,000 practice deals:
+`balanced_chow` is now our strongest rule-based bot.
+
+**Both better rules together** (the balanced bot's rule for pongs and kongs instead of GreedyBot's, and this rule for chows)
+make the round 2 bot **+0.57 ± 0.20 chips per hand** stronger than it is now, over 4,000 practice deals and without any
+training. For comparison: the whole second round of PPO brought +0.09 to +0.22. So until the training is done, the best round 2
+bot (`r2_selfplay_s0`) with these two rules is probably the best bot we have. To make one, save a copy of its file with two
+entries changed: `torch.save(dict(torch.load("runs/r2_selfplay_s0.pt"), claim_rule="balanced", chow_rule="balanced"), "NEW.pt")`.
+
+**Does the network know what to throw after a chow?** It has never seen one. In 250 practice hands with chows, the
+round 2 bot chose the balanced bot's tile just as often as without a chow (71% to 75%), and it rarely threw a really bad
+tile (3% with one chow, 5% with more, against 1%). So it needs no extra lessons first. PPO can repair the rest.
+
+**Choices made** (all easy to change later)
+- *First copy a rule, then PPO on everything*, exactly like pongs and kongs. `tools/make_claim_clone.py --chow` takes the
+  best of the three pong/kong bots, and lets it play 10,000 deals with the chow rule against itself without chows. If the
+  rule loses, the new head starts from "never chow".
+- *The copy tries another answer about 10% of the time* in training, so PPO sees what both answers lead to.
+- *One question with all answers*, instead of asking "pong?" first and "chow?" afterwards. Asked one by one, the network
+  would have to say no to the pong without knowing whether the chow is any good.
+- *The lambda for chows is measured on its own*, because the effect of a chow may show later than that of a discard.
+- *What the new head looks at* was chosen by letting 18 designs copy the chow rule on the same 138,000 questions (a
+  one-off script, not in the repo). The first design had one layer and only saw the tile on offer: it found 52% of the
+  rule's chows. Seeing all three tiles of the run helped a bit (55%), a second layer helped more (65%). A third layer, more
+  weights or other extra inputs brought nothing on top. The same test on the pong/kong head showed no gain from a second
+  layer, so that one stays as it was.
+- *The network only plays against copies of itself*, as in the pong/kong plan, because other bots at the training table
+  didn't help in round 2. In self-play all four players chow, so the network also learns to play against people who chow.
+- *Finished when* (the same rule as for pongs and kongs): the new bot beats its parent over 10,000 deals on 3 seeds. A
+  control run gets the same extra training without chows, so we can tell "chows help" from "just more training".
+
+**Checks**
+- Old networks are untouched: with the old and the new code, one round of self-play and PPO gave exactly the same
+  hands, chips and weights, for a discard network and for a pong/kong network.
+- Asking the questions one by one and letting `BalancedChowBot` answer gives exactly the moves it makes by itself.
+- Self-play with almost no randomness plays the same hands as 4 bots at a table, with its own chows and with the fixed rule.
+- When a test pays the network to chow, PPO learns to chow; when it is paid to pass, it passes.
+- Hidden tiles of the other players never change a question. All parts together stay under 2M weights.
+- **A mistake found by a test:** the copy tool kept the epoch with the most equal answers. A rule that nearly always
+  passes is matched at once, so it kept epoch 1, long before the head was sure of anything. It now keeps the epoch that
+  fits the rule's answers *and* the wanted 10% of doubt best. (The pong/kong copy isn't affected: in a small run both ways
+  of choosing picked the last epochs.)
+- Rehearsal: all 24 commands of the training plan ran once in a tiny version on the processor, through
+  `tools/run_queue.py`. The first try stopped at the control run, because a parent that wasn't made by PPO has no critic of
+  its own. The copy tool now saves the starting critic in that case.
+
+**To start the training later:** the 24 lines of `runs/chow_queue.jsonl` (in the folder `da-san-yuan-chow`) go into the
+queue file: the copy, a check run of 60 rounds, 3 long runs, the tests and the control run. About 11 hours in all; that
+is an estimate from the round 2 runs, nothing was timed on the graphics card.
 
 ### 2026-12-28: The network can decide pongs and kongs (branch `learn-pong-kong`)
 

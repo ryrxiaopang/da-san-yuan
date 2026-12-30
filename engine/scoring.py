@@ -72,31 +72,32 @@ class Score:
 # --------------------------------------------------------------------------
 # Hand shapes
 # --------------------------------------------------------------------------
-@lru_cache(maxsize=200_000)
-def _all_sets(counts):
-    """Can these tiles (a tuple of 34 counts) be split completely into pongs and chows?"""
-    first = next((t for t in range(NUM_TILE_TYPES) if counts[t] > 0), None)
+def _all_sets(group):
+    """Can these tiles of one suit (9 counts), or the honours (7 counts), be split completely into pongs and chows?"""
+    first = next((i for i, count in enumerate(group) if count > 0), None)
     if first is None:
         return True
-    c = list(counts)
-    # Option 1: the lowest tile starts a pong.
-    if c[first] >= 3:
-        c[first] -= 3
-        if _all_sets(tuple(c)):
-            return True
-        c[first] += 3
-    # Option 2: the lowest tile starts a chow (only suited tiles, and not 8 or 9).
-    if is_suited(first) and number(first) <= 7 and c[first + 1] > 0 and c[first + 2] > 0:
-        c[first] -= 1
-        c[first + 1] -= 1
-        c[first + 2] -= 1
-        if _all_sets(tuple(c)):
-            return True
-    return False
+    # The lowest tile starts a pong ...
+    if group[first] >= 3 and _all_sets(group[:first] + (group[first] - 3,) + group[first + 1:]):
+        return True
+    # ... or a chow (only in a suit, and not from 8 or 9).
+    if len(group) < 9 or first > 6 or group[first + 1] == 0 or group[first + 2] == 0:
+        return False
+    a, b, c = group[first:first + 3]
+    return _all_sets(group[:first] + (a - 1, b - 1, c - 1) + group[first + 3:])
+
+
+@lru_cache(maxsize=None)
+def _pairs_left(group):
+    """The tiles of one suit, or the honours: 0 = they can be split into sets, 1 = into sets and one pair, 9 = neither."""
+    if sum(group) % 3 == 0:
+        return 0 if _all_sets(group) else 9
+    pairs = [i for i, count in enumerate(group) if count >= 2] if sum(group) % 3 == 2 else []
+    return 1 if any(_all_sets(group[:i] + (group[i] - 2,) + group[i + 1:]) for i in pairs) else 9
 
 
 def is_thirteen_orphans(counts, n_melds):
-    return (n_melds == 0
+    return (n_melds == 0 and counts[0] > 0 and counts[33] > 0          # (most hands stop here already)
             and all(counts[t] >= 1 for t in ORPHANS)
             and sum(counts[t] for t in ORPHANS) == 14)
 
@@ -111,13 +112,14 @@ def is_winning_shape(counts, n_melds):
         return False
     if is_thirteen_orphans(counts, n_melds):
         return True
-    for pair in range(NUM_TILE_TYPES):
-        if counts[pair] >= 2:
-            rest = list(counts)
-            rest[pair] -= 2
-            if _all_sets(tuple(rest)):
-                return True
-    return False
+    # No set mixes two suits, so look at one suit after the other. The same few tiles come up again and again, and
+    # _pairs_left() remembers its answers. That makes this quick.
+    pairs = 0
+    for first in (0, 9, 18, 27):                                       # (from 27 on: the honours)
+        pairs += _pairs_left(tuple(counts[first:first + 9]))
+        if pairs > 1:
+            return False
+    return pairs == 1
 
 
 def readings(counts):

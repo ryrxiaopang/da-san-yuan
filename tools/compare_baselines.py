@@ -18,6 +18,7 @@ throws odd tiles on purpose (temperature), and those are usually bad, so every w
 favourite anyway. What can improve its play is the rest of the direction.
 
 --claims looks at the pong/kong questions only (ml/decisions.py), and only at the direction for the claim head.
+--chows does the same for the questions where a chow is possible, and the chow head.
 """
 
 import argparse
@@ -29,7 +30,7 @@ import torch.nn.functional as F
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ml.model import VALUE_SCALE, load_model                                    # noqa: E402
-from ml.train_ppo import gae, some_rows                                         # noqa: E402
+from ml.train_ppo import chow_questions, gae, some_rows                         # noqa: E402
 from ml.train_reinforce import SelfPlay, choice_scores, critic_values, same_deal_baseline  # noqa: E402
 
 FIRST_DEAL = 900_000_000      # walls used by nothing else
@@ -69,24 +70,28 @@ def leave_out(direction, unwanted):
     return direction - (direction @ unwanted) / (unwanted @ unwanted) * unwanted
 
 
-def compare(model, critic, claims, workers, device, temperature=5.0, reference_batches=100, test_batches=20,
+def compare(model, critic, head, workers, device, temperature=5.0, reference_batches=100, test_batches=20,
             deals=256, repeats=8):
-    """Returns {way of scoring: tensor [test batches, 2]} with the two matches explained at the top of the
+    """head: None = the discards (and the whole network). "claim_head" or "chow_head" = that head and its questions.
+    Returns {way of scoring: tensor [test batches, 2]} with the two matches explained at the top of the
     file, and the match of the reference itself with "be more sure"."""
     for name, weight in model.named_parameters():
-        weight.requires_grad_(name.startswith("claim_head.") or not claims)
+        weight.requires_grad_(head is None or name.startswith(head + "."))
+    chows = "network" if head and getattr(model, "chow_head", None) is not None else None
     selfplay = SelfPlay(workers)
 
     def batch(number, ways_of_scoring):
         """Play one batch. Returns its rows and one advantage per row and way of scoring."""
         first = FIRST_DEAL + number * deals
         rows, chips = selfplay.play(model, range(first, first + deals), repeats, temperature, device,
-                                    claims="network" if claims else None, claim_rule=model.claim_rule)
+                                    claims="network" if head else None, claim_rule=model.claim_rule,
+                                    chows=chows, chow_rule=model.chow_rule)
         returns = chips[rows["game"], rows["seat"]] / VALUE_SCALE
         same_deal = same_deal_baseline(chips, repeats)[rows["game"], rows["seat"]] / VALUE_SCALE
         ways = ways_of_scoring(rows, returns, returns - same_deal)
-        if claims:                                    # only now: a critic's score also needs the discards in between
-            ask = rows["rule"] >= 0
+        if head:                                      # only now: a critic's score also needs the discards in between
+            chow = chow_questions(rows)
+            ask = chow if head == "chow_head" else (rows["rule"] >= 0) & ~chow
             rows, ways = some_rows(rows, ask), {name: way[ask] for name, way in ways.items()}
         return rows, ways
 
@@ -120,7 +125,9 @@ def main():
     ap.add_argument("--model", default="bc_model.pt")
     ap.add_argument("--critic", help="network whose body + value head is the critic (default: --model)")
     ap.add_argument("--critic-head", help="file with a further trained value head, as in ml/train_ppo.py")
-    ap.add_argument("--claims", action="store_true", help="score the pong/kong answers instead of the discards")
+    ap.add_argument("--claims", action="store_const", const="claim_head", dest="head",
+                    help="score the pong/kong answers instead of the discards")
+    ap.add_argument("--chows", action="store_const", const="chow_head", dest="head", help="the same for the chow answers")
     ap.add_argument("--temperature", type=float, default=5.0)
     ap.add_argument("--reference-batches", type=int, default=100)
     ap.add_argument("--test-batches", type=int, default=20)
@@ -131,18 +138,20 @@ def main():
 
     torch.manual_seed(0)
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    model = load_model(args.model, device, value_head=False, claim_head=None if args.claims else False)
-    if args.claims and model.claim_head is None:
-        ap.error("--claims needs a network with a claim head (tools/make_claim_clone.py)")
+    model = load_model(args.model, device, value_head=False, claim_head=None if args.head else False,
+                       chow_head=None if args.head else False)
+    if args.head and getattr(model, args.head, None) is None:
+        ap.error(f"this network has no {args.head} (tools/make_claim_clone.py makes one)")
     critic = load_model(args.critic or args.model, device, value_head=True)
     if args.critic_head:
         critic.value_head.load_state_dict(torch.load(args.critic_head, map_location=device,
                                                      weights_only=False)["value_head"])
-    match, sure = compare(model, critic, args.claims, args.workers, device, args.temperature,
+    match, sure = compare(model, critic, args.head, args.workers, device, args.temperature,
                           args.reference_batches, args.test_batches, args.deals, args.repeats)
 
     hands = args.deals * args.repeats
-    print(f"{args.model}, {'pongs and kongs' if args.claims else 'discards'}, temperature {args.temperature}: "
+    about = {None: "discards", "claim_head": "pongs and kongs", "chow_head": "chows"}[args.head]
+    print(f"{args.model}, {about}, temperature {args.temperature}: "
           f"reference from {args.reference_batches * hands:,} hands, "
           f"{args.test_batches} test batches of {hands:,} hands")
     print(f"  the reference itself matches 'be more sure' {sure:+.3f}")

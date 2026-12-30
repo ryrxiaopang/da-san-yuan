@@ -34,10 +34,9 @@ class PlayerView:
                             #   engine/game.py). Unlike the lists above, these use absolute seats
 
 
-def view_for(game, seat):
-    """Build the PlayerView for `seat` from a Game."""
-    order = [(seat + k) % 4 for k in range(4)]            # me, next, opposite, previous
-    players = [game.players[s] for s in order]
+def view_for(game, seat, legal=None):
+    """Build the PlayerView for `seat` from a Game. legal: game.legal_actions(seat), if you have just asked for it."""
+    players = game.players[seat:] + game.players[:seat]   # me, next, opposite, previous
 
     # The most recent discard by anyone (discards remember the turn they were made on).
     last, last_turn = None, -1
@@ -62,6 +61,6 @@ def view_for(game, seat):
         offer_tile=game.offer_tile if game.phase in ("claim", "rob") else None,
         offer_from=(game.offer_from - seat) % 4 if game.phase in ("claim", "rob") else None,
         drawn=game.drawn if game.phase == "turn" else None,
-        legal=game.legal_actions(seat),
+        legal=game.legal_actions(seat) if legal is None else legal,
         history=tuple(game.log),
     )

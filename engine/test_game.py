@@ -62,11 +62,22 @@ def test_same_seed_same_hand():
 def test_illegal_move_is_refused():
     game = Game(seed=1)
     missing = next(t for t in range(34) if game.players[0].hand[t] == 0)
-    try:
-        game.apply(0, Action("discard", missing))
-        assert False, "discarding a tile you don't have must fail"
-    except ValueError:
-        pass
+    for legal in (None, game.legal_actions(0)):                # also if the legal moves are handed over
+        try:
+            game.apply(0, Action("discard", missing), legal)
+            assert False, "discarding a tile you don't have must fail"
+        except ValueError:
+            pass
+
+
+def test_handing_over_the_legal_moves_changes_nothing():
+    """apply() doesn't work out the legal moves again if it gets them. The game must go on exactly the same."""
+    for seed in range(100):
+        rng, game = random.Random(seed), Game(dealer=seed % 4, prevailing=(seed // 4) % 4, seed=seed)
+        while not game.is_over():
+            options = game.legal_actions(game.to_act())
+            game.apply(game.to_act(), WIN if WIN in options else rng.choice(options), options)
+        assert game.result == play_random_hand(seed).result
 
 
 # ------------------------------------------------------------ random play
@@ -89,6 +100,24 @@ def test_random_hands_keep_every_rule(hands=2000):
 
 
 # ------------------------------------------------------------ claims
+def test_i_may_chow_every_run_that_i_can_make():
+    """legal_actions() has a ready-made list of the runs for every tile. Here they are looked for one by one."""
+    dice, chows = random.Random(0), 0
+    for _ in range(3000):
+        game, tile = Game(seed=0), dice.randrange(34)
+        game.phase, game.offer_tile, game.offer_from = "claim", tile, 3                 # seat 0 is the next player
+        hand = game.players[0].hand = [dice.choice([0, 0, 1, 1, 2]) for _ in range(34)]
+        expected = []
+        for low in range(27):
+            run = [low, low + 1, low + 2]
+            if low % 9 <= 6 and tile in run and all(x == tile or hand[x] > 0 for x in run):
+                expected.append(Action("chow", low))
+        assert [a for a in game.legal_actions(0) if a.kind == "chow"] == expected
+        assert not any(a.kind == "chow" for seat in (1, 2, 3) for a in game.legal_actions(seat))
+        chows += len(expected)
+    assert chows > 500
+
+
 def test_only_next_player_may_chow_and_win_beats_pong():
     """Search random hands for a discard that one player can win on while another can pong,
     answer win + pong, and check the win is the one that happens."""

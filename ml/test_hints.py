@@ -1,4 +1,4 @@
-"""Tests for ml/hints.py, ml/train_hints.py and HintNet.   Run:  python -m pytest ml/test_hints.py -q"""
+"""Tests for ml/hints.py, ml/train_hints.py and the two hint networks.   Run:  python -m pytest ml/test_hints.py -q"""
 
 import dataclasses
 
@@ -10,14 +10,16 @@ from engine.game import Game
 from ml import playouts, train_hints
 from ml.discard_values import DEALT_IN, WON, discard_values
 from ml.encode import NUM_PLANES
-from ml.hints import SWAPS, TILE_LINES, ask, quick_values
-from ml.model import HINTS, VALUE_SCALE, HintNet
+from ml.hints import SWAPS, TILE_LINES, ask, load_hint_net, quick_values
+from ml.model import HINT_NETS, HINTS, VALUE_SCALE, EqualHintNet, HintNet
 from ml.packed import unpack_states
 from ml.playouts import favourite_tile, input_grids, play_to_the_end
 from ml.test_encode import views_from_a_hand
 from ml.test_playouts import small_bot
+from ml.test_views import without_names
 from ml.train_hints import (LATER_SHARE, NOT_IN_HAND, Position, answers_from, better_answers, check, collect, loss_of, new_hint_net,
                             play_out, swap_suits)
+from ml.views import PLACE, random_views, show
 
 
 @pytest.fixture(scope="module")
@@ -76,9 +78,12 @@ def test_the_answers_add_up_to_the_chips():
     assert in_hand[0].nonzero().flatten().tolist() == [3, 7]
 
 
-def test_a_new_hint_net_knows_what_the_bot_knows(bot):
-    """Same body, but it says 0 about everything until it is trained."""
-    hint_net, _ = new_hint_net(bot, dropout=0.0)
+@pytest.mark.parametrize("kind", ["suitgrid", "equalviews"])
+def test_a_new_hint_net_knows_what_the_bot_knows(tmp_path, kind):
+    """Same type and same body, but it says 0 about everything until it is trained."""
+    bot = small_bot(tmp_path, claims="network", seed=6, model_type=kind)
+    hint_net, its_kind, size = new_hint_net(bot, dropout=0.0)
+    assert (its_kind, size) == (kind, {"channels": 16, "blocks": 1}) and isinstance(hint_net, HINT_NETS[kind])
     states = torch.rand(2, NUM_PLANES, 34)
     assert torch.equal(hint_net.blocks[0].conv1.weight, bot.model.blocks[0].conv1.weight)
     assert torch.equal(hint_net.eval()(states), torch.zeros(2, len(HINTS), 34))
@@ -93,7 +98,7 @@ def test_swapped_suits_are_the_same_hand_in_other_tiles():
         others = [dataclasses.replace(
             view, hand=[new_name[t] for t in view.hand], last_discard=new_name[view.last_discard], drawn=new_name[view.drawn],
             discards=[[new_name[t] for t in tiles] for tiles in view.discards], melds=[[new_name[t] for t in tiles] for tiles in view.melds],
-            legal=[dataclasses.replace(a, tile=new_name[a.tile]) for a in view.legal]) for view in views]
+            legal=[a._replace(tile=new_name[a.tile]) for a in view.legal]) for view in views]
         version = grids.clone()
         version[:, :TILE_LINES] = grids[:, :TILE_LINES, way]
         assert torch.equal(version, input_grids(others))
@@ -118,6 +123,25 @@ def test_quick_values_are_the_same_for_the_same_hand_in_other_tiles(monkeypatch)
     version[:, :TILE_LINES] = grids[:, :TILE_LINES, way]
     assert torch.allclose(ask(hint_net, version), ask(hint_net, grids)[:, :, way], atol=1e-5)
     assert not torch.allclose(hint_net(version), hint_net(grids)[:, :, way], atol=1e-3)
+
+
+def test_the_equal_hint_net_needs_only_one_look(monkeypatch):
+    """EqualHintNet says the same about a table in all 2,304 equal views, whatever its weights are. HintNet doesn't."""
+    monkeypatch.setattr(playouts, "likes_short_numbers", lambda: False)            # no small rounding differences
+    grids = torch.cat([input_grids([view for _, view in views_from_a_hand(seed=seed)]) for seed in (4, 5, 6)])
+    torch.manual_seed(0)
+    view = random_views(len(grids))
+    seen, _, _ = show(grids, grids[:, 0] > 0, None, view)                          # the same tables in other views
+    for kind, network in HINT_NETS.items():
+        hint_net = network(NUM_PLANES, channels=16, blocks=1).eval()
+        with torch.no_grad():
+            plain = hint_net(grids)
+            there = hint_net(seen).gather(2, PLACE[view][:, None].expand(-1, len(HINTS), -1))                   # back to the real tiles
+        same = torch.allclose(without_names(there.flatten(0, 1)), without_names(plain.flatten(0, 1)), rtol=1e-4, atol=1e-4)
+        assert same == (kind == "equalviews")
+        assert plain.std(dim=2).min() > 0.001                                      # it does say something else about every tile
+        if same:
+            assert torch.equal(ask(hint_net, grids), plain)
 
 
 def test_quick_values_look_like_the_exact_ones(bot):
@@ -163,7 +187,8 @@ def test_the_loss_counts_shared_luck_less():
     assert loss_of(all_too_high, answers, in_hand, shared_weight=0.1).item() == pytest.approx(0.1 * 4, rel=1e-5)
 
 
-def test_it_learns_the_average_of_lucky_and_unlucky_results():
+@pytest.mark.parametrize("network", [HintNet, EqualHintNet])
+def test_it_learns_the_average_of_lucky_and_unlucky_results(network):
     """Two positions, each with many different endings. The network can't know which one comes, so it should
     end up with the average, and see which discard is better."""
     torch.manual_seed(0)
@@ -172,7 +197,7 @@ def test_it_learns_the_average_of_lucky_and_unlucky_results():
     states[1, 0, [1, 2]] = 1
     states[1, 40, 5] = 1
     average = torch.tensor([[8.0, -4.0], [0.0, 12.0]])           # chips of tile 1 and tile 2, in the two positions
-    hint_net = HintNet(NUM_PLANES, channels=16, blocks=1)
+    hint_net = network(NUM_PLANES, channels=16, blocks=1)
     optimizer = torch.optim.Adam(hint_net.parameters(), lr=3e-3)
     for _ in range(300):
         which = torch.randint(2, (128,))
@@ -189,20 +214,19 @@ def test_it_learns_the_average_of_lucky_and_unlucky_results():
     assert torch.allclose(said, average, atol=3.0), said
 
 
-def test_the_whole_command(tmp_path, monkeypatch, bot):
+@pytest.mark.parametrize("kind, seed", [("suitgrid", 6), ("equalviews", 0)])      # (with these somebody wins now and then)
+def test_the_whole_command(tmp_path, monkeypatch, kind, seed):
     """On a tiny scale. Run again, it uses the positions it has already collected."""
-    small_bot(tmp_path, claims="network", seed=6)                      # saves small.pt
+    small_bot(tmp_path, claims="network", seed=seed, model_type=kind)  # saves small.pt
     command = ["--bot", f"net:{tmp_path / 'small.pt'}", "--hands", "12", "--test-hands", "6", "--part", "6", "--passes", "1",
                "--batch", "8", "--device", "cpu", "--out", str(tmp_path / "hints.pt")]
     train_hints.main(command)
     assert {file.name for file in tmp_path.glob("hints_data_*")} == {"hints_data_test.pt", "hints_data_0.pt", "hints_data_1.pt"}
     monkeypatch.setattr(train_hints, "collect_all", None)              # collecting again would crash
     train_hints.main(command)
-    saved = torch.load(tmp_path / "hints.pt")
-    hint_net = HintNet(saved["num_planes"], **saved["size"])
-    hint_net.load_state_dict(saved["state_dict"])
-    test = torch.load(tmp_path / "hints_data_test.pt")["columns"]
-    assert check(hint_net.eval(), test, "cpu")["loss"] == pytest.approx(saved["check"]["loss"])
+    hint_net, test = load_hint_net(tmp_path / "hints.pt"), torch.load(tmp_path / "hints_data_test.pt")["columns"]
+    assert isinstance(hint_net, HINT_NETS[kind])
+    assert check(hint_net, test, "cpu")["loss"] == pytest.approx(torch.load(tmp_path / "hints.pt")["check"]["loss"])
     with pytest.raises(SystemExit, match="other settings"):
         train_hints.main(command + ["--keep", "0.5"])
 
