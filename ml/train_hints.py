@@ -14,8 +14,8 @@ One such ending is mostly luck, and the network can't see the hidden tiles that 
 say the AVERAGE over everything that could be hidden, and that is exactly what we want to know. (The hidden tiles are only
 used to make the answers. No hand reader is needed, and so none of its errors get in.)
 
-People don't play like the bot, so the network must also know hands in which a player threw something odd. Therefore we stop a
-second time later in one of the hands that were played out: after a random discard of the same player.
+People don't play like the bot, so the network must also know hands in which a player threw something odd. Therefore we also stop at
+some later moments in the hands that were played out: the same player, after a random discard.
 
 Stopping is no problem: run the same command again and it carries on. It keeps what it needs for that next to --out, in
 *_data_0.pt, *_data_1.pt, ... Delete those to start from zero, for example for a new bot.
@@ -47,6 +47,7 @@ from tools.evaluate import deal_setup, make_bot            # noqa: E402
 FIRST_DEAL = 900_000_000           # walls for the hint network: never used for anything else
 FIRST_TEST_DEAL = 950_000_000
 SIDE_BY_SIDE = 64                  # hands played at the same time (each one branches into about 45 playouts)
+LATER_SHARE = 0.02                 # about 50 moments follow after every position, so this gives about one new position for each
 NOT_IN_HAND = -1                   # in the column "ending", for tiles this player doesn't have
 SHARED_WEIGHT = 0.1                # see loss_of(); 1 = the ordinary squared error
 
@@ -69,24 +70,24 @@ def play_out(positions, bot, rng):
       results: [positions, 5, 34] whole numbers, see what_happened() in ml/discard_values.py
       turns:   [positions, 34] how many more tiles this player threw in each of these hands
       next_turns: all those later moments, as (game, view): hand by hand, in the order of `turns`
-      later:   for every position (if possible) one of those moments as a new position
+      later:   a small share of those moments (LATER_SHARE) as new positions
     """
-    games, start_of, moments = [], {}, {}
+    games, start_of, moments, later = [], {}, {}, []
     for number, position in enumerate(positions):
         for tile in sorted(set(position.view.hand)):
             game = imagined_game(position.view, position.hands, position.wall)
             game.apply(position.view.seat, Action("discard", tile))
             games.append(game)
             start_of[id(game)], moments[id(game)] = (number, tile), []
-    later, seen = {}, np.zeros(len(positions))
 
     def remember(game, view):
         number, _ = start_of[id(game)]
         if view.seat == positions[number].view.seat:
             moments[id(game)].append(view)
-            seen[number] += 1
-            if rng.random() < 1 / seen[number]:                 # in the end, each of these moments had the same chance
-                later[number] = Position(game, view)
+            # The same chance for every moment. Not "one moment from every position": short hands would count too much, and in
+            # those somebody was strong (see random_position() in tools/check_discard_values.py).
+            if rng.random() < LATER_SHARE:
+                later.append(Position(game, view))
 
     play_to_the_end(games, bot, at_discard=remember)
     results = torch.zeros(len(positions), 5, NUM_TILE_TYPES, dtype=torch.int8)
@@ -96,7 +97,7 @@ def play_out(positions, bot, rng):
         number, tile = start_of[id(game)]
         results[number, :, tile] = torch.tensor(what_happened(game, positions[number].view), dtype=torch.int8)
         turns[number, tile] = len(moments[id(game)])
-    return results, turns, [(game, view) for game in games for view in moments[id(game)]], list(later.values())
+    return results, turns, [(game, view) for game in games for view in moments[id(game)]], later
 
 
 def packed_views(views):

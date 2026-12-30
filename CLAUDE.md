@@ -74,13 +74,17 @@ table did not help: self-play only was at least as good and faster. It gave `run
 balanced bot. Checks during training (2,000 deals) are only for spotting broken runs; quote 10,000-deal scores.
 Tuning PPO (2026-12-29: KL penalty, exploration, reward scaling, learning rate) gave no big win. The best pair, KL weight 0
 and temperature 8, is at most slightly better than KL 0.005 and temperature 5. Round 3 (300 more rounds with it, 3 seeds) beats
-the round 2 bot by +0.12 to +0.16 (100,000 deals each). **Best bot: `runs/r3_s2.pt`.**
-Pong and kong (2026-12-28, step 3 of the roadmap): the code for letting the network decide them is ready and
-tested (`ml/decisions.py`, `tools/make_claim_clone.py`). The training runs come next, with the tuned settings. Details in PROGRESS.md.
+the round 2 bot by +0.12 to +0.16 (100,000 deals each). It gave `runs/r3_s2.pt`.
+**Pong and kong (step 3 of the roadmap, 2026-12-31): the network decides them, and does it better than the fixed rule.** Three runs
+from `r3_s2` with a copy of the balanced bot's rule beat their start by +0.16 to +0.18 and the balanced bot by +1.24 to +1.27. Most of
+that is the better rule and better discards; the own pongs and kongs beat a control run with the fixed rule by +0.08. The
+average of the three networks is better than each of them, and 300 more rounds with the faster recipe (branch `faster-learning`) gave another
++0.12. **Best bot: `claims2_3.pt`.** Details in PROGRESS.md.
 Explaining discards (2026-12-28, for the learning platform): `tools/explain_discards.py` gives every possible discard a
-value in chips, with a margin of error and the reason. Checked against the real hidden hands on 2,000 positions: the gaps between
-discards have the right size (slope 0.99 ± 0.12), the values themselves are a little too high (+0.31 ± 0.28 chips), and the chances to
-win or deal in are within about 1 percentage point. Also works for bots that decide their own pongs and kongs.
+value in chips, with a margin of error and the reason. Checked against the real hidden hands on 2,000 positions with two bots: the gaps
+between discards have the right size (slope 1.01 ± 0.09 and 0.99 ± 0.13), the values are right on average (+0.10 ± 0.21 chips off, both
+bots together), and the chances to win or deal in are within about 1 percentage point. Also works for bots that decide their own pongs and
+kongs; `claims_avg` has its own hand reader.
 The old Rust project lives on the `old` branch.
 
 ## Decisions already made
@@ -182,8 +186,11 @@ The old Rust project lives on the `old` branch.
     the reader of `bppo_s0` has only 76% of its skill left on the first pong/kong bot, and 75 to 85% on the rule-based bots.
   - "Clearly worse" = the gap is more than 1.5 times its 95% margin, so it isn't luck (it can still be small).
     Otherwise say "too close to call". **At least 1,000 worlds for advice:** with fewer, the gaps that look big are partly luck.
-  - Compare discards by their gaps. The value itself can be off by about half a chip (late in a hand 1 chip) on top of its margin,
-    about the same for every discard of the hand.
+  - Compare discards by their gaps. The values are right on average over many hands, but in a single hand the imagined hands can be a
+    bit off, which moves all discards of that hand up or down together.
+  - **Pick test positions before you know how the hand ends:** draw a turn number first, then play. Playing a hand and picking one of its
+    discards gives short hands too much weight, and those are the hands in which somebody was strong. That mistake made honest values look
+    0.2 to 0.3 chips too high (2026-12-31).
   - All of this plays hands with `ml/playouts.py`, which must play exactly like `NetworkBot`: it asks the network about pongs and
     kongs too if the bot decides those itself. **When the bot learns to decide more (chow), change it there too.** Its test compares the two.
   - **Quick version for a hint button (`ml/hints.py`, small trial only):** a "hint network" learns from hands in which every discard was played out with
@@ -284,7 +291,8 @@ One row per discard, from all 4 bots, each from that bot's own point of view.
 | `ml/read_hands.py` | The hand reader at work: guesses the three hidden hands, one tile at a time, from a `PlayerView`. Tests in `ml/test_read_hands.py`. |
 | `ml/train_reader.py` | Trains the hand reader on self-play of a bot. Can be stopped and started again. |
 | `tools/explain_discards.py` | Shows one position with the value of every discard and says in words why. `--json` for the learning platform. Tests in `tools/test_explain_discards.py`. |
-| `tools/check_discard_values.py` | Are the values honest? Compares them with playouts that use the real hidden hands, over many positions. |
+| `tools/check_discard_values.py` | Are the values honest, and above all the gaps between them? Compares them with playouts that use the real hidden hands, over many positions. |
+| `tools/check_zero_sum.py` | Are the values too high or too low? A sharper test for only that: the chips of the four players add up to 0, so their four estimates must too, on average. Doesn't need the real hands. |
 | `ml/hints.py` | Quick chip values from one look at the table, for a hint button: `quick_values(view, hint_net)`. The same kind of list as `ml/discard_values.py`, but less exact. Tests in `ml/test_hints.py`. |
 | `ml/train_hints.py` | Trains the hint network: throws every discard, plays on with the real hidden tiles, and lets the network learn the average from what the player sees. Can be stopped and started again. |
 | `tools/check_hints.py` | How exact are the quick values? Compares them with a saved check of the exact way, and saves the margins of error with the network. Tests in `tools/test_check_hints.py`. |
@@ -315,7 +323,7 @@ ml/       encode.py, model.py, decisions.py, packed.py, tables.py, train_bc.py, 
 tools/    crosscheck_old_data.py, play_bots.py, merge_data.py, verify_bc.py, analyze_bc.py,
           evaluate.py, test_evaluate.py, analyze_value.py, compare_baselines.py, run_queue.py,
           make_balanced_clone.py, make_claim_clone.py, analyze_claims.py, test_claims.py,
-          explain_discards.py, check_discard_values.py, test_explain_discards.py, check_hints.py, test_check_hints.py
+          explain_discards.py, check_discard_values.py, check_zero_sum.py, test_explain_discards.py, check_hints.py, test_check_hints.py
 ```
 
 ## Commands
@@ -373,17 +381,17 @@ PPO round 2, carrying on from an earlier PPO bot with the critic it trained (abo
 ```bash
 python ml/train_ppo.py --resume --init runs/bppo_s0.pt --critic runs/balanced_clone/clone_with_critic.pt --critic-head runs/bppo_s0_resume.pt --baseline critic --gae-lambda 0.5 --kl-weight 0.005 --iterations 300 --seed 13 --workers 14 --check-every 100 --check-vs balanced --out runs/r2_selfplay_s0.pt
 ```
-PPO round 3 with the tuned settings (about 55 minutes; the best bot so far):
+PPO round 3 with the tuned settings (about 55 minutes):
 ```bash
 python ml/train_ppo.py --resume --init runs/r2_selfplay_s0.pt --critic runs/balanced_clone/clone_with_critic.pt --critic-head runs/r2_selfplay_s0_resume.pt --baseline critic --gae-lambda 0.5 --kl-weight 0 --temperature 8 --iterations 300 --seed 32 --workers 14 --check-every 100 --check-vs balanced --out runs/r3_s2.pt
 ```
-Pong and kong (first the copy of a fixed rule, about 70 minutes; then PPO on discards and claims, about 80 minutes per seed).
-If PPO uses another `--temperature` than 5, give the copy tool the same one:
+Pong and kong, as used for `claims_s0` (first the copy of a fixed rule, about 70 minutes; then PPO on discards and claims, about
+80 minutes per seed). The copy tool needs the same `--temperature` as PPO:
 ```bash
-python tools/make_claim_clone.py --parent runs/r2_selfplay_s0.pt --critic runs/balanced_clone/clone_with_critic.pt --out runs/claims --workers 14
-python ml/train_ppo.py --resume --init runs/claims/clone.pt --critic runs/balanced_clone/clone_with_critic.pt --critic-head runs/claims/critic_head.pt --baseline critic --gae-lambda 0.5 --kl-weight 0.005 --claim-lr 2e-4 --iterations 300 --seed 21 --workers 14 --check-every 100 --check-vs net:runs/claims/parent_rule.pt --out runs/claims_s0.pt
-python tools/evaluate.py --bot net:runs/claims_s0.pt --vs net:runs/claims/parent.pt --deals 10000 --workers 14      # better than the bot it started from?
-python tools/evaluate.py --bot net:runs/claims_s0.pt --vs net-rule:runs/claims_s0.pt --deals 10000 --workers 14      # what do its own pongs and kongs bring?
+python tools/make_claim_clone.py --parent runs/r3_s2.pt --critic runs/balanced_clone/clone_with_critic.pt --temperature 8 --out runs/claims --workers 14 --deals 100000
+python ml/train_ppo.py --resume --init runs/claims/clone.pt --critic runs/balanced_clone/clone_with_critic.pt --critic-head runs/claims/critic_head.pt --baseline critic --gae-lambda 0.5 --kl-weight 0 --temperature 8 --claim-lr 2e-4 --iterations 300 --seed 21 --workers 14 --check-every 100 --check-deals 10000 --check-vs net:runs/claims/parent_rule.pt --out runs/claims_s0.pt
+python tools/evaluate.py --bot net:runs/claims_s0.pt --vs net:runs/claims/parent_rule.pt --deals 100000 --workers 14      # better than the bot it started from?
+python tools/evaluate.py --bot net:runs/claims_s0.pt --vs net-rule:runs/claims_s0.pt --deals 100000 --workers 14      # what do its own pongs and kongs bring?
 python tools/analyze_claims.py runs/claims_s0.pt --hands 10000 --workers 14      # which pongs and kongs does it take, and do they pay?
 ```
 Many long runs in a row, unattended (the queue file format is explained at the top of the script):
@@ -402,6 +410,7 @@ python ml/train_reader.py --bot net:runs/bppo_s0.pt --hands 100000 --test-hands 
 python ml/train_reader.py --bot net:runs/bppo_s0.pt --hands 10000 --channels 64 --blocks 4 --passes 8 --out runs/reader_small.pt      # small one, 25 minutes on one CPU core
 python tools/explain_discards.py --bot net:runs/bppo_s0.pt --reader runs/reader.pt --deal 800000029 --seat 1 --turn 12 --worlds 1000 --workers 14
 python tools/check_discard_values.py --bot net:runs/bppo_s0.pt --reader runs/reader.pt --positions 2000 --worlds 64 --workers 14      # are the values honest?
+python tools/check_zero_sum.py --bot net:runs/bppo_s0.pt --reader runs/reader.pt --hands 5000 --workers 14      # too high or too low? (sharper)
 ```
 Quick chip values for a hint button (one small trial so far, see PROGRESS.md):
 ```bash

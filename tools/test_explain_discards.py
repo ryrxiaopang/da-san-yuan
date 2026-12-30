@@ -1,15 +1,21 @@
-"""Tests for tools/explain_discards.py and tools/check_discard_values.py.
+"""Tests for tools/explain_discards.py and the two checks, tools/check_discard_values.py and tools/check_zero_sum.py.
 Run:  python -m pytest tools/test_explain_discards.py -q"""
 
+import itertools
 import json
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import torch
 
+from engine.imagine import hidden_hand_sizes, unseen_tiles
 from engine.tiles import parse_tiles
 from ml.discard_values import DiscardValue
+from ml import playouts
 from ml.test_playouts import small_bot
-from tools.check_discard_values import slope
+from tools import check_discard_values, check_zero_sum
+from tools.check_discard_values import random_position, slope
 from tools.explain_discards import as_json, find_position, main_reason, show_position, table_of, why
 
 
@@ -85,3 +91,66 @@ def test_slope():
         first, second = (size * truth + rng.normal(0, 3, size=truth.shape) for _ in range(2))
         result, margin = slope(list(zip(first, second, truth)))
         assert result == pytest.approx(1 / size, abs=0.05) and 0 < margin < 0.05
+
+
+def test_every_discard_has_the_same_chance_of_being_checked(monkeypatch):
+    """Every second hand has 20 discards, the others have 60. So 3 of 4 discards are from long hands, and 3 of 4 picks must be too.
+    (Playing a hand and picking one of its discards would give 2 of 4: that makes the opponents look too strong.)"""
+    lengths = itertools.cycle([20, 60])
+    game = SimpleNamespace(players=[SimpleNamespace(hand=[])] * 4)
+
+    def pretend_to_play(games, bot, at_discard):
+        length = next(lengths)
+        for turn in range(length):
+            at_discard(game, SimpleNamespace(seat=0, length=length, turn=turn))
+
+    monkeypatch.setattr(check_discard_values, "play_to_the_end", pretend_to_play)
+    picked = [random_position(None, number * check_discard_values.DEALS_EACH)[0] for number in range(4000)]
+    long_ones = [view.turn for view in picked if view.length == 60]
+    assert len(long_ones) / len(picked) == pytest.approx(0.75, abs=0.03)
+    assert np.bincount(np.array(long_ones) // 20) / len(long_ones) == pytest.approx([1 / 3] * 3, abs=0.04)
+
+
+def test_a_position_to_check_is_a_real_one(tmp_path):
+    bot = small_bot(tmp_path)
+    view, hands, _ = random_position(bot, 960)
+    again, same_hands, _ = random_position(bot, 960)
+    assert view.phase == "turn" and view == again and hands == same_hands            # the same number, the same position
+    # The real hands of the other three: nobody holds tiles we can see, and with 0 to 4 sets on the table they have 13 to 1 tiles.
+    assert [sum(hand) for hand in hands] == hidden_hand_sizes(view)
+    unseen = unseen_tiles(view)[0]
+    assert all(sum(hand[tile] for hand in hands) <= unseen[tile] for tile in range(34))
+
+
+def test_zero_sum_check_adds_up(tmp_path, monkeypatch):
+    """Let the tool "imagine" exactly the REAL hidden tiles. Every playout then goes just like the real hand went, so every value is what
+    that player really got, and the four of them add up to exactly 0 in every hand."""
+    bot, real = small_bot(tmp_path, claims="network", seed=1), {}
+
+    def play_and_peek(games, bot, at_discard=None):
+        def peek(game, view):
+            hands = [list(game.players[(view.seat + k) % 4].hand) for k in (1, 2, 3)]
+            real[id(view)] = view, hands, game.wall[game.front:game.back]
+            at_discard(game, view)
+
+        playouts.play_to_the_end(games, bot, at_discard=at_discard and peek)
+
+    monkeypatch.setattr(playouts, "likes_short_numbers", lambda: False)
+    monkeypatch.setattr(torch, "set_num_threads", lambda number: None)
+    monkeypatch.setattr(check_zero_sum, "BLOCK", 16)
+    monkeypatch.setattr(check_zero_sum, "load_bot", lambda name: bot)
+    monkeypatch.setattr(check_zero_sum, "load_reader", lambda name: None)
+    monkeypatch.setattr(check_zero_sum, "play_to_the_end", play_and_peek)
+    monkeypatch.setattr(check_zero_sum, "imagine_worlds", lambda view, reader, worlds, rng: [real[id(view)][1:]] * worlds)
+    lines = check_zero_sum.check_block((0, 2, "bot", "reader"))
+    assert len(lines) > 3 and {players for _, players, _ in lines} <= {1, 2, 3, 4}
+    assert [total for *_, total in lines] == [0] * len(lines)
+
+
+def test_zero_sum_check_finds_values_that_are_too_high():
+    rng = np.random.default_rng(0)
+    players = rng.integers(1, 5, size=4000)                             # how many of the four numbers are estimates
+    totals = 0.5 * players + rng.normal(0, 10 * np.sqrt(players))       # each of them half a chip too high, and a lot of luck
+    off, margin = check_zero_sum.too_high([(7, *line) for line in zip(players, totals)])
+    assert margin == pytest.approx(1.96 * 10 / np.sqrt(players.sum()), rel=0.1)
+    assert off == pytest.approx(0.5, abs=1.5 * margin)

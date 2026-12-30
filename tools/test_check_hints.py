@@ -51,9 +51,9 @@ def test_the_whole_way(tmp_path, monkeypatch):
     torch.save({"state_dict": build_model("suitgrid", READER_PLANES, **size).state_dict(), "num_planes": READER_PLANES,
                 "model_type": "suitgrid", "size": size}, reader)
     torch.save({"state_dict": HintNet(NUM_PLANES, **size).state_dict(), "num_planes": NUM_PLANES, "size": size, "hints": HINTS}, hints)
-    positions = [check_position((deal, 4, f"net:{tmp_path / 'small.pt'}", reader, False)) for deal in (3, 4, 5)]
+    positions = [check_position((deal, 4, f"net:{tmp_path / 'small.pt'}", reader, False)) for deal in (0, 100, 200)]
     torch.save(positions, check)
-    views = [random_position(bot, deal, np.random.default_rng(deal))[0] for deal in (3, 4, 5)]
+    views = [random_position(bot, deal)[0] for deal in (0, 100, 200)]
     with pytest.raises(ValueError, match="check_hints"):                     # nobody knows yet how exact it is
         quick_values(views[0], load_hint_net(hints))
     main([hints, check])

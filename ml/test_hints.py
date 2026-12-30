@@ -16,7 +16,7 @@ from ml.packed import unpack_states
 from ml.playouts import favourite_tile, input_grids, play_to_the_end
 from ml.test_encode import views_from_a_hand
 from ml.test_playouts import small_bot
-from ml.train_hints import (NOT_IN_HAND, Position, answers_from, better_answers, check, collect, loss_of, new_hint_net,
+from ml.train_hints import (LATER_SHARE, NOT_IN_HAND, Position, answers_from, better_answers, check, collect, loss_of, new_hint_net,
                             play_out, swap_suits)
 
 
@@ -44,9 +44,9 @@ def test_the_bots_own_discard_ends_like_the_real_hand(bot):
         assert (ending[favourite_tile(bot, view)] == WON) == (game.result.winner == view.seat)
         assert tai[favourite_tile(bot, view)] == (game.result.score.tai if game.result.winner == view.seat else 0)
         assert [tile for tile in range(34) if ending[tile] != NOT_IN_HAND] == sorted(set(view.hand))
-    # The later positions: the same player, further on in a hand that began in the same way.
+    # The later positions, a fixed share of all later moments: the same player, further on in a hand that began in the same way.
     starts = {(tuple(p.view.history), p.view.seat) for p in positions}
-    assert len(later) > 10
+    assert len(later) > 10 and len(later) / len(next_turns) == pytest.approx(LATER_SHARE, rel=0.5)
     for position in later:
         history = tuple(position.view.history)
         assert any((history[:n], position.view.seat) in starts for n in range(len(history)))
