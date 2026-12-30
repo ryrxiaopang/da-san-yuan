@@ -257,7 +257,16 @@ with what that player can see. (If the hand is over before a player gets there, 
 tiles is not in the way here, so it takes about a quarter of the time to get the same margin, and it doesn't need the real hands at all. A test lets
 the tool "imagine" exactly the real tiles: then the four values must add up to exactly 0 in every hand, and they do.
 
-First result (`claims_avg`, 772 hands, 8 worlds for each player, still running): the values are too high by +0.15 ± 0.38 chips.
+Result for `claims_avg` (3,010 hands, 11,313 positions, 8 worlds for each player, 70 minutes on one CPU core): **+0.13 ± 0.20 chips**. So the
+values are right as far as we can tell: the real error is very likely between −0.07 and +0.33 chips. The imagined opponents are as strong as the real ones:
+0.007 ± 0.015 steps further from ready, and 0.3 ± 0.45 percentage points fewer of them are ready.
+
+| When | Hands | Estimate too high by |
+|---|---|---|
+| 1st to 5th discard | 1,214 | +0.09 ± 0.27 |
+| 6th to 10th | 1,062 | +0.10 ± 0.36 |
+| 11th to 15th | 567 | +0.26 ± 0.55 |
+| 16th or later | 167 | +0.37 ± 0.87 |
 
 **What else used this way of picking?** The hand reader learns from a fixed share of all discards, which is fair. Two small numbers from
 2026-12-29 change: the imagined opponents are not "a little too weak" (+0.05 ± 0.02 steps further from ready than real ones), but

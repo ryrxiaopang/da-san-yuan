@@ -86,8 +86,9 @@ is right, and hard to beat. The network copies it badly from few hands, so `--ch
 Explaining discards (2026-12-28, for the learning platform): `tools/explain_discards.py` gives every possible discard a
 value in chips, with a margin of error and the reason. Checked against the real hidden hands on 2,000 positions with two bots: the gaps
 between discards have the right size (slope 1.01 ± 0.09 and 0.99 ± 0.13), the values are right on average (+0.10 ± 0.21 chips off, both
-bots together), and the chances to win or deal in are within about 1 percentage point. Also works for bots that decide their own pongs, kongs
-and chows, and for the `equalviews` networks. `claims_avg` has its own hand reader; the final bot needs one too.
+bots together; +0.13 ± 0.20 in a second, sharper check), and the chances to win or deal in are within about 1 percentage point. Also works for
+bots that decide their own pongs, kongs and chows, and for the `equalviews` networks. `claims_avg` has its own hand reader; the final bot needs
+one too.
 The old Rust project lives on the `old` branch.
 
 ## Decisions already made
