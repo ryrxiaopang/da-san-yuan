@@ -46,6 +46,8 @@ happens. The change up to that point is the work of the answer alone.
                     idea as --gae-lambda). That is much less noisy.
     --critic-results        the critic guesses how likely each result of the hand is (win 4 chips, pay 8 chips, ...) instead of only the
                     average. Its guess is then the average of those. That way a few very big hands don't pull it about so much.
+    --calm-critic 0.9       a second, calm copy of the critic judges the answers. After every round its weights move a tenth of the way
+                    towards the critic that learns. So the random jumps of single lessons cancel out.
 
 Pongs and kongs: if the starting network has a claim head (made by tools/make_claim_clone.py), it is
 also asked "pass, pong or kong?" (ml/decisions.py), and those answers are learned in exactly the
@@ -66,6 +68,7 @@ command again with --resume and it carries on from there.
 """
 
 import argparse
+import copy
 import json
 import os
 import random
@@ -486,6 +489,13 @@ def explained(values, returns):
     return (1 - F.mse_loss(values, returns) / returns.var().clamp(min=1e-6)).item()       # (0 if every hand is a draw)
 
 
+def move_towards(calm, critic, decay):
+    """The calm copy of the critic keeps this share of its own weights, and takes the rest from the critic that learns."""
+    with torch.no_grad():
+        for old, new in zip(calm.parameters(), critic.parameters()):
+            old.lerp_(new, 1 - decay)
+
+
 def take_critic(critic, saved):
     """Go on with the critic from a resume file: its value head, and its body too if the whole critic was learning. A new kind of
     value head (--critic-results) can't go on from an old one: then only the body is taken, and the head starts fresh."""
@@ -534,6 +544,8 @@ def main(argv=None):
                     "Lower: more and more from its own guesses at the next questions. That is less noisy")
     ap.add_argument("--critic-results", action="store_true", help="the critic guesses how likely each result is, not only the average. "
                     "Needs --train-critic")
+    ap.add_argument("--calm-critic", type=float, default=0.0, metavar="SHARE", help="a calm copy of the critic judges the answers. Every "
+                    "round it keeps this share of its weights (0.9 = 90%%) and takes the rest from the critic that learns. Needs --train-critic")
     ap.add_argument("--critic-after", type=float, default=0.0, metavar="SHARE",
                     help="for this share of its rows the critic learns from the table right after the answer. Needs --train-critic")
     ap.add_argument("--luck", type=float, default=1.0, metavar="SHARE", help="how much of what happened after an answer counts for that "
@@ -596,8 +608,8 @@ def main(argv=None):
         ap.error("--skip-sure needs --kl-weight 0 and --entropy-weight 0")
     if args.baseline == "deal" and (args.train_critic or args.only_critic):
         ap.error("--train-critic and --only-critic need --baseline critic")
-    if args.critic_results and not args.train_critic:
-        ap.error("--critic-results needs --train-critic")
+    if (args.critic_results or args.calm_critic) and not args.train_critic:
+        ap.error("--critic-results and --calm-critic need --train-critic")
     if args.critic_after and not args.train_critic:
         ap.error("--critic-after needs --train-critic: a frozen critic can't learn to read those tables")
     if (args.luck < 1 or args.every_answer) and not args.critic_after:
@@ -624,8 +636,9 @@ def main(argv=None):
     # The critic: a network with a value head that keeps learning. Its body is frozen, except with --train-critic.
     clone = load_model(args.init, device)
     critic = load_model(args.critic or args.init, device, value_head="results" if args.critic_results else True)
-    if args.critic_head:
-        take_critic(critic, torch.load(args.critic_head, map_location=device, weights_only=False))
+    saved_critic = torch.load(args.critic_head, map_location=device, weights_only=False) if args.critic_head else {}
+    if saved_critic:
+        take_critic(critic, saved_critic)
     # A copy of the network plays the hands. It gets the new weights before every round. The copy always has the normal 32-bit
     # numbers: while playing, it only gets a few hundred questions at a time, and for so few the 16-bit numbers are slower.
     player = load_model(args.init, device)
@@ -641,6 +654,11 @@ def main(argv=None):
         weight.requires_grad_(False)
     for name, weight in critic.named_parameters():
         weight.requires_grad_(args.train_critic > 0 or name.startswith("value_head."))
+    judge = critic                                             # who scores the answers: the critic itself, or its calm copy
+    if args.calm_critic:
+        judge = copy.deepcopy(critic).requires_grad_(False)
+        if saved_critic.get("judge") is not None:
+            judge.load_state_dict(saved_critic["judge"])
     groups = [{"params": [w for name, w in model.named_parameters()
                           if w.requires_grad and name.startswith(("claim_head.", "chow_head.")) == is_claim_head],
                "lr": lr} for is_claim_head, lr in ((False, args.lr), (True, args.claim_lr or args.lr))]
@@ -685,6 +703,8 @@ def main(argv=None):
         state = torch.load(resume_path, map_location=device, weights_only=False)
         model.load_state_dict(state["model"])
         take_critic(critic, state)
+        if args.calm_critic:
+            judge.load_state_dict(state["judge"])
         optimizer.load_state_dict(state["optimizer"])
         critic_optimizer.load_state_dict(state["critic_optimizer"])
         torch.set_rng_state(state["rng"].cpu())
@@ -725,19 +745,19 @@ def main(argv=None):
             advantage = returns - same_deal_baseline(chips, args.repeats)[rows["game"], rows["seat"]] / VALUE_SCALE
         else:
             see = results_guess if args.critic_results else critic_values if args.train_critic else critic_summaries
-            seen = yield from in_pieces(lambda part: see(critic, some_rows(rows, part)), len(returns), look)
+            seen = yield from in_pieces(lambda part: see(judge, some_rows(rows, part)), len(returns), look)
             if args.critic_results:
-                values = seen @ critic.value_head.worth
+                values = seen @ judge.value_head.worth
             elif args.train_critic:
                 values = seen
             else:
                 with torch.no_grad():
-                    values = critic.value_head(seen)[:, 0]
+                    values = judge.value_head(seen)[:, 0]
             # The critic hasn't seen these hands yet. It only learns from them after its guesses were used.
             numbers["critic_explains"] = explained(values, returns)
             after = None
             if args.luck < 1 or args.every_answer:
-                after = yield from in_pieces(lambda part: after_values(critic, some_rows(rows, part)), len(returns), look)
+                after = yield from in_pieces(lambda part: after_values(judge, some_rows(rows, part)), len(returns), look)
             advantage = advantages(rows, values, returns, args.gae_lambda, args.claim_lambda, args.chow_lambda, after, args.luck)
             numbers["advantage_spread"] = advantage.std().item()
             yield
@@ -746,7 +766,7 @@ def main(argv=None):
                 ask = torch.arange(len(returns), device=device) if useful is None else useful.nonzero()[:, 0]
                 table = torch.zeros_like(played)
                 for part in ask.split(look):
-                    table[part] = judge_every_answer(critic, some_rows(rows, part), values[part], after[part], advantage[part], played[part])
+                    table[part] = judge_every_answer(judge, some_rows(rows, part), values[part], after[part], advantage[part], played[part])
                     yield
                 advantage = table
             # What the critic learns from: the chips, or (with --critic-lambda) its guess plus how much better or worse it went on.
@@ -756,6 +776,8 @@ def main(argv=None):
                 target = returns if args.critic_lambda == 1 else values + gae(rows, values, returns, args.critic_lambda)
             if args.train_critic:
                 yield from critic_steps(critic, critic_optimizer, rows, target, share=args.train_critic, piece=piece, after=args.critic_after)
+                if args.calm_critic:
+                    move_towards(judge, critic, args.calm_critic)
             else:
                 train_value_head(critic.value_head, critic_optimizer, seen, target)
         if not args.every_answer:
@@ -790,6 +812,7 @@ def main(argv=None):
                 "iteration": iteration, "next_deal": next_deal, "model": model.state_dict(),
                 "value_head": critic.value_head.state_dict(), "optimizer": optimizer.state_dict(),
                 "critic": critic.state_dict() if args.train_critic else None,
+                "judge": judge.state_dict() if args.calm_critic else None,
                 "critic_optimizer": critic_optimizer.state_dict(), "rng": torch.get_rng_state(),
                 "cuda_rng": torch.cuda.get_rng_state() if device == "cuda" else None})
     save(args.out, args.iterations)

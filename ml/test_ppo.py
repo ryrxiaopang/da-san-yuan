@@ -143,7 +143,7 @@ def apart(one, other, start):
     (True, False, "equalviews", ["--short-numbers", "--train-critic", "0.5"]),
     (True, False, "equalviews", ["--short-numbers", "--train-critic", "0.5", "--critic-after", "0.5", "--critic-lambda", "0.8", "--luck", "0.25",
                                  "--every-answer", "--skip-sure", "0.99", "--kl-weight", "0"]),
-    (True, False, "equalviews", ["--train-critic", "0.5", "--critic-results", "--critic-lambda", "0.8"])])
+    (True, False, "equalviews", ["--train-critic", "0.5", "--critic-results", "--critic-lambda", "0.8", "--calm-critic", "0.5"])])
 def test_resume_carries_on_exactly(tmp_path, claim_head, chow_head, model_type, more):
     """3 iterations in one go must give the same network as 2 iterations, a 'power cut', and a
     resumed run that does the 3rd. Also: the history file must list each iteration once."""
