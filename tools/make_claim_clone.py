@@ -48,10 +48,11 @@ from typing import NamedTuple
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ml.critic import chow_questions, some_rows, train_critic                        # noqa: E402
 from ml.decisions import FIRST_CHOW, KONG_CHOICE, PASS_CHOICE, PONG_CHOICE           # noqa: E402
 from ml.model import VALUE_SCALE, load_model                                         # noqa: E402
 from ml.packed import unpack_states                                                  # noqa: E402
-from ml.train_ppo import all_log_probs, chow_questions, some_rows, train_critic      # noqa: E402
+from ml.train_ppo import all_log_probs                                               # noqa: E402
 from ml.train_reinforce import SelfPlay, choice_scores, critic_values                # noqa: E402
 from tools.compare_baselines import compare                                          # noqa: E402
 from tools.evaluate import evaluate                                                  # noqa: E402
