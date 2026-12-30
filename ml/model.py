@@ -41,7 +41,7 @@ class ResultsHead(nn.Module):
         super().__init__()
         self.layers = nn.Sequential(nn.Linear(width, hidden), nn.ReLU(), nn.Linear(hidden, len(RESULTS)))
         self.register_buffer("worth", torch.tensor(RESULTS) / VALUE_SCALE, persistent=False)
-        self.scores = None                                     # of the last call: [batch, 17], for the lesson (ml/train_ppo.py)
+        self.scores = None                                     # of the last call: [batch, 17], for the lesson (ml/critic.py)
 
     def forward(self, summary):
         self.scores = self.layers(summary)
@@ -50,7 +50,7 @@ class ResultsHead(nn.Module):
 
 class DangerHead(nn.Module):
     """For a critic: what happens if I throw this tile? Six scores for every tile: nobody wins on it, or somebody wins with 1, 2, 3, 4
-    or 5 tai. It learns that from hands where all tiles were turned over at the end (--danger in ml/train_ppo.py). But like every other
+    or 5 tai. It learns that from hands where all tiles were turned over at the end (--danger, explained in ml/critic.py). But like every other
     head, it only gets to see what its seat can see: it has to guess the danger from the open tiles."""
 
     def __init__(self, channels, about, hidden=64):
@@ -58,7 +58,7 @@ class DangerHead(nn.Module):
         self.tile, self.table, self.out = nn.Linear(channels, hidden), nn.Linear(about, hidden), nn.Linear(hidden, 6)
         with torch.no_grad():                                  # start with the usual danger of a tile: about 3 in 100
             self.out.bias.copy_(torch.tensor([0.97] + 5 * [0.006]).log())
-        self.scores = None                                     # of the last call: [batch, 34, 6], for the lesson (ml/train_ppo.py)
+        self.scores = None                                     # of the last call: [batch, 34, 6], for the lesson (ml/critic.py)
 
     def forward(self, ways, table, places=None):
         """ways: what the body knows about every tile in both directions, 2 x [batch, channels, 34]. table: [batch, about].
