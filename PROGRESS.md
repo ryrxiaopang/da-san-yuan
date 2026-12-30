@@ -78,6 +78,100 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 
 ## Log
 
+### 2026-12-31: The winds, dragons and flowers have equal views too, and averaging two runs helps a lot (branch `equal-honours`)
+
+**The idea.** After the suits (entry below) the honours were left. What counts about a wind is whose wind it is, not its name: move all four winds on by one,
+together with everybody's seat wind, the round wind and the flower numbers, and the table is still the same problem. The three dragons are worth the same, and so
+are the two sets of flowers. That makes 4 × 6 × 2 = 48 more equal views, and 48 × 48 = **2,304 together** (`ml/views.py`).
+
+**How the network does it** (`same_honours=True` in `EqualViewsNet`). Before it looks at a table, it puts the honours in a fixed order: my own wind first, then those
+of the next, the opposite and the previous player. The dragon I hold most of comes first, and so on. So it always feels as if it was sitting East. At the
+end the scores go back to the real tiles. It doesn't need more weights or more time.
+
+**Teaching it** (`tools/teach_views.py --same-honours`, 4 minutes). `equal_0` answered 40,000 hands in different views, and its copy learned the averages in 6 passes. On other
+hands it now picks the same favourite as the average of 48 views in 97.2% of the questions (before: 93.4%).
+
+**Then six training steps with the right learning rate** (`--lr 1.05e-4 --claim-lr 1.05e-4`, half as fast as the old network, 100 rounds of 4,096 hands each). `a` and `b`
+both start from `equal_0h`. `b` uses temperature 16 instead of 8, so it tries more other moves.
+
+**Results** (100,000 deals each)
+
+| Match | Chips per hand |
+|---|---|
+| `equal_0h` (the honours have equal views too) against `equal_0` | +0.004 (−0.039 to +0.048): level |
+| `equal_a3` (three steps, temperature 8) against `equal_0h` | +0.055 (−0.000 to +0.110) |
+| `equal_b3` (three steps, temperature 16) against `equal_a3` | +0.042 (−0.014 to +0.097) |
+| **`equal_ab`** (the average of the weights of `a3` and `b3`) against `equal_a3` | **+0.130** (+0.082 to +0.178) |
+
+**What I learned from it**
+- The smaller learning rate is right: all six steps stayed healthy, and pongs were taken 36% to 49% of the time. Only one single round (round 70 of `b2`) moved the network
+  much further than the others, and the rounds after it were normal again.
+- Teaching the equal honours brought nothing at the table, but cost nothing either. New lessons about one wind or dragon now count for all of them.
+- Temperature 16 is probably a little better, but the difference is too small to be sure. After 300 rounds the network was almost as sure of itself as with 8, because
+  it simply made its scores bigger.
+- *Averaging is worth more than 300 rounds of training.* Every lesson moves the network a bit in the right direction, and a bit in a random one, because of the luck in its
+  4,096 hands. The two runs started at the same place, but the ways they went only match by 0.40 (1 = the same direction, 0 = nothing in common). In the average the
+  two chance parts partly cancel out. A rough estimate from these matches: chance costs every single run 0.1 to 0.3 chips per hand. So the next step is to make the
+  lessons less random (a better critic), and to save an average of the network over many rounds.
+
+**Best bot so far: `equal_ab.pt`.**
+
+**Checked**
+- A whole hand played in one view and again in another, with all moves renamed, now with random winds, dragons and flowers too: the same moves are allowed at every
+  step, and the same chips at the end.
+- A network with `same_honours=True` and random weights gives the same scores in all kinds of views.
+
+**How to check:** `python -m pytest ml/test_views.py tools/test_teach_views.py ml/test_model.py -q`
+
+### 2026-12-31: The three suits are worth the same, and now the network knows it (branch `equal-views`)
+
+**Why.** Two hands that only differ in the name of a suit are the same problem: a hand with 123 in dots is as good as the same hand with 123 in bamboo. And
+1 to 9 is the same as 9 to 1. So every table can be looked at in 48 equal ways: 6 orders of the suits × each suit forwards or backwards (2 × 2 × 2).
+(The only exception is the very rare "pure green" hand, which only exists in bamboo.) The right answer is always the same tile, just under another name. Our
+networks don't know that. They have to learn every lesson again for each suit, and what they learned by accident in one suit is wrong in the others.
+
+**How big is the problem?** Measured with the best bot, `claims2_3`:
+- When all numbers are turned around, it throws another tile in 25% of the cases. Its favourite differs from the average of its own 48 answers in 12%.
+- *A test without any training:* the same network, but it looks at every hand in 8 of the 48 ways and averages its scores. It beats itself by **+0.105 chips
+  per hand** (+0.053 to +0.157, 100,000 deals). That is almost as much as the last 300 rounds of training brought (+0.122).
+
+Looking 8 times makes the network's part of a game 8 times slower, so this is only a test. The better way is a network that can't tell the 48 ways apart.
+
+**The new network, `EqualViewsNet` ("equalviews" in `ml/model.py`).** It looks like the old one (`suitgrid`: 128 channels, 6 blocks), with three changes:
+- All three suits go through the same weights, and only the average over the suits tells a suit what is in the other ones.
+- Every filter that slides along the numbers 1 to 9 is used twice, forwards and turned around. If a pattern counts at 2-3-4, it counts at 8-7-6 as well.
+- The last layer reads the whole hand six times (three suits × two directions) with the same weights. In the old network that layer had 1.2 million weights.
+
+So it has 838,549 weights instead of 1,915,750, and its answers are the same in all 48 ways, whatever the weights are. Playing takes about the same time as before,
+learning from a batch about 20% longer. The input grid didn't change.
+
+**Moving the best bot into the new network** (`tools/teach_views.py`, 13 minutes). `claims2_3` played 100,000 hands (5.1 million questions) and answered each question in
+8 views. A fresh network learned the averaged answers in 10 passes. On other hands it gives the same answer as the average of all 48 views in 92.5% of the
+questions. `claims2_3` itself does that in 87.7%.
+
+**Results** (100,000 deals each)
+
+| Match | Chips per hand |
+|---|---|
+| `claims2_3` that averages 8 views, against itself | +0.105 (+0.053 to +0.157) |
+| **`equal_0`** (the copy in the new network) against `claims2_3` | **+0.114** (+0.060 to +0.168) |
+
+So the copy is better than the bot it learned from, with half as many weights. **Best bot so far: `equal_0.pt`.**
+
+**The new network needs a smaller learning rate.** The first training step (`equal_1`) used the settings of the old network (`--lr 2.1e-4 --claim-lr 8.4e-4`).
+Every round moved it about three times as far (KL 0.02 instead of 0.007). After 43 rounds its pong answers suddenly jumped: it took 14% of the pongs instead of 41%.
+That bot was thrown away. The reason: one weight now takes part in many more answers. I measured how far a single learning step can move "take the pong" against "pass",
+if all weights move together: 39 points in `equal_0`, but 21 and 24 in two old networks (at temperature 8 a difference of 8 points already changes a 50% chance to 73%).
+So the next runs use half the learning rate, and the claim head no longer learns faster than the rest.
+
+**Checked**
+- A whole hand played in one view and again in another, with all moves renamed: the same moves are allowed at every step, and the same chips at the end.
+- The new network with random weights gives the same scores in all 48 views. The old network doesn't.
+- The new network can learn: from the same 300 hands it copies the best bot as well as a fresh old network does (63.3% and 63.8% same discards).
+- PPO, the matches and the chow head work with it. The tests for the network, PPO and the decisions run with both networks.
+
+**How to check:** `python -m pytest ml/test_views.py tools/test_teach_views.py ml/test_model.py ml/test_ppo.py -q`
+
 ### 2026-12-30: The games themselves take half the processor time (branch `faster-games`)
 
 **Why.** The graphics card answers the network's questions so quickly now that a training round mostly waits for the games: the rules, what a player
