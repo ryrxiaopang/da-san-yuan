@@ -5,12 +5,16 @@ import copy
 import pytest
 import torch
 
+from bots.random_bot import RandomBot
+from engine.game import Game
+from engine.view import view_for
 from ml.decisions import FIRST_CHOW, KONG_CHOICE, PASS_CHOICE, PONG_CHOICE
-from ml.encode import NUM_PLANES
+from ml.encode import NUM_PLANES, encode
 from ml.model import build_model, load_model
 from ml.packed import unpack_states
-from ml.train_ppo import (SHORT_NUMBERS, advantages, all_log_probs, chow_questions, clipped_objective, critic_summaries, explained,
-                          gae, main, ppo_update, scale_advantage, train_critic, train_value_head)
+from ml.train_ppo import (SHORT_NUMBERS, advantages, after_values, all_log_probs, chow_questions, clipped_objective, critic_summaries,
+                          explained, gae, judge_every_answer, main, ppo_update, right_after, scale_advantage, shows_after, train_critic,
+                          train_value_head)
 from ml.train_reinforce import SelfPlay, critic_values, reinforce_step
 
 
@@ -508,6 +512,94 @@ def test_a_new_critic_gets_ready_before_the_training(tmp_path):
     after = torch.load(tmp_path / "next_resume.pt", map_location="cpu", weights_only=False)["critic"]
     assert all(torch.equal(weight, after[name]) for name, weight in saved["critic"].items())
     assert not torch.equal(torch.load(tmp_path / "next.pt")["state_dict"]["stem.weight"], start["stem.weight"])
+
+
+# ------------------------------------------------------------ the table right after an answer
+def test_right_after_is_the_table_of_the_engine():
+    """Throwing a tile, passing and ponging: the changed grid is the one that the engine's own next picture gives."""
+    seen = {"discard": 0, "pong": 0, "pass": 0}
+    for seed in range(12):
+        game, bot = Game(dealer=seed % 4, prevailing=seed % 3, seed=seed), RandomBot(seed)
+        while not game.is_over():
+            view = view_for(game, game.to_act())
+            grid = encode(view)[0].float()
+            action = bot.choose_action(view)
+            game.apply(view.seat, action)
+            answer = {"discard": action.tile, "pong": PONG_CHOICE, "pass": PASS_CHOICE}.get(action.kind)
+            if answer is None or view.phase == "rob" or game.is_over():
+                continue
+            tile, giver = [torch.tensor([number or 0]) for number in (view.offer_tile, view.offer_from)]
+            changed = right_after(grid[None].clone(), torch.tensor([answer]), tile, giver)[0]
+            if action.kind == "pass":
+                grid[40] = 0                                   # nothing else happens
+            else:
+                # If nobody can take the tile, the engine has drawn the next one already: the wall and the bonus tiles don't count.
+                kept = grid[43:48].clone()
+                grid = encode(view_for(game, view.seat))[0].float()
+                grid[43:48] = kept
+            assert torch.equal(changed, grid), action
+            seen[action.kind] += 1
+    assert min(seen.values()) > 20
+
+
+def test_the_luck_after_an_answer_can_count_less():
+    """One seat with three answers. With after-values, luck=1 changes nothing. luck=0 leaves only what the answers did."""
+    rows = {"game": torch.zeros(3, dtype=torch.long), "seat": torch.zeros(3, dtype=torch.long)}
+    values, after, returns = torch.tensor([1.0, 3.0, 2.0]), torch.tensor([1.5, float("nan"), 2.25]), torch.full((3,), 8.0)
+    assert torch.allclose(gae(rows, values, returns, 0.5, after), gae(rows, values, returns, 0.5))
+    # Without a guess right after the second answer, its whole change counts as its own work.
+    assert gae(rows, values, returns, 0.0, after, luck=0.0).tolist() == [0.5, -1.0, 0.25]
+    assert gae(rows, values, returns, 0.5, after, luck=0.0).tolist() == [0.5 + 0.5 * (-1 + 0.5 * 0.25), -1 + 0.5 * 0.25, 0.25]
+
+
+def test_values_right_after_an_answer(played_claims):
+    rows, _ = played_claims
+    rows = dict(rows, actions=rows["actions"].clone())
+    rows["actions"][rows["masks"][:, PASS_CHOICE].nonzero()[0]] = KONG_CHOICE
+    critic = small_network(claim_head=True)
+    after, known = after_values(critic, rows), shows_after(rows)
+    assert torch.equal(after.isfinite(), known) and known.any() and not known.all()
+    assert known[rows["actions"] < 34].all()
+    one = known.nonzero()[3, 0].item()
+    table = right_after(unpack_states(rows["states"][one:one + 1]), rows["actions"][one:one + 1], rows["tile"][one:one + 1],
+                        rows["giver"][one:one + 1])
+    value = critic.forward_with_value(table, rows["masks"][one:one + 1, :34])[1]
+    assert value.item() == pytest.approx(after[one].item(), abs=1e-5)
+
+
+def test_judging_every_answer(played_claims):
+    """The table of advantages: right on average (it adds up to 0 for every row, apart from what came after the answer), and for
+    every answer it has the critic's own guess for the table after that answer."""
+    rows, _ = played_claims
+    critic, model = small_network(claim_head=True), small_network(claim_head=True)
+    log_probs = all_log_probs(model, rows, 1.0)
+    values, after = critic_values(critic, rows), after_values(critic, rows)
+    table = judge_every_answer(critic, rows, values, after, after - values, log_probs, at_least=0.0)
+    judged = ~rows["masks"][:, KONG_CHOICE]                    # a kong can't be shown: there only the answer that was played counts
+    assert table[judged].sum(dim=1).abs().max() < 1e-5
+    one = (judged & (rows["actions"] < 34)).nonzero()[5, 0].item()
+    allowed = rows["masks"][one].nonzero()[:, 0]
+    guesses = torch.stack([after_values(critic, {**{name: column[one:one + 1] for name, column in rows.items()},
+                                                 "actions": tile[None]})[0] for tile in allowed])
+    probs = log_probs[one, allowed].exp()
+    assert len(allowed) > 5 and torch.allclose(table[one, allowed], probs * (guesses - (probs * guesses).sum()), atol=1e-6)
+    # What came after the answer (here: 2 more than the answer itself) goes to the answer that was played.
+    more = judge_every_answer(critic, rows, values, after, after - values + 2, log_probs, at_least=0.0) - table
+    assert torch.allclose(more.gather(1, rows["actions"][:, None])[:, 0], torch.tensor(2.0), atol=1e-5)
+    assert torch.allclose(more.sum(dim=1), torch.tensor(2.0), atol=1e-5)
+
+
+def test_the_critic_learns_the_table_after_an_answer(played_claims):
+    """Pay 1 for every thrown honour. Before the throw nobody can see that coming, right after it the critic can."""
+    rows, _ = played_claims
+    honour = ((rows["actions"] >= 27) & (rows["actions"] < 34)).float()
+    critic = small_network(claim_head=True)
+    optimizer = torch.optim.Adam(critic.parameters(), lr=1e-2)
+    for _ in range(60):
+        train_critic(critic, optimizer, rows, honour, minibatch=128, after=0.5)
+    after, known = after_values(critic, rows), shows_after(rows)
+    before_it, right_after_it = explained(critic_values(critic, rows), honour), explained(after[known], honour[known])
+    assert right_after_it > 0.5 and right_after_it > before_it + 0.2, (before_it, right_after_it)
 
 
 # ------------------------------------------------------------ --play-ahead: learning while the next hands are played

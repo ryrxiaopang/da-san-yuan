@@ -65,7 +65,7 @@ import torch.nn.functional as F
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from engine.tiles import NUM_TILE_TYPES                    # noqa: E402
-from ml.decisions import FIRST_CHOW, PASS_CHOICE           # noqa: E402
+from ml.decisions import FIRST_CHOW, PASS_CHOICE, PONG_CHOICE      # noqa: E402
 from ml.model import VALUE_SCALE, load_model               # noqa: E402
 from ml.packed import unpack_states                        # noqa: E402
 from ml.train_reinforce import (FIRST_CHECK_DEAL, FIRST_TRAIN_DEAL, SelfPlay,  # noqa: E402
@@ -81,12 +81,100 @@ RULE_EVERY = 9
 # With --play-ahead: the graphics card learns from this many rows in one go (about 0.02 seconds). In that time it can't
 # answer the players' questions. Much smaller pieces would cost more time to start than they take.
 PIECE = 2048
+LAST_DISCARD = 40                                          # the line of the input grid with the last tile thrown (ml/encode.py)
 
 
-def gae(rows, values, returns, lam):
+def right_after(states, answers, tiles=None, givers=None):
+    """The tables right after these answers, before anybody draws or throws another tile. states: unpacked grids, [N, 49, 34]
+    (they are changed). Three kinds of answers: a tile is thrown, a pass on somebody else's tile, or a pong. tiles and givers
+    are only needed for the last two: which tile was on offer, and who threw it."""
+    everyone = torch.arange(len(answers), device=answers.device)
+
+    def move(tile, who, first_line, copies):
+        """copies more (or fewer, if negative) of this tile in the 4 lines "have >=1, >=2, >=3, 4 copies" that start at first_line."""
+        lines = first_line[:, None] + torch.arange(4, device=answers.device) if torch.is_tensor(first_line) else (
+            first_line + torch.arange(4, device=answers.device).expand(len(who), 4))
+        there = states[who[:, None], lines, tile[:, None]].sum(dim=1, keepdim=True) + copies
+        states[who[:, None], lines, tile[:, None]] = (there >= torch.arange(1, 5, device=answers.device)).to(states.dtype)
+
+    thrown = everyone[answers < NUM_TILE_TYPES]
+    if len(thrown):
+        tile = answers[thrown]
+        move(tile, thrown, 0, -1)                              # out of my hand
+        move(tile, thrown, 4, +1)                              # onto my pile
+        states[thrown, LAST_DISCARD] = 0
+        states[thrown, LAST_DISCARD, tile] = 1
+    # After a pass nothing has moved, but the tile isn't on offer any more. The empty line tells the critic that.
+    states[everyone[answers == PASS_CHOICE], LAST_DISCARD] = 0
+    ponged = everyone[answers == PONG_CHOICE]
+    if len(ponged):
+        tile = tiles[ponged]
+        move(tile, ponged, 0, -2)
+        move(tile, ponged, 20, +3)                             # my open sets
+        move(tile, ponged, 4 + 4 * givers[ponged], -1)         # it leaves the pile of the player who threw it
+    return states
+
+
+def shows_after(rows, answers=None):
+    """True where right_after() can show the table: after a thrown tile, a pass on somebody else's tile, and a pong. (Not after a
+    kong: there comes a new tile at once. And after "no kong" on my own turn the next question shows exactly the same table.)"""
+    answers = rows["actions"] if answers is None else answers
+    known = answers < NUM_TILE_TYPES
+    if "giver" in rows:
+        known = known | (((answers == PASS_CHOICE) | (answers == PONG_CHOICE)) & (rows["giver"] != 0))
+    return known
+
+
+def critic_guess(critic, rows, later=None):
+    """The critic's guess (chips / VALUE_SCALE) for some rows. later: True for the rows where it gets to see the table right
+    after the answer, instead of before."""
+    states = unpack_states(rows["states"])
+    if later is not None:
+        some = some_rows(rows, later)
+        states[later] = right_after(states[later], some["actions"], some.get("tile"), some.get("giver"))
+    return critic.forward_with_value(states, rows["masks"][:, :NUM_TILE_TYPES])[1]
+
+
+def after_values(critic, rows, chunk=32768):
+    """Its guess right after every answer. Not a number (nan) where shows_after() says no."""
+    result = torch.full((len(rows["actions"]),), float("nan"), device=rows["actions"].device)
+    with torch.no_grad():
+        for pick in shows_after(rows).nonzero()[:, 0].split(chunk):
+            result[pick] = critic_guess(critic, some_rows(rows, pick), torch.ones_like(pick, dtype=torch.bool))
+    return result
+
+
+def judge_every_answer(critic, rows, values, after, advantage, log_probs, at_least=0.01, chunk=32768):
+    """The critic looks at the table after EVERY answer that the network gives at least once in 100 times (at_least), not only after the
+    one that was played. Returns a table [N, choices] with one advantage for each of them, times how likely the answer is. The rows of
+    this table are used like N single advantages: clipped_objective() for every choice, added up.
+    What happened after the answer that was played (the rest of its `advantage`) still counts for that one only. The same goes for
+    the few rows where one of the answers is a kong: right_after() can't show those tables."""
+    probs, chosen = log_probs.exp(), rows["actions"][:, None]
+    worth = (probs >= at_least) & rows["masks"]
+    shown = torch.ones_like(worth)
+    if "giver" in rows:
+        shown[:, PASS_CHOICE:] = False
+        shown[:, [PASS_CHOICE, PONG_CHOICE]] = (rows["giver"] != 0)[:, None]
+    judged = ~(worth & ~shown).any(dim=1) & after.isfinite()
+    row, answer = (worth & judged[:, None]).nonzero(as_tuple=True)
+    guess = torch.zeros_like(probs)
+    if len(row):
+        guess[row, answer] = torch.cat([after_values(critic, dict(some_rows(rows, r), actions=a), chunk)
+                                        for r, a in zip(row.split(chunk), answer.split(chunk))])
+    weight = probs * worth
+    usual = (weight * guess).sum(dim=1, keepdim=True) / weight.sum(dim=1, keepdim=True)        # what this player gets on average
+    table = weight * (guess - usual) * judged[:, None]
+    rest = torch.where(judged, advantage - (after - values), advantage)
+    return table.scatter_add(1, chosen, rest[:, None])
+
+
+def gae(rows, values, returns, lam, after=None, luck=1.0):
     """Advantage of every discard from the critic's guesses (see the top of this file).
     values and returns are per discard, in chips / VALUE_SCALE. (Answers to pong/kong questions are
-    rows like any other: the critic also guesses the chips at that moment.)"""
+    rows like any other: the critic also guesses the chips at that moment.)
+    after: its guesses right after every answer (after_values). Then a change of the guess has two parts: what the answer did,
+        and what happened until this seat's next question. The second part is mostly luck, and only a share `luck` of it counts."""
     # Put the discards of one seat in one game next to each other, in playing order
     # (the rows of a game were recorded in playing order, and a stable sort keeps that).
     seat_of_game = rows["game"] * 4 + rows["seat"]
@@ -94,12 +182,13 @@ def gae(rows, values, returns, lam):
     who, guess = seat_of_game[order].tolist(), values[order].tolist()
     result = returns[order].tolist()
     advantage = [0.0] * len(who)
+    between = guess if after is None else after[order].tolist()
     for i in reversed(range(len(who))):
-        if i + 1 < len(who) and who[i + 1] == who[i]:       # this seat discards again later
-            change = guess[i + 1] - guess[i]
-            advantage[i] = change + lam * advantage[i + 1]
-        else:                                               # its last discard: compare with the real chips
-            advantage[i] = result[i] - guess[i]
+        later = i + 1 < len(who) and who[i + 1] == who[i]   # does this seat discard again later?
+        coming = guess[i + 1] if later else result[i]       # if not: compare with the real chips
+        middle = between[i] if after is not None and between[i] == between[i] else coming       # (nan is not equal to itself)
+        change = middle - guess[i] + luck * (coming - middle)
+        advantage[i] = change + lam * advantage[i + 1] if later else change
     out = torch.empty_like(values)
     out[order] = torch.tensor(advantage, dtype=values.dtype, device=values.device)
     return out
@@ -308,17 +397,19 @@ def train_value_head(head, optimizer, summaries, returns, minibatch=8192):
         optimizer.step()
 
 
-def critic_steps(critic, optimizer, rows, returns, minibatch=8192, share=1.0, piece=None):
+def critic_steps(critic, optimizer, rows, returns, minibatch=8192, share=1.0, piece=None, after=0.0):
     """One pass over the batch, or over a random share of its rows, in pieces (as in ppo_steps). The optimizer has the
-    weights that learn: only the value head, or the whole critic."""
+    weights that learn: only the value head, or the whole critic.
+    after: for this share of the rows it looks at the table right after the answer (where that can be shown)."""
     scaler = torch.amp.GradScaler(returns.device.type, init_scale=4096,                   # as in ppo_update
                                   enabled=getattr(critic, "body_type", None) == torch.float16)
     order = torch.randperm(len(returns), device=returns.device)
     for pick in order[:max(1, round(share * len(order)))].split(minibatch):
         optimizer.zero_grad()
         for part in pick.split(piece or minibatch):
-            _, value = critic.forward_with_value(unpack_states(rows["states"][part]),
-                                                 rows["masks"][part][:, :NUM_TILE_TYPES])
+            some = some_rows(rows, part)
+            later = shows_after(some) & (torch.rand(len(part), device=part.device) < after) if after else None
+            value = critic_guess(critic, some, later)
             scaler.scale(F.mse_loss(value, returns[part], reduction="sum") / len(pick)).backward()
             yield
         scaler.step(optimizer)
