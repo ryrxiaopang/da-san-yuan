@@ -49,12 +49,14 @@ happens. The change up to that point is the work of the answer alone.
     --calm-critic 0.9       a second, calm copy of the critic judges the answers. After every round its weights move a tenth of the way
                     towards the critic that learns. So the random jumps of single lessons cancel out.
 
-Hindsight (--hindsight). More than half of the randomness in the lessons about discards comes from one question: does somebody win on the
-tile that I throw? The bot throws one tile, and that one is dangerous or not. But after the hand we can turn over everybody's tiles, and see
-who would have won on EVERY tile that it could have thrown, and what that would have cost. So with this option every dangerous tile counts
-for the lesson: its price, times how likely the network was to throw it. The usual lesson says the same on average, but it only hears
-about a danger when the network happens to throw that tile. The network itself still only sees what its seat can see. Hindsight is only
-used to judge its answers, just like the chips at the end.
+Danger (--danger). A big part of the randomness in the lessons about discards comes from one question: does somebody win on the tile that
+I throw? Only 1 throw in 75 is hit, and whether it is, depends on tiles that the bot can't see. So it takes very many hands to find out that
+way which tiles are dangerous. But after a hand we can turn over everybody's tiles, and see for EVERY tile in the bot's hand whether
+somebody would have won on it, and with how many tai. With this option the critic learns to guess that (DangerHead in ml/model.py), from
+about ten tiles per throw instead of one. Then its guess takes the place of the luck: for the lesson it doesn't matter any more whether the
+thrown tile was hit. Instead every tile in the hand counts with its guessed danger, times how likely the network was to throw it.
+Nobody gets to see hidden tiles while playing, the critic doesn't either: it guesses the danger from what its seat can see. The opened hands
+are only used to check its guesses afterwards, just like the chips.
 
 A calm bot. Every lesson moves the network a bit in the right direction and a bit in a random one, because of the luck in its hands. Over
 many rounds the random moves partly cancel out. --calm-network 0.97 uses that: the bot that is saved is the average of the network over the
@@ -199,30 +201,42 @@ def judge_every_answer(critic, rows, values, after, advantage, log_probs, at_lea
     return table.scatter_add(1, chosen, rest[:, None])
 
 
-def worse_than_expected(dangers, values):
-    """--hindsight: how much worse than the critic's guess it would have been to throw each tile on which somebody would have won.
-    [N, 34], 0 for the tiles that nobody could win on. dangers: see SelfPlay.play."""
-    prices = torch.tensor(PRICES, device=values.device)[dangers.long()]
-    return torch.where(dangers > 0, prices - values[:, None], 0.0)
+def was_hit(rows):
+    """True where somebody won on the tile that was thrown. (Needs the column "dangers", see SelfPlay.play.)"""
+    thrown = rows["actions"] < NUM_TILE_TYPES
+    return thrown & (rows["dangers"].gather(1, (rows["actions"] * thrown)[:, None])[:, 0] > 0)
 
 
-def with_dangers(rows, advantage, worse, log_probs):
-    """--hindsight: a table [N, choices] with one advantage for every answer, times how likely the answer is. (Its rows are used like in
-    judge_every_answer.) The answer that was played has the advantage from gae(). Every tile that somebody would have won on has its price."""
-    table = torch.zeros_like(log_probs).scatter_(1, rows["actions"][:, None], advantage[:, None])
-    table[:, :NUM_TILE_TYPES] += log_probs[:, :NUM_TILE_TYPES].exp() * worse
-    return table
+def danger_guess(critic, rows):
+    """What a critic with a DangerHead expects for every tile, right after critic_guess() for the same rows: [N, 2, 34]. First what it
+    costs on average to throw it, because somebody might win on it (in chips / VALUE_SCALE, so below 0). Then how likely that is."""
+    chances = torch.softmax(critic.danger_head.scores, dim=2)[:, :, 1:]                        # with 1, 2, 3, 4, 5 tai
+    chances = chances * rows["masks"][:, :NUM_TILE_TYPES, None]                                # only tiles that could be thrown
+    return torch.stack([chances @ torch.tensor(PRICES[1:], device=chances.device), chances.sum(dim=2)], dim=1)
 
 
-def gae(rows, values, returns, lam, after=None, luck=1.0, worse=None, log_probs=None):
+def danger_table(danger, values, log_probs):
+    """The lesson about danger: a table [N, 34] that says for every tile how much worse than the critic's guess for the whole hand it is to
+    throw it because of its danger, times how likely the network was to throw it. (Its rows are used like in judge_every_answer.)"""
+    return log_probs[:, :NUM_TILE_TYPES].exp() * (danger[:, 0] - danger[:, 1] * values[:, None])
+
+
+def danger_lesson(critic, rows, later=None):
+    """How far off the critic's guesses about the danger were, right after critic_guess() for the same rows: cross-entropy (the usual score
+    for guessed chances) for every tile that could have been thrown, added up. later: as in critic_guess(). Those rows don't count."""
+    asked = rows["masks"][:, :NUM_TILE_TYPES] if later is None else rows["masks"][:, :NUM_TILE_TYPES] & ~later[:, None]
+    return F.cross_entropy(critic.danger_head.scores[asked], rows["dangers"][asked].long(), reduction="sum")
+
+
+def gae(rows, values, returns, lam, after=None, luck=1.0, hit=None, danger=None):
     """Advantage of every discard from the critic's guesses (see the top of this file).
     values and returns are per discard, in chips / VALUE_SCALE. (Answers to pong/kong questions are
     rows like any other: the critic also guesses the chips at that moment.)
     after: its guesses right after every answer (after_values). Then a change of the guess has two parts: what the answer did,
         and what happened until this seat's next question. The second part is mostly luck, and only a share `luck` of it counts.
-    worse, log_probs: only with --hindsight (worse_than_expected, and how likely every answer was). Then it is no longer a matter of luck
-        whether a throw hits: every throw counts with the average danger of all tiles that the network might have thrown. Which of these
-        tiles are the dangerous ones, that is what with_dangers() adds."""
+    hit, danger: only with --danger. hit = True where somebody won on the thrown tile. danger = the average danger of all tiles that
+        the network might have thrown (the sums of the rows of danger_table). It takes the place of the hit. Which of the tiles are the
+        dangerous ones, that is what danger_table() adds to the lesson."""
     # Put the discards of one seat in one game next to each other, in playing order
     # (the rows of a game were recorded in playing order, and a stable sort keeps that).
     seat_of_game = rows["game"] * 4 + rows["seat"]
@@ -231,18 +245,15 @@ def gae(rows, values, returns, lam, after=None, luck=1.0, worse=None, log_probs=
     result = returns[order].tolist()
     advantage = [0.0] * len(who)
     between = guess if after is None else after[order].tolist()
-    won_on, danger = [False] * len(who), [0.0] * len(who)
-    if worse is not None:
-        actions = rows["actions"][order]
-        throw = actions < NUM_TILE_TYPES
-        won_on = (throw & (worse[order, actions * throw] != 0)).tolist()
-        danger = (log_probs[order, :NUM_TILE_TYPES].exp() * worse[order]).sum(dim=1).tolist()
+    hit, danger = (len(who) * [0] if column is None else column[order].tolist() for column in (hit, danger))
     for i in reversed(range(len(who))):
         later = i + 1 < len(who) and who[i + 1] == who[i]   # does this seat discard again later?
         coming = guess[i + 1] if later else result[i]       # if not: compare with the real chips
-        middle = between[i] if after is not None and between[i] == between[i] else coming       # (nan is not equal to itself)
-        change = middle - guess[i] + luck * (coming - middle)
-        change = danger[i] if won_on[i] else change + danger[i]                                 # (danger is 0 without --hindsight)
+        known = after is not None and between[i] == between[i]                                  # (nan is not equal to itself)
+        if hit[i]:                                          # what would have happened without the hit? Only the guesses can tell
+            coming = between[i] if known else guess[i]
+        middle = between[i] if known else coming
+        change = middle - guess[i] + luck * (coming - middle) + danger[i]
         advantage[i] = change + lam * advantage[i + 1] if later else change
     out = torch.empty_like(values)
     out[order] = torch.tensor(advantage, dtype=values.dtype, device=values.device)
@@ -434,6 +445,8 @@ def in_words(numbers):
                      f"favourite changed {numbers['changed']:.2%}")
     if "critic_explains" in numbers:
         first.append(f"critic explains {numbers['critic_explains']:.2%}")
+    if "sees_danger" in numbers:
+        first.append(f"sees danger {numbers['sees_danger']:.2%}")
     for kind, s in (("pong/kong", numbers), ("chow", numbers.get("chow", {}))):
         if "takes" in s:
             lines.append(f"           {kind} questions: {s['claims']:.1%} of the rows  "
@@ -507,11 +520,15 @@ def critic_steps(critic, optimizer, rows, returns, minibatch=8192, share=1.0, pi
         for part in pick.split(piece or minibatch):
             some = some_rows(rows, part)
             later = shows_after(some) & (torch.rand(len(part), device=part.device) < after) if after else None
+            if after and "dangers" in some:                    # after a hit there is no next table. The danger head knows about hits
+                later = later & ~was_hit(some)
             value = critic_guess(critic, some, later)
             if returns.dim() == 2:
                 wrong = -(returns[part] * F.log_softmax(critic.value_head.scores, dim=1)).sum()
             else:
                 wrong = F.mse_loss(value, returns[part], reduction="sum")
+            if "dangers" in some:
+                wrong = wrong + danger_lesson(critic, some, later)
             scaler.scale(wrong / len(pick)).backward()
             yield
         scaler.step(optimizer)
@@ -529,11 +546,26 @@ def explained(values, returns):
     return (1 - F.mse_loss(values, returns) / returns.var().clamp(min=1e-6)).item()       # (0 if every hand is a draw)
 
 
+def sees_danger(danger, rows):
+    """How much of the differences in danger between the tiles in the hands the critic saw coming (like explained(), for danger_guess)."""
+    asked = rows["masks"][:, :NUM_TILE_TYPES]
+    return explained(danger[:, 0][asked], torch.tensor(PRICES, device=danger.device)[rows["dangers"][asked].long()])
+
+
 def move_towards(calm, learning, share):
     """The calm copy of a network keeps this share of its own weights, and takes the rest from the one that learns."""
     with torch.no_grad():
         for old, new in zip(calm.parameters(), learning.parameters()):
             old.lerp_(new, 1 - share)
+
+
+def take_weights(critic, saved):
+    """All weights from a file. Only these may be missing: a danger head (the file is older than --danger: then it starts fresh) and
+    another kind of value head."""
+    has_danger = getattr(critic, "danger_head", None) is not None
+    missing, unexpected = critic.load_state_dict({name: weight for name, weight in saved.items()
+                                                  if has_danger or not name.startswith("danger_head.")}, strict=False)
+    assert not unexpected and all(name.startswith(("danger_head.", "value_head.")) for name in missing), (missing, unexpected)
 
 
 def take_critic(critic, saved):
@@ -543,8 +575,7 @@ def take_critic(critic, saved):
     if same_kind:
         critic.value_head.load_state_dict(saved["value_head"])
     if saved.get("critic") is not None:
-        body = {name: weight for name, weight in saved["critic"].items() if same_kind or not name.startswith("value_head.")}
-        critic.load_state_dict(body, strict=same_kind)
+        take_weights(critic, {name: weight for name, weight in saved["critic"].items() if same_kind or not name.startswith("value_head.")})
     elif not same_kind:
         raise ValueError("this critic has another kind of value head, and the file has no body to go on from")
 
@@ -592,8 +623,8 @@ def main(argv=None):
                     "answer (see the top of this file). Below 1 the critic needs --critic-after")
     ap.add_argument("--every-answer", action="store_true", help="the critic judges every answer that the network might give, not only the "
                     "one that was played. Needs --critic-after")
-    ap.add_argument("--hindsight", action="store_true", help="every tile that somebody would have won on counts for the lesson, not only "
-                    "the one that was thrown (see the top of this file)")
+    ap.add_argument("--danger", action="store_true", help="the critic also learns how dangerous every tile is, and its guess takes the place "
+                    "of the luck whether somebody wins on a thrown tile (see the top of this file). Needs --train-critic and an equalviews critic")
     ap.add_argument("--only-critic", action="store_true",
                     help="the network plays, but only the critic learns: to get a new critic ready")
     ap.add_argument("--out", default="runs/ppo.pt")
@@ -663,10 +694,10 @@ def main(argv=None):
         ap.error("--luck and --every-answer need --critic-after")
     if args.every_answer and (args.normalize_advantage or args.advantage_cap):
         ap.error("--every-answer doesn't work with --normalize-advantage or --advantage-cap")
-    if args.hindsight and (args.baseline == "deal" or args.opponents or args.luck < 1 or args.every_answer or args.normalize_advantage
-                           or args.advantage_cap):
-        ap.error("--hindsight needs --baseline critic, and it doesn't work with --opponents (HighTaiBot doesn't always win when it may), "
-                 "--luck, --every-answer, --normalize-advantage or --advantage-cap")
+    if args.danger and not args.train_critic:
+        ap.error("--danger needs --train-critic")
+    if args.danger and (args.opponents or args.normalize_advantage or args.advantage_cap):
+        ap.error("--danger doesn't work with --opponents (HighTaiBot doesn't always win when it may), --normalize-advantage or --advantage-cap")
     if args.calm_start and not args.calm_network:
         ap.error("--calm-start needs --calm-network")
     if args.baseline == "deal" and args.opponents:
@@ -689,6 +720,10 @@ def main(argv=None):
     # The critic: a network with a value head that keeps learning. Its body is frozen, except with --train-critic.
     clone = load_model(args.init, device)
     critic = load_model(args.critic or args.init, device, value_head="results" if args.critic_results else True)
+    if args.danger:
+        if not hasattr(critic, "add_danger_head"):
+            ap.error("--danger only works with an equalviews critic")
+        critic.add_danger_head()
     saved_critic = torch.load(args.critic_head, map_location=device, weights_only=False) if args.critic_head else {}
     if saved_critic:
         take_critic(critic, saved_critic)
@@ -711,7 +746,7 @@ def main(argv=None):
     if args.calm_critic:
         judge = copy.deepcopy(critic).requires_grad_(False)
         if saved_critic.get("judge") is not None:
-            judge.load_state_dict(saved_critic["judge"])
+            take_weights(judge, saved_critic["judge"])
     calm = copy.deepcopy(model).requires_grad_(False) if args.calm_network else None       # the bot that is saved
     if args.calm_start:
         calm.load_state_dict(torch.load(args.calm_start, map_location=device)["state_dict"])
@@ -792,7 +827,7 @@ def main(argv=None):
         player.load_state_dict(model.state_dict())
         return selfplay.play(player, deals, args.repeats, args.temperature, device, seats, claims, model.claim_rule,
                              chows=chows, chow_rule=model.chow_rule, rule_every=RULE_EVERY, meanwhile=meanwhile,
-                             every_log_prob=args.every_answer or args.hindsight, dangers=args.hindsight)
+                             every_log_prob=args.every_answer or args.danger, dangers=args.danger)
 
     def lesson(rows, chips, numbers):
         """Everything after the playing, in pieces: score the answers and learn from them. The numbers for the log go into `numbers`."""
@@ -804,7 +839,15 @@ def main(argv=None):
             advantage = returns - same_deal_baseline(chips, args.repeats)[rows["game"], rows["seat"]] / VALUE_SCALE
         else:
             see = results_guess if args.critic_results else critic_values if args.train_critic else critic_summaries
-            seen = yield from in_pieces(lambda part: see(judge, some_rows(rows, part)), len(returns), look)
+            dangers = []
+
+            def look_at(part):
+                some = some_rows(rows, part)
+                guess = see(judge, some)
+                if args.danger:
+                    dangers.append(danger_guess(judge, some))
+                return guess
+            seen = yield from in_pieces(look_at, len(returns), look)
             if args.critic_results:
                 values = seen @ judge.value_head.worth
             elif args.train_critic:
@@ -817,22 +860,27 @@ def main(argv=None):
             after = None
             if args.luck < 1 or args.every_answer:
                 after = yield from in_pieces(lambda part: after_values(judge, some_rows(rows, part)), len(returns), look)
-            hindsight = {}
-            if args.hindsight:
-                hindsight = {"worse": worse_than_expected(rows.pop("dangers"), values), "log_probs": rows.pop("log_probs")}
-            advantage = advantages(rows, values, returns, args.gae_lambda, args.claim_lambda, args.chow_lambda, after, args.luck, **hindsight)
+            hit = danger = None
+            if args.danger:
+                dangers, hit = torch.cat(dangers), was_hit(rows)
+                numbers["sees_danger"] = sees_danger(dangers, rows)
+                dangers = danger_table(dangers, values, rows["log_probs"])
+                danger = dangers.sum(dim=1)
+            advantage = advantages(rows, values, returns, args.gae_lambda, args.claim_lambda, args.chow_lambda, after, args.luck, hit, danger)
             numbers["advantage_spread"] = advantage.std().item()
             yield
-            if args.hindsight:
-                played = hindsight["log_probs"]                # how likely every answer was, not only the one that was played
-                advantage = with_dangers(rows, advantage, **hindsight)
-            if args.every_answer:
+            if args.every_answer or args.danger:
                 played = rows.pop("log_probs")                 # how likely every answer was, not only the one that was played
+            if args.every_answer:
                 ask = torch.arange(len(returns), device=device) if useful is None else useful.nonzero()[:, 0]
                 table = torch.zeros_like(played)
                 for part in ask.split(look):
                     table[part] = judge_every_answer(judge, some_rows(rows, part), values[part], after[part], advantage[part], played[part])
                     yield
+                advantage = table
+            if args.danger:
+                table = advantage if args.every_answer else torch.zeros_like(played).scatter_(1, rows["actions"][:, None], advantage[:, None])
+                table[:, :NUM_TILE_TYPES] += dangers
                 advantage = table
             # What the critic learns from: the chips, or (with --critic-lambda) its guess plus how much better or worse it went on.
             if args.critic_results:

@@ -12,9 +12,9 @@ from ml.decisions import FIRST_CHOW, KONG_CHOICE, PASS_CHOICE, PONG_CHOICE
 from ml.encode import NUM_PLANES, encode
 from ml.model import RESULTS, build_model, load_model
 from ml.packed import unpack_states
-from ml.train_ppo import (PRICES, SHORT_NUMBERS, advantages, after_values, all_log_probs, chow_questions, clipped_objective, critic_summaries,
-                          explained, gae, judge_every_answer, main, ppo_update, results_guess, results_target, right_after,
-                          scale_advantage, shows_after, take_critic, train_critic, train_value_head, with_dangers, worse_than_expected)
+from ml.train_ppo import (PRICES, SHORT_NUMBERS, advantages, after_values, all_log_probs, chow_questions, clipped_objective, critic_guess,
+                          critic_summaries, danger_guess, danger_table, explained, gae, judge_every_answer, main, ppo_update, results_guess, results_target, right_after,
+                          scale_advantage, sees_danger, shows_after, take_critic, train_critic, train_value_head, was_hit)
 from ml.train_reinforce import SelfPlay, critic_values, reinforce_step
 
 
@@ -145,7 +145,9 @@ def apart(one, other, start):
                                  "--every-answer", "--skip-sure", "0.99", "--kl-weight", "0"]),
     (True, False, "equalviews", ["--train-critic", "0.5", "--critic-results", "--critic-lambda", "0.8", "--calm-critic", "0.5",
                                  "--calm-network", "0.5"]),
-    (True, False, "equalviews", ["--train-critic", "0.5", "--hindsight", "--skip-sure", "0.99", "--kl-weight", "0"])])
+    (True, False, "equalviews", ["--train-critic", "0.5", "--danger", "--skip-sure", "0.99", "--kl-weight", "0"]),
+    (True, False, "equalviews", ["--train-critic", "0.5", "--danger", "--critic-results", "--calm-critic", "0.5", "--critic-after", "0.5",
+                                 "--luck", "0.5", "--every-answer"])])
 def test_resume_carries_on_exactly(tmp_path, claim_head, chow_head, model_type, more):
     """3 iterations in one go must give the same network as 2 iterations, a 'power cut', and a
     resumed run that does the 3rd. Also: the history file must list each iteration once."""
@@ -701,66 +703,121 @@ def test_the_critic_learns_the_table_after_an_answer(played_claims):
     assert right_after_it > 0.5 and right_after_it > before_it + 0.2, (before_it, right_after_it)
 
 
-# ------------------------------------------------------------ --hindsight: who would have won on the other tiles?
+# ------------------------------------------------------------ --danger: which tiles would somebody have won on?
 def test_a_dangerous_tile_ends_the_hand_at_its_price():
     """A network that throws tiles at random, at a table with three GreedyBots that win on some of them."""
     play, hands = SelfPlay(workers=0), 40
     rows, chips = play.play(small_network(claim_head=True), range(10_000_000, 10_000_000 + hands), 1, 1.0, "cpu", claims="network",
                             seats={number: ["net", "greedy", "greedy", "greedy"] for number in range(hands)}, dangers=True)
     play.close()
-    throw = rows["actions"] < 34
-    tai = rows["dangers"][torch.arange(len(throw)), rows["actions"] * throw].long() * throw
+    hits = was_hit(rows).nonzero()[:, 0].tolist()
     last = {game: row for row, game in enumerate(rows["game"].tolist())}                       # the last answer in every hand
-    won_on = tai.nonzero()[:, 0].tolist()
-    assert len(won_on) >= 5 and all(last[rows["game"][row].item()] == row for row in won_on)
-    assert all(chips[rows["game"][row], 0] / 16 == PRICES[tai[row]] for row in won_on)
+    assert len(hits) >= 5 and all(last[rows["game"][row].item()] == row for row in hits)
+    assert all(chips[rows["game"][row], 0] / 16 == PRICES[rows["dangers"][row, rows["actions"][row]]] for row in hits)
     assert PRICES == [0, -4 / 16, -8 / 16, -16 / 16, -32 / 16, -64 / 16]
     # A tile is only dangerous if the network holds it, and never in a question about a pong or kong.
     assert (rows["masks"][:, :34] | (rows["dangers"] == 0)).all()
 
 
-def test_hindsight_teaches_the_same_on_average():
+def known_dangers(dangers):
+    """What danger_guess() returns for a critic that always knows exactly who wins on which tile."""
+    return torch.stack([torch.tensor(PRICES)[dangers.long()], (dangers > 0).float()], dim=1)
+
+
+def test_danger_teaches_the_same_on_average():
     """One seat, two questions. Go through everything that it could have answered, and add it all up, each times how likely it was.
-    Then the usual lesson and the one with hindsight must be the same, for both questions. Only the randomness is smaller."""
+    If the critic guesses the danger right, the lesson with --danger and the usual one must be the same, for both questions. Only the
+    randomness is smaller."""
     probs, dangers = torch.zeros(2, 37), torch.zeros(2, 34, dtype=torch.uint8)
     probs[0, [3, 5, 8]], probs[1, [2, 3]] = torch.tensor([0.5, 0.3, 0.2]), torch.tensor([0.9, 0.1])
     dangers[0, 5], dangers[1, 3] = 2, 4                       # first question: 8 chips for tile 5. Second question: 32 for tile 3
     values = torch.tensor([0.25, -0.5])
-    average, spread = {"usual": torch.zeros(2, 37), "hindsight": torch.zeros(2, 37)}, {"usual": 0.0, "hindsight": 0.0}
+    average, spread = {"usual": torch.zeros(2, 37), "danger": torch.zeros(2, 37)}, {"usual": 0.0, "danger": 0.0}
     for first in (3, 5, 8):
         for second in (2, 3):
             n = 1 if first == 5 else 2                         # after tile 5 the hand is over
             end = PRICES[2] if first == 5 else PRICES[4] if second == 3 else 1.5 + first
             rows = {"game": torch.zeros(n, dtype=torch.long), "seat": torch.zeros(n, dtype=torch.long),
-                    "actions": torch.tensor([first, second])[:n]}
-            returns, log_probs = torch.full((n,), end), probs[:n].log()
-            worse = worse_than_expected(dangers[:n], values[:n])
-            tables = {"usual": torch.zeros(n, 37).scatter_(1, rows["actions"][:, None], gae(rows, values[:n], returns, 0.5)[:, None]),
-                      "hindsight": with_dangers(rows, gae(rows, values[:n], returns, 0.5, worse=worse, log_probs=log_probs), worse, log_probs)}
-            for name, table in tables.items():
+                    "actions": torch.tensor([first, second])[:n], "dangers": dangers[:n]}
+            returns, chosen, log_probs = torch.full((n,), end), rows["actions"][:, None], probs[:n].log()
+            usual = torch.zeros(n, 37).scatter_(1, chosen, gae(rows, values[:n], returns, 0.5)[:, None])
+            danger = danger_table(known_dangers(dangers[:n]), values[:n], log_probs)
+            other = torch.zeros(n, 37).scatter_(1, chosen, gae(rows, values[:n], returns, 0.5, hit=was_hit(rows), danger=danger.sum(1))[:, None])
+            other[:, :34] += danger
+            for name, table in (("usual", usual), ("danger", other)):
                 pull = table - probs[:n] * table.sum(dim=1, keepdim=True)      # what the lesson does to the scores of the answers
                 average[name][:n] += probs[0, first] * probs[1, second] * pull
                 spread[name] += (probs[0, first] * probs[1, second] * pull.square().sum()).item()
-    assert torch.allclose(average["usual"], average["hindsight"], atol=1e-6) and average["usual"].abs().max() > 0.1
-    assert spread["hindsight"] < spread["usual"]
+    assert torch.allclose(average["usual"], average["danger"], atol=1e-6) and average["usual"].abs().max() > 0.1
+    assert spread["danger"] < spread["usual"]
+
+
+def test_after_a_hit_only_the_guesses_count():
+    """Three answers, and somebody won on the last one. With after-values, that answer keeps what the critic saw right after it."""
+    rows = {"game": torch.zeros(3, dtype=torch.long), "seat": torch.zeros(3, dtype=torch.long)}
+    values, after, returns = torch.tensor([1.0, 3.0, 2.0]), torch.tensor([1.5, 2.5, 2.25]), torch.full((3,), -4.0)
+    hit, danger = torch.tensor([False, False, True]), torch.tensor([-0.5, 0.0, -0.25])
+    assert gae(rows, values, returns, 0.0, hit=hit, danger=danger).tolist() == [2 - 0.5, -1.0, -0.25]
+    assert gae(rows, values, returns, 0.0, after, luck=0.5, hit=hit, danger=danger).tolist() == [0.5 + 0.75 - 0.5, -0.5 - 0.25, 0.25 - 0.25]
+
+
+def rows_with_dangerous_honours(played_claims):
+    """Self-play rows, as if somebody would have won 3 tai on every honour."""
+    rows, _ = played_claims
+    return dict(rows, dangers=3 * rows["masks"][:, :34].to(torch.uint8) * (torch.arange(34) >= 27))
+
+
+def test_the_critic_learns_which_tiles_are_dangerous(played_claims):
+    rows = rows_with_dangerous_honours(played_claims)
+    returns = torch.zeros(len(rows["actions"]))
+    critic = small_network(claim_head=True, model_type="equalviews").add_danger_head()
+    optimizer = torch.optim.Adam(critic.parameters(), lr=1e-2)
+
+    def guess():
+        with torch.no_grad():
+            critic_guess(critic, rows)
+            return danger_guess(critic, rows)
+    assert sees_danger(guess(), rows) < 0.1
+    for _ in range(25):
+        train_critic(critic, optimizer, rows, returns, minibatch=128, after=0.5)
+    danger, held = guess(), rows["masks"][:, :34]
+    honour = held & (torch.arange(34) >= 27)
+    assert sees_danger(danger, rows) > 0.9
+    assert danger[:, 0][honour].mean() == pytest.approx(PRICES[3], abs=0.1) and danger[:, 1][honour].mean() > 0.9
+    assert danger[:, 1][held & ~honour].mean() < 0.1 and (danger[:, :, :][~held[:, None].expand(-1, 2, -1)] == 0).all()
 
 
 def test_the_network_learns_about_dangers_that_it_never_met(played_claims):
-    """Somebody would have won on every honour, but the network never threw one. With hindsight it still learns to keep them."""
-    rows, _ = played_claims
-    honours = rows["masks"][:, 27:34].any(1) & rows["masks"][:, :27].any(1) & (rows["actions"] < 27)
-    rows = {name: column[honours] for name, column in rows.items()}
-    dangers = torch.zeros(len(rows["actions"]), 34, dtype=torch.uint8)
-    dangers[:, 27:34] = 3 * rows["masks"][:, 27:34]
-    nothing = torch.zeros(len(rows["actions"]))                # no chips, and the critic expected none
+    """Somebody would have won on every honour, but the network never threw one. With --danger it still learns to keep them."""
+    rows = rows_with_dangerous_honours(played_claims)
+    never = rows["masks"][:, 27:34].any(1) & rows["masks"][:, :27].any(1) & (rows["actions"] < 27)
+    rows = {name: column[never] for name, column in rows.items()}
+    danger, nothing = known_dangers(rows["dangers"]), torch.zeros(len(rows["actions"]))        # no chips, and the critic expected none
     model, clone = [small_network(claim_head=True) for _ in range(2)]
     optimizer, share_of_honours = torch.optim.Adam(model.parameters(), lr=1e-3), []
     for _ in range(15):
-        log_probs, worse = all_log_probs(model, rows, 1.0), worse_than_expected(dangers, nothing)
+        log_probs = all_log_probs(model, rows, 1.0)
         share_of_honours.append(log_probs.exp()[:, 27:34].sum(1).mean().item())
-        table = with_dangers(rows, gae(rows, nothing, nothing, 0.0, worse=worse, log_probs=log_probs), worse, log_probs)
+        table = torch.zeros_like(log_probs)
+        table[:, :34] = danger_table(danger, nothing, log_probs)
         ppo_update(model, clone, optimizer, rows, table, 1.0, minibatch=64, target_kl=1.0, kl_weight=0.0)
     assert share_of_honours[-1] < share_of_honours[0] / 3, share_of_honours
+
+
+def test_a_critic_can_start_and_stop_looking_at_danger(tmp_path):
+    """From a run without --danger to one with it: the new head starts fresh, the rest of the critic goes on. And back: the head is dropped."""
+    init = save_small_network(tmp_path / "tiny.pt", claim_head=True, model_type="equalviews")
+    common = ["--init", init, "--deals", "2", "--repeats", "2", "--workers", "0", "--baseline", "critic", "--minibatch", "64",
+              "--train-critic", "0.5", "--calm-critic", "0.5", "--iterations", "1", "--critic-lr", "0"]
+    before = None
+    for number, more in enumerate(([], ["--danger"], [])):
+        start = ["--critic-head", str(tmp_path / f"run{number - 1}_resume.pt")] if number else []
+        main(common + start + more + ["--out", str(tmp_path / f"run{number}.pt")])
+        saved = torch.load(tmp_path / f"run{number}_resume.pt", map_location="cpu", weights_only=False)
+        for name in ("critic", "judge"):
+            assert any(weight.startswith("danger_head.") for weight in saved[name]) == bool(more)
+            assert before is None or all(torch.equal(saved[name][weight], before[name][weight]) for weight in before[name] if weight in saved[name])
+        before = saved
 
 
 # ------------------------------------------------------------ --play-ahead: learning while the next hands are played

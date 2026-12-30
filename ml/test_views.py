@@ -214,6 +214,16 @@ def test_which_network_answers_the_same_in_every_view(model_type, more, suits_eq
     states, allowed, tile, giver = as_batch(asked)
     torch.manual_seed(0)
     network = build_model(model_type, 49, channels=16, blocks=2, value_head=True, claim_head=True, chow_head=True, **more).eval()
+    if model_type == "equalviews":
+        network.add_danger_head()
+
+    def dangers(places=None):
+        """The six danger scores for every real tile, one after another, after the network has looked at the tables."""
+        if model_type != "equalviews":
+            return torch.zeros(len(asked), NUM_TILE_TYPES)
+        scores = network.danger_head.scores
+        scores = scores if places is None else scores.gather(1, places[:, :, None].expand_as(scores))
+        return torch.cat([without_names(scores[:, :, k]) for k in range(6)], dim=1)
 
     def same_in(views):
         """Are the scores and the value the same as in the plain view, for each of these views?"""
@@ -224,11 +234,12 @@ def test_which_network_answers_the_same_in_every_view(model_type, more, suits_eq
                 scores = scores_in_view(network, states, allowed, tile, giver, view)
                 there = network.forward_with_value(seen, may[:, :NUM_TILE_TYPES])[1]
             yield (torch.allclose(without_names(scores), without_names(plain), rtol=1e-4, atol=1e-4)
-                   and torch.allclose(there, value, atol=1e-5))
+                   and torch.allclose(there, value, atol=1e-5) and torch.allclose(dangers(PLACE[view]), danger, atol=1e-4))
 
     with torch.no_grad():
         plain = network.all_scores(states, allowed, tile, giver)
         discards, value = network.forward_with_value(states, allowed[:, :NUM_TILE_TYPES])
+        danger = dangers()
     assert torch.allclose(discards, plain[:, :NUM_TILE_TYPES])
     on_suits = list(same_in(range(1, SUIT_VIEWS)))
     on_all = list(same_in(random.Random(1).sample(range(SUIT_VIEWS, NUM_VIEWS), 60)))
