@@ -74,9 +74,12 @@ table did not help: self-play only was at least as good and faster. It gave `run
 balanced bot. Checks during training (2,000 deals) are only for spotting broken runs; quote 10,000-deal scores.
 Tuning PPO (2026-12-29: KL penalty, exploration, reward scaling, learning rate) gave no big win. The best pair, KL weight 0
 and temperature 8, is at most slightly better than KL 0.005 and temperature 5. Round 3 (300 more rounds with it, 3 seeds) beats
-the round 2 bot by +0.12 to +0.16 (100,000 deals each). **Best bot: `runs/r3_s2.pt`.**
-Pong and kong (2026-12-28, step 3 of the roadmap): the code for letting the network decide them is ready and
-tested (`ml/decisions.py`, `tools/make_claim_clone.py`). The training runs come next, with the tuned settings. Details in PROGRESS.md.
+the round 2 bot by +0.12 to +0.16 (100,000 deals each). It gave `runs/r3_s2.pt`.
+**Pong and kong (step 3 of the roadmap, 2026-12-31): the network decides them, and does it better than the fixed rule.** Three runs
+from `r3_s2` with a copy of the balanced bot's rule beat their start by +0.16 to +0.18 and the balanced bot by +1.24 to +1.27. Most of
+that is the better rule and better discards; the own pongs and kongs beat a control run with the fixed rule by +0.08. The
+average of the three networks is better than each of them, and 300 more rounds with the faster recipe (branch `faster-learning`) gave another
++0.12. **Best bot: `claims2_3.pt`.** Details in PROGRESS.md.
 Explaining discards (2026-12-28, for the learning platform): `tools/explain_discards.py` gives every possible discard a
 value in chips, with a margin of error and the reason. Checked against the real hidden hands on 2,000 positions: the gaps between
 discards have the right size (slope 0.99 ± 0.12), the values themselves are a little too high (+0.31 ± 0.28 chips), and the chances to
@@ -367,17 +370,17 @@ PPO round 2, carrying on from an earlier PPO bot with the critic it trained (abo
 ```bash
 python ml/train_ppo.py --resume --init runs/bppo_s0.pt --critic runs/balanced_clone/clone_with_critic.pt --critic-head runs/bppo_s0_resume.pt --baseline critic --gae-lambda 0.5 --kl-weight 0.005 --iterations 300 --seed 13 --workers 14 --check-every 100 --check-vs balanced --out runs/r2_selfplay_s0.pt
 ```
-PPO round 3 with the tuned settings (about 55 minutes; the best bot so far):
+PPO round 3 with the tuned settings (about 55 minutes):
 ```bash
 python ml/train_ppo.py --resume --init runs/r2_selfplay_s0.pt --critic runs/balanced_clone/clone_with_critic.pt --critic-head runs/r2_selfplay_s0_resume.pt --baseline critic --gae-lambda 0.5 --kl-weight 0 --temperature 8 --iterations 300 --seed 32 --workers 14 --check-every 100 --check-vs balanced --out runs/r3_s2.pt
 ```
-Pong and kong (first the copy of a fixed rule, about 70 minutes; then PPO on discards and claims, about 80 minutes per seed).
-If PPO uses another `--temperature` than 5, give the copy tool the same one:
+Pong and kong, as used for `claims_s0` (first the copy of a fixed rule, about 70 minutes; then PPO on discards and claims, about
+80 minutes per seed). The copy tool needs the same `--temperature` as PPO:
 ```bash
-python tools/make_claim_clone.py --parent runs/r2_selfplay_s0.pt --critic runs/balanced_clone/clone_with_critic.pt --out runs/claims --workers 14
-python ml/train_ppo.py --resume --init runs/claims/clone.pt --critic runs/balanced_clone/clone_with_critic.pt --critic-head runs/claims/critic_head.pt --baseline critic --gae-lambda 0.5 --kl-weight 0.005 --claim-lr 2e-4 --iterations 300 --seed 21 --workers 14 --check-every 100 --check-vs net:runs/claims/parent_rule.pt --out runs/claims_s0.pt
-python tools/evaluate.py --bot net:runs/claims_s0.pt --vs net:runs/claims/parent.pt --deals 10000 --workers 14      # better than the bot it started from?
-python tools/evaluate.py --bot net:runs/claims_s0.pt --vs net-rule:runs/claims_s0.pt --deals 10000 --workers 14      # what do its own pongs and kongs bring?
+python tools/make_claim_clone.py --parent runs/r3_s2.pt --critic runs/balanced_clone/clone_with_critic.pt --temperature 8 --out runs/claims --workers 14 --deals 100000
+python ml/train_ppo.py --resume --init runs/claims/clone.pt --critic runs/balanced_clone/clone_with_critic.pt --critic-head runs/claims/critic_head.pt --baseline critic --gae-lambda 0.5 --kl-weight 0 --temperature 8 --claim-lr 2e-4 --iterations 300 --seed 21 --workers 14 --check-every 100 --check-deals 10000 --check-vs net:runs/claims/parent_rule.pt --out runs/claims_s0.pt
+python tools/evaluate.py --bot net:runs/claims_s0.pt --vs net:runs/claims/parent_rule.pt --deals 100000 --workers 14      # better than the bot it started from?
+python tools/evaluate.py --bot net:runs/claims_s0.pt --vs net-rule:runs/claims_s0.pt --deals 100000 --workers 14      # what do its own pongs and kongs bring?
 python tools/analyze_claims.py runs/claims_s0.pt --hands 10000 --workers 14      # which pongs and kongs does it take, and do they pay?
 ```
 Many long runs in a row, unattended (the queue file format is explained at the top of the script):
