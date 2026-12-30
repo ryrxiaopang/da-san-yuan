@@ -29,9 +29,9 @@ from ml.playouts import play_to_the_end                    # noqa: E402
 from tools.evaluate import deal_setup, make_bot            # noqa: E402
 
 PLAYERS = ["you", "next", "opposite", "previous"]
-# What the margins don't cover (measured with tools/check_discard_values.py, see PROGRESS.md, 2026-12-29)
-ABOUT_MARGINS = ("The +/- only covers luck. The imagined hands aren't perfect either, so the chips can be about half a chip "
-                 "further off (late in a hand 1 chip), about the same for every discard. Trust the gaps more than the chips.")
+# What the margins don't cover (see PROGRESS.md, 2026-12-31)
+ABOUT_MARGINS = ("The +/- only covers luck. The imagined hands are good guesses: right on average over many hands, but in a single hand "
+                 "they can be a bit off. That moves all discards about equally, so trust the gaps more than the chips.")
 
 
 def find_position(bot, deal, seat, turn):

@@ -81,9 +81,10 @@ that is the better rule and better discards; the own pongs and kongs beat a cont
 average of the three networks is better than each of them, and 300 more rounds with the faster recipe (branch `faster-learning`) gave another
 +0.12. **Best bot: `claims2_3.pt`.** Details in PROGRESS.md.
 Explaining discards (2026-12-28, for the learning platform): `tools/explain_discards.py` gives every possible discard a
-value in chips, with a margin of error and the reason. Checked against the real hidden hands on 2,000 positions: the gaps between
-discards have the right size (slope 0.99 ± 0.12), the values themselves are a little too high (+0.31 ± 0.28 chips), and the chances to
-win or deal in are within about 1 percentage point. Also works for bots that decide their own pongs and kongs.
+value in chips, with a margin of error and the reason. Checked against the real hidden hands on 2,000 positions with two bots: the gaps
+between discards have the right size (slope 1.01 ± 0.09 and 0.99 ± 0.13), the values are right on average (+0.10 ± 0.21 chips off, both
+bots together), and the chances to win or deal in are within about 1 percentage point. Also works for bots that decide their own pongs and
+kongs; `claims_avg` has its own hand reader.
 The old Rust project lives on the `old` branch.
 
 ## Decisions already made
@@ -185,8 +186,11 @@ The old Rust project lives on the `old` branch.
     the reader of `bppo_s0` has only 76% of its skill left on the first pong/kong bot, and 75 to 85% on the rule-based bots.
   - "Clearly worse" = the gap is more than 1.5 times its 95% margin, so it isn't luck (it can still be small).
     Otherwise say "too close to call". **At least 1,000 worlds for advice:** with fewer, the gaps that look big are partly luck.
-  - Compare discards by their gaps. The value itself can be off by about half a chip (late in a hand 1 chip) on top of its margin,
-    about the same for every discard of the hand.
+  - Compare discards by their gaps. The values are right on average over many hands, but in a single hand the imagined hands can be a
+    bit off, which moves all discards of that hand up or down together.
+  - **Pick test positions before you know how the hand ends:** draw a turn number first, then play. Playing a hand and picking one of its
+    discards gives short hands too much weight, and those are the hands in which somebody was strong. That mistake made honest values look
+    0.2 to 0.3 chips too high (2026-12-31).
   - All of this plays hands with `ml/playouts.py`, which must play exactly like `NetworkBot`: it asks the network about pongs and
     kongs too if the bot decides those itself. **When the bot learns to decide more (chow), change it there too.** Its test compares the two.
   - `Game.log` / `PlayerView.history` = everything the table has seen, in order (absolute seats). It must
@@ -284,7 +288,8 @@ One row per discard, from all 4 bots, each from that bot's own point of view.
 | `ml/read_hands.py` | The hand reader at work: guesses the three hidden hands, one tile at a time, from a `PlayerView`. Tests in `ml/test_read_hands.py`. |
 | `ml/train_reader.py` | Trains the hand reader on self-play of a bot. Can be stopped and started again. |
 | `tools/explain_discards.py` | Shows one position with the value of every discard and says in words why. `--json` for the learning platform. Tests in `tools/test_explain_discards.py`. |
-| `tools/check_discard_values.py` | Are the values honest? Compares them with playouts that use the real hidden hands, over many positions. |
+| `tools/check_discard_values.py` | Are the values honest, and above all the gaps between them? Compares them with playouts that use the real hidden hands, over many positions. |
+| `tools/check_zero_sum.py` | Are the values too high or too low? A sharper test for only that: the chips of the four players add up to 0, so their four estimates must too, on average. Doesn't need the real hands. |
 | `tools/compare_baselines.py` | Measures which way of scoring discards (same deal, critic with different GAE lambdas) gives a learning direction closest to the true one. `--claims`: the same for pongs and kongs. Trains nothing. |
 | `tools/run_queue.py` | Runs a list of long jobs one after another, unattended: restarts crashed ones from their last save, stops unhealthy training runs. The queue file format is at the top of the script. Tests in `tools/test_run_queue.py`. |
 | `ml/packed.py` | Packs the grid into 205 bytes (bits) so 100k+ hands fit on the GPU while training; unpacks it exactly. |
@@ -312,7 +317,7 @@ ml/       encode.py, model.py, decisions.py, packed.py, tables.py, train_bc.py, 
 tools/    crosscheck_old_data.py, play_bots.py, merge_data.py, verify_bc.py, analyze_bc.py,
           evaluate.py, test_evaluate.py, analyze_value.py, compare_baselines.py, run_queue.py,
           make_balanced_clone.py, make_claim_clone.py, analyze_claims.py, test_claims.py,
-          explain_discards.py, check_discard_values.py, test_explain_discards.py
+          explain_discards.py, check_discard_values.py, check_zero_sum.py, test_explain_discards.py
 ```
 
 ## Commands
@@ -399,6 +404,7 @@ python ml/train_reader.py --bot net:runs/bppo_s0.pt --hands 100000 --test-hands 
 python ml/train_reader.py --bot net:runs/bppo_s0.pt --hands 10000 --channels 64 --blocks 4 --passes 8 --out runs/reader_small.pt      # small one, 25 minutes on one CPU core
 python tools/explain_discards.py --bot net:runs/bppo_s0.pt --reader runs/reader.pt --deal 800000029 --seat 1 --turn 12 --worlds 1000 --workers 14
 python tools/check_discard_values.py --bot net:runs/bppo_s0.pt --reader runs/reader.pt --positions 2000 --worlds 64 --workers 14      # are the values honest?
+python tools/check_zero_sum.py --bot net:runs/bppo_s0.pt --reader runs/reader.pt --hands 5000 --workers 14      # too high or too low? (sharper)
 ```
 Don't edit the training or evaluation scripts while a run is going: the checks start new
 processes, which would load the edited code.

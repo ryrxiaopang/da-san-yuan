@@ -12,10 +12,10 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 |---|---|
 | Chips for every possible discard, with a margin of error and the reasons | Done: `ml/discard_values.py` |
 | Imagine the hidden tiles realistically (the "hand reader" network) | Done: a small one (10,000 hands, CPU) and a bigger one (100,000 hands, GPU) |
-| Check against real hands: are the values right, are the margins honest? | Done on 2,000 positions: the gaps between discards are right, the values are about 0.3 chips too high (see below) |
+| Check against real hands: are the values right, are the margins honest? | Done on 2,000 positions with two bots: the gaps between discards are right, and so are the values (until 2026-12-31 the check itself had a mistake, see below) |
 | Show a position with every discard's value and the reasons in words, also as JSON | Done: `tools/explain_discards.py` |
-| Bots that decide their own pongs and kongs | The playouts can do it. The new bot (`claims_s0`) still needs its own hand reader |
-| Live hints: one fast network that learned from these playouts | Not started |
+| Bots that decide their own pongs and kongs | Done: `claims_avg` has its own hand reader. The next one comes when the best bot is settled |
+| Live hints: one fast network that learned from these playouts | A small trial works (branch `hint-network`) |
 
 ### Learned pongs and kongs (from 2026-12-28): step 3 of the roadmap
 
@@ -79,6 +79,80 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 | Save the work on a branch + PR, update docs for teammates | Done: branch `week1-clone` |
 
 ## Log
+
+### 2026-12-31: The chip values are not too high, our check was unfair (branch `discard-values-pong-kong`)
+
+**Result.** The best pong/kong bot of that day (`claims_avg`) has its own hand reader. The gaps between its discards have the right size, and
+the values themselves are right on average too. On 2026-12-29 we wrote that the values are about 0.3 chips too high. That was a mistake in the
+check, not in the tool.
+
+**The new reader** (`runs/reader_claims.pt`) learned from 100,000 hands of `claims_avg`, 16 minutes on the GPU. On new hands it beats dealing at
+random by 0.399 (surprise 2.941 against 3.340). The reader of `bppo_s0` only gets 0.319 ± 0.009 on this bot.
+
+**What the check said first:** 2,000 positions, 64 worlds each, 26 minutes. The gaps are perfect (slope 1.00 ± 0.09), but the values are
++0.47 ± 0.32 chips too high. With the imagined hands the other three won about 1.5 of 100 hands less than with the real ones, so the
+imagined opponents looked too weak.
+
+**The cause: the check picked its positions unfairly.** It played a hand to the end and then picked one of its discards. In a hand with 20
+discards each of them has a chance of 1 in 20, in a hand with 60 only 1 in 60, so discards from short hands came up too often. And a hand is
+short because somebody was strong. A player can't know that yet at the moment of the discard, so in short hands an honest estimate is too high,
+and in long hands too low:
+
+| Discards in the hand | `claims_avg`: estimate minus truth | `bppo_s0`: estimate minus truth |
+|---|---|---|
+| fewer than 30 | +1.25 ± 0.92 | +1.65 ± 0.71 |
+| 30 to 39 | +1.37 ± 0.73 | +1.09 ± 0.63 |
+| 40 to 49 | +0.59 ± 0.65 | 0.00 ± 0.50 |
+| 50 to 59 | −0.17 ± 0.65 | +0.14 ± 0.63 |
+| 60 or more | −0.56 ± 0.64 | −1.11 ± 0.65 |
+
+That is no mistake of the estimate. It only has to be right over all discards, and the short hands had too much weight. We played the 2,000 hands
+of both checks again to count the discards in them. If every discard counts equally:
+
+| Bot, each with its own reader | One discard per hand (unfair) | **Every discard counts equally** | Size of the gaps (slope, 1 = right) |
+|---|---|---|---|
+| `claims_avg` | +0.47 ± 0.32 | **+0.22 ± 0.32** | 1.01 ± 0.09 |
+| `bppo_s0` | +0.31 ± 0.28 | **+0.01 ± 0.29** | 0.99 ± 0.13 |
+| Both together | | **+0.10 ± 0.21** | |
+
+The change can't be luck: it is 0.24 chips for the first bot (95%: 0.15 to 0.34) and 0.30 for the second (0.21 to 0.39).
+
+**The check is repaired.** `tools/check_discard_values.py` now draws a turn number *before* a hand is played. If the hand is over by then, the
+next hand gets a try. So every discard of every hand has the same chance. A new test tries it with hands of 20 and of 60 discards.
+
+**A sharper check: `tools/check_zero_sum.py`.** What one player wins the others lose, so the chips of the four players always add up to 0, and
+honest estimates must do the same. The tool draws a turn, for example the 7th, and asks for the value of the 7th discard for all four players, each
+with what that player can see. (If the hand is over before a player gets there, it takes the chips they really got.) The luck of the real hidden
+tiles is not in the way here, so it takes about a quarter of the time to get the same margin, and it doesn't need the real hands at all. A test lets
+the tool "imagine" exactly the real tiles: then the four values must add up to exactly 0 in every hand, and they do.
+
+First result (`claims_avg`, 772 hands, 8 worlds for each player, still running): the values are too high by +0.15 ± 0.38 chips.
+
+**What else used this way of picking?** The hand reader learns from a fixed share of all discards, which is fair. Two small numbers from
+2026-12-29 change: the imagined opponents are not "a little too weak" (+0.05 ± 0.02 steps further from ready than real ones), but
+exactly as
+strong as the real ones (0.00 ± 0.03 steps, 770 hands). And "I win" is not 0.6 percentage points too high there, but −0.1 ± 0.6.
+
+**The lesson for every test:** decide what to look at before you know how it ends.
+
+**The example hands with the new bot** (1,000 worlds each; the positions are the old ones, only who plays on is new):
+
+| Position | Discard | `bppo_s0` | `claims_avg` |
+|---|---|---|---|
+| Which wait? | 3m: ready, 8 tiles finish the hand | **+6.1** | **+6.3 ± 0.6** |
+| | 6m: ready, 4 tiles finish the hand | +4.1 | +4.5 ± 1.2 |
+| Quick or big? | 9m: stay ready for a small hand | +2.3 | +2.8 ± 1.0 |
+| | 1p: give that up for a big hand | +2.8 (too close to call) | +3.9 ± 1.4 (too close to call) |
+| Push or give up? | 6s: stay close to ready | −5.5 | −4.6 ± 1.0 |
+| | 3m: break the hand with a safe tile | **−3.0** | **−2.7 ± 0.4** |
+| Keep the pairs? | 4m: what `bppo_s0` throws | +11.9 | +16.1 ± 2.1 |
+| | 5s: go for runs only (ping hu) | **+16.0** | +15.9 ± 2.1 (too close to call) |
+
+Only the last one changed. `bppo_s0` pongs too easily and breaks the ping hu that way. The new bot can still go for runs after 4m, so 4m is no mistake
+any more. That is what the value means: what a discard brings if you play on like *this* bot.
+
+**Next:** there are stronger bots already. When the best one is settled it gets its own reader, and then both checks (together about 50 minutes with
+14 workers).
 
 ### 2026-12-31: The network decides its own pongs and kongs, and does it better than the fixed rule (branch `train-pong-kong`)
 
@@ -245,7 +319,8 @@ small reader has 2.987, and dealing at random 3.341.
 Two separate estimates agree within their margin 95% of the time, exactly as they should.
 
 **What this means**
-- **Correction:** on 2026-12-28 we wrote "right on average". That was too kind. The values are about 0.3 chips too high
+- (**Not true, see 2026-12-31:** the check picked its positions unfairly. The values are right on average.)
+  **Correction:** on 2026-12-28 we wrote "right on average". That was too kind. The values are about 0.3 chips too high
   on average: about half a chip too high early and in the middle, and probably about 1 chip too low late in a hand (there the
   tool expects bigger losses than really happen). The first check was too small to see this.
 - **The comparison between discards is fine.** An error like this moves all discards of a hand up or down together. The gaps
@@ -698,7 +773,7 @@ Also tried: giving every imagined player their own row of tiles to draw, so that
 the whole table. That made the margins only 8% smaller, so the simpler version stayed.
 
 **Is it honest?** `tools/check_discard_values.py` compares the estimates with playouts that use the REAL hidden hands.
-(Correction: a bigger check on 2026-12-29 found that the values are about 0.3 chips too high. This one was too small to see that.)
+(A bigger check on 2026-12-29 seemed to show that the values are 0.3 chips too high. That was a mistake in the check, see 2026-12-31.)
 
 400 random positions from self-play, 4 discards each, 32 worlds per discard:
 
