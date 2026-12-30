@@ -44,6 +44,8 @@ happens. The change up to that point is the work of the answer alone.
                     the one that was played. So the network also learns about moves that it didn't try this time.
     --critic-lambda 0.8     the critic learns from its own guess at the next questions and less from the chips at the end (the same
                     idea as --gae-lambda). That is much less noisy.
+    --critic-results        the critic guesses how likely each result of the hand is (win 4 chips, pay 8 chips, ...) instead of only the
+                    average. Its guess is then the average of those. That way a few very big hands don't pull it about so much.
 
 Pongs and kongs: if the starting network has a claim head (made by tools/make_claim_clone.py), it is
 also asked "pass, pong or kong?" (ml/decisions.py), and those answers are learned in exactly the
@@ -76,7 +78,7 @@ import torch.nn.functional as F
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from engine.tiles import NUM_TILE_TYPES                    # noqa: E402
 from ml.decisions import FIRST_CHOW, PASS_CHOICE, PONG_CHOICE      # noqa: E402
-from ml.model import VALUE_SCALE, load_model               # noqa: E402
+from ml.model import RESULTS, VALUE_SCALE, load_model      # noqa: E402
 from ml.packed import unpack_states                        # noqa: E402
 from ml.train_reinforce import (FIRST_CHECK_DEAL, FIRST_TRAIN_DEAL, SelfPlay,  # noqa: E402
                                 choice_scores, critic_values, same_deal_baseline)
@@ -416,9 +418,43 @@ def train_value_head(head, optimizer, summaries, returns, minibatch=8192):
         optimizer.step()
 
 
+def results_guess(critic, rows, chunk=32768):
+    """How likely a critic with a ResultsHead finds each of the 17 RESULTS, for every row: [N, 17]."""
+    guesses = []
+    for start in range(0, len(rows["actions"]), chunk):
+        with torch.no_grad():
+            critic_guess(critic, some_rows(rows, slice(start, start + chunk)))
+        guesses.append(torch.softmax(critic.value_head.scores, dim=1))
+    return torch.cat(guesses)
+
+
+def results_target(rows, guesses, returns, lam):
+    """What a critic with a ResultsHead learns from: how likely each of the 17 RESULTS is, for every row. With lam 1 that is simply what
+    happened. With a smaller lam it is a mix of that and the critic's own guesses at the later questions to the same seat: the next
+    one counts for 1 - lam, the one after that for (1 - lam) * lam, and so on. (On average that is values + gae(..., lam).)"""
+    device = returns.device
+    seat_of_game = rows["game"] * 4 + rows["seat"]
+    order = torch.argsort(seat_of_game, stable=True)           # as in gae(): the questions to one seat next to each other
+    who, place = seat_of_game[order], torch.arange(len(order), device=device)
+    last = torch.ones_like(who, dtype=torch.bool)
+    last[:-1] = who[1:] != who[:-1]
+    left = place[last][last.long().cumsum(0) - last.long()] - place          # how many more questions this seat gets
+    worth = torch.tensor(RESULTS, device=device) / VALUE_SCALE
+    target = F.one_hot((returns[order][:, None] - worth).abs().argmin(dim=1), len(RESULTS)).to(guesses.dtype)
+    guesses = guesses[order]
+    if lam < 1:
+        for number in range(1, int(left.max()) + 1):           # backwards through the hand, all seats at the same time
+            here = (left == number).nonzero()[:, 0]
+            target[here] = (1 - lam) * guesses[here + 1] + lam * target[here + 1]
+    out = torch.empty_like(target)
+    out[order] = target
+    return out
+
+
 def critic_steps(critic, optimizer, rows, returns, minibatch=8192, share=1.0, piece=None, after=0.0):
     """One pass over the batch, or over a random share of its rows, in pieces (as in ppo_steps). The optimizer has the
     weights that learn: only the value head, or the whole critic.
+    returns: what it should have guessed for every row, or for a ResultsHead how likely each result is (results_target).
     after: for this share of the rows it looks at the table right after the answer (where that can be shown)."""
     scaler = torch.amp.GradScaler(returns.device.type, init_scale=4096,                   # as in ppo_update
                                   enabled=getattr(critic, "body_type", None) == torch.float16)
@@ -429,7 +465,11 @@ def critic_steps(critic, optimizer, rows, returns, minibatch=8192, share=1.0, pi
             some = some_rows(rows, part)
             later = shows_after(some) & (torch.rand(len(part), device=part.device) < after) if after else None
             value = critic_guess(critic, some, later)
-            scaler.scale(F.mse_loss(value, returns[part], reduction="sum") / len(pick)).backward()
+            if returns.dim() == 2:
+                wrong = -(returns[part] * F.log_softmax(critic.value_head.scores, dim=1)).sum()
+            else:
+                wrong = F.mse_loss(value, returns[part], reduction="sum")
+            scaler.scale(wrong / len(pick)).backward()
             yield
         scaler.step(optimizer)
         scaler.update()
@@ -447,10 +487,16 @@ def explained(values, returns):
 
 
 def take_critic(critic, saved):
-    """Go on with the critic from a resume file: its value head, and its body too if the whole critic was learning."""
-    critic.value_head.load_state_dict(saved["value_head"])
+    """Go on with the critic from a resume file: its value head, and its body too if the whole critic was learning. A new kind of
+    value head (--critic-results) can't go on from an old one: then only the body is taken, and the head starts fresh."""
+    same_kind = set(saved["value_head"]) == set(critic.value_head.state_dict())
+    if same_kind:
+        critic.value_head.load_state_dict(saved["value_head"])
     if saved.get("critic") is not None:
-        critic.load_state_dict(saved["critic"])
+        body = {name: weight for name, weight in saved["critic"].items() if same_kind or not name.startswith("value_head.")}
+        critic.load_state_dict(body, strict=same_kind)
+    elif not same_kind:
+        raise ValueError("this critic has another kind of value head, and the file has no body to go on from")
 
 
 def choose_seats(game_count, opponents, share, rng):
@@ -486,6 +532,8 @@ def main(argv=None):
     ap.add_argument("--critic-lr", type=float, default=1e-4, help="learning rate of the critic")
     ap.add_argument("--critic-lambda", type=float, default=1.0, help="1 (default): the critic learns from the chips at the end. "
                     "Lower: more and more from its own guesses at the next questions. That is less noisy")
+    ap.add_argument("--critic-results", action="store_true", help="the critic guesses how likely each result is, not only the average. "
+                    "Needs --train-critic")
     ap.add_argument("--critic-after", type=float, default=0.0, metavar="SHARE",
                     help="for this share of its rows the critic learns from the table right after the answer. Needs --train-critic")
     ap.add_argument("--luck", type=float, default=1.0, metavar="SHARE", help="how much of what happened after an answer counts for that "
@@ -548,6 +596,8 @@ def main(argv=None):
         ap.error("--skip-sure needs --kl-weight 0 and --entropy-weight 0")
     if args.baseline == "deal" and (args.train_critic or args.only_critic):
         ap.error("--train-critic and --only-critic need --baseline critic")
+    if args.critic_results and not args.train_critic:
+        ap.error("--critic-results needs --train-critic")
     if args.critic_after and not args.train_critic:
         ap.error("--critic-after needs --train-critic: a frozen critic can't learn to read those tables")
     if (args.luck < 1 or args.every_answer) and not args.critic_after:
@@ -573,7 +623,7 @@ def main(argv=None):
     # Two helpers. The anchor: the starting network, which the KL rope pulls towards. It never changes.
     # The critic: a network with a value head that keeps learning. Its body is frozen, except with --train-critic.
     clone = load_model(args.init, device)
-    critic = load_model(args.critic or args.init, device, value_head=True)
+    critic = load_model(args.critic or args.init, device, value_head="results" if args.critic_results else True)
     if args.critic_head:
         take_critic(critic, torch.load(args.critic_head, map_location=device, weights_only=False))
     # A copy of the network plays the hands. It gets the new weights before every round. The copy always has the normal 32-bit
@@ -674,9 +724,11 @@ def main(argv=None):
         if args.baseline == "deal":
             advantage = returns - same_deal_baseline(chips, args.repeats)[rows["game"], rows["seat"]] / VALUE_SCALE
         else:
-            see = critic_values if args.train_critic else critic_summaries
+            see = results_guess if args.critic_results else critic_values if args.train_critic else critic_summaries
             seen = yield from in_pieces(lambda part: see(critic, some_rows(rows, part)), len(returns), look)
-            if args.train_critic:
+            if args.critic_results:
+                values = seen @ critic.value_head.worth
+            elif args.train_critic:
                 values = seen
             else:
                 with torch.no_grad():
@@ -698,7 +750,10 @@ def main(argv=None):
                     yield
                 advantage = table
             # What the critic learns from: the chips, or (with --critic-lambda) its guess plus how much better or worse it went on.
-            target = returns if args.critic_lambda == 1 else values + gae(rows, values, returns, args.critic_lambda)
+            if args.critic_results:
+                target = results_target(rows, seen, returns, args.critic_lambda)
+            else:
+                target = returns if args.critic_lambda == 1 else values + gae(rows, values, returns, args.critic_lambda)
             if args.train_critic:
                 yield from critic_steps(critic, critic_optimizer, rows, target, share=args.train_critic, piece=piece, after=args.critic_after)
             else:

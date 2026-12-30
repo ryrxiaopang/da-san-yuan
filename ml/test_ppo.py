@@ -10,11 +10,11 @@ from engine.game import Game
 from engine.view import view_for
 from ml.decisions import FIRST_CHOW, KONG_CHOICE, PASS_CHOICE, PONG_CHOICE
 from ml.encode import NUM_PLANES, encode
-from ml.model import build_model, load_model
+from ml.model import RESULTS, build_model, load_model
 from ml.packed import unpack_states
 from ml.train_ppo import (SHORT_NUMBERS, advantages, after_values, all_log_probs, chow_questions, clipped_objective, critic_summaries,
-                          explained, gae, judge_every_answer, main, ppo_update, right_after, scale_advantage, shows_after, train_critic,
-                          train_value_head)
+                          explained, gae, judge_every_answer, main, ppo_update, results_guess, results_target, right_after,
+                          scale_advantage, shows_after, take_critic, train_critic, train_value_head)
 from ml.train_reinforce import SelfPlay, critic_values, reinforce_step
 
 
@@ -142,7 +142,8 @@ def apart(one, other, start):
     (True, True, "suitgrid", ["--short-numbers"]), (True, True, "equalviews", ["--short-numbers"]),
     (True, False, "equalviews", ["--short-numbers", "--train-critic", "0.5"]),
     (True, False, "equalviews", ["--short-numbers", "--train-critic", "0.5", "--critic-after", "0.5", "--critic-lambda", "0.8", "--luck", "0.25",
-                                 "--every-answer", "--skip-sure", "0.99", "--kl-weight", "0"])])
+                                 "--every-answer", "--skip-sure", "0.99", "--kl-weight", "0"]),
+    (True, False, "equalviews", ["--train-critic", "0.5", "--critic-results", "--critic-lambda", "0.8"])])
 def test_resume_carries_on_exactly(tmp_path, claim_head, chow_head, model_type, more):
     """3 iterations in one go must give the same network as 2 iterations, a 'power cut', and a
     resumed run that does the 3rd. Also: the history file must list each iteration once."""
@@ -589,6 +590,49 @@ def test_judging_every_answer(played_claims):
     more = judge_every_answer(critic, rows, values, after, after - values + 2, log_probs, at_least=0.0) - table
     assert torch.allclose(more.gather(1, rows["actions"][:, None])[:, 0], torch.tensor(2.0), atol=1e-5)
     assert torch.allclose(more.sum(dim=1), torch.tensor(2.0), atol=1e-5)
+
+
+def test_the_target_of_a_results_critic(played_claims):
+    """On average the target is the same as for a normal critic: values + gae. And with lambda 1 it is what really happened."""
+    rows, chips = played_claims
+    returns = chips[rows["game"], rows["seat"]] / 16
+    returns[rows["seat"] == 1] = 24 / 16                       # (these small networks never win a hand)
+    worth = torch.tensor(RESULTS) / 16
+    guesses = torch.softmax(torch.randn(len(returns), len(RESULTS)), dim=1)
+    for lam in (1.0, 0.8, 0.0):
+        target = results_target(rows, guesses, returns, lam)
+        assert torch.allclose(target.sum(dim=1), torch.ones(len(returns)), atol=1e-5)
+        values = guesses @ worth
+        assert torch.allclose(target @ worth, values + gae(rows, values, returns, lam), atol=1e-4)
+    assert (results_target(rows, guesses, returns, 1.0)[rows["seat"] == 1][:, RESULTS.index(24)] == 1).all()
+
+
+def test_a_critic_that_guesses_every_result(played_claims):
+    """It learns that a seat with a dragon in its hand wins 8 chips here, and everybody else pays 4. Its value is the average of its guesses."""
+    rows, _ = played_claims
+    dragon = rows["masks"][:, 31:34].any(dim=1)
+    returns = torch.where(dragon, 8 / 16, -4 / 16)
+    torch.manual_seed(0)
+    critic = build_model("suitgrid", NUM_PLANES, value_head="results", claim_head=True, channels=16, blocks=1).eval()
+    optimizer = torch.optim.Adam(critic.parameters(), lr=1e-2)
+    for _ in range(40):
+        train_critic(critic, optimizer, rows, results_target(rows, results_guess(critic, rows), returns, 1.0), minibatch=128)
+    guesses, values = results_guess(critic, rows), critic_values(critic, rows)
+    assert torch.allclose(guesses @ critic.value_head.worth, values, atol=1e-5)
+    assert guesses[dragon, RESULTS.index(8)].mean() > 0.8 and guesses[~dragon, RESULTS.index(-4)].mean() > 0.8
+
+
+def test_a_new_kind_of_value_head_takes_over_the_body(tmp_path):
+    init = save_small_network(tmp_path / "tiny.pt", claim_head=True, model_type="equalviews")
+    old, new = load_model(init, value_head=True), load_model(init, value_head="results")
+    body = {name for name in old.state_dict() if not name.startswith("value_head.")}
+    with torch.no_grad():
+        for weight in old.parameters():
+            weight.add_(1)
+    take_critic(new, {"value_head": old.value_head.state_dict(), "critic": old.state_dict()})
+    assert all(torch.equal(new.state_dict()[name], old.state_dict()[name]) for name in body)
+    with pytest.raises(ValueError):
+        take_critic(new, {"value_head": old.value_head.state_dict()})
 
 
 def test_a_table_with_one_answer_per_row_is_the_usual_lesson(played_claims):
