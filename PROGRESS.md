@@ -14,7 +14,7 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 | Imagine the hidden tiles realistically (the "hand reader" network) | Done: a small one (10,000 hands, CPU) and a bigger one (100,000 hands, GPU) |
 | Check against real hands: are the values right, are the margins honest? | Done on 2,000 positions with two bots: the gaps between discards are right, and so are the values (until 2026-12-31 the check itself had a mistake, see below) |
 | Show a position with every discard's value and the reasons in words, also as JSON | Done: `tools/explain_discards.py` |
-| Bots that decide their own pongs and kongs | Done: `claims_avg` has its own hand reader. The next one comes when the best bot is settled |
+| Bots that decide their own pongs, kongs and chows, and the new kind of network | Done: `claims_avg` has its own hand reader. The next one comes when the best bot is settled |
 | Live hints: one fast network that learned from these playouts | A small trial works (branch `hint-network`) |
 
 ### Learned chows (from 2026-12-28): step 4 of the roadmap
@@ -89,6 +89,33 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 | Save the work on a branch + PR, update docs for teammates | Done: branch `week1-clone` |
 
 ## Log
+
+### 2026-12-31: The chip values work with the newest bots too (branch `discard-values-chow`)
+
+**Why.** The best bots now have a new kind of network (`equalviews`) and may soon decide chows. When the final bot is chosen, its hand reader and the chip
+values should work right away.
+
+**Done.** This branch joins `discard-values-pong-kong` with the newest code (`equal-honours`, which also contains the chows and the faster games).
+- The playouts ask the bot about chows too if it decides them itself. If not, they use its fixed chow rule. That is what `NetworkBot` does at a real table.
+- 8 example positions with `claims_avg` and `bppo_s0` give exactly the same values as on the old branch, in 17% less processor time (the faster games).
+
+**Two things I found on the way**
+- *The values were a little different at first, and the playouts slower instead of faster.* On processors that can do it, the playouts calculate with 16-bit numbers, because
+  that is about twice as fast. Since `faster-learning` the network has its own switch for that (`body_type`), and "off" also turned off what
+  the playouts had switched on. Training a hand reader on the graphics card would have lost its short numbers in the same way. Now "off" means: use whatever the caller
+  has chosen (`_calculate_with` in `ml/model.py`). A test looks at the numbers inside the network.
+- *The new network can find two tiles exactly equally good,* for example 4s and 6s if everything it sees in that suit is symmetric. Then only rounding decides, and that can be
+  different for one table and for many tables at once. For the values it doesn't matter, because both tiles are worth the same. For the test that compares the two
+  ways of playing it does, so there such a network gets a tiny preference for low tiles.
+
+**How to check:** `python -m pytest engine bots ml tools -q` (312 passed, 1 skipped)
+
+**Next, when the final bot is chosen** (16 + 26 minutes on the graphics card with 14 workers, then the sharper check):
+```bash
+python ml/train_reader.py --bot net:runs/BOT.pt --hands 100000 --test-hands 2000 --workers 14 --passes 10 --out runs/reader_BOT.pt
+python tools/check_discard_values.py --bot net:runs/BOT.pt --reader runs/reader_BOT.pt --positions 2000 --worlds 64 --workers 14
+python tools/check_zero_sum.py --bot net:runs/BOT.pt --reader runs/reader_BOT.pt --hands 5000 --workers 14
+```
 
 ### 2026-12-31: The winds, dragons and flowers have equal views too, and averaging two runs helps a lot (branch `equal-honours`)
 
@@ -234,8 +261,8 @@ First result (`claims_avg`, 772 hands, 8 worlds for each player, still running):
 
 **What else used this way of picking?** The hand reader learns from a fixed share of all discards, which is fair. Two small numbers from
 2026-12-29 change: the imagined opponents are not "a little too weak" (+0.05 ± 0.02 steps further from ready than real ones), but
-exactly as
-strong as the real ones (0.00 ± 0.03 steps, 770 hands). And "I win" is not 0.6 percentage points too high there, but −0.1 ± 0.6.
+exactly as strong as the real ones
+(0.00 ± 0.03 steps, 770 hands). And "I win" is not 0.6 percentage points too high there, but −0.1 ± 0.6.
 
 **The lesson for every test:** decide what to look at before you know how it ends.
 
