@@ -7,7 +7,6 @@ import torch
 
 from bots.random_bot import RandomBot
 from engine.game import Game
-from engine.scoring import MAX_TAI, payments
 from engine.view import view_for
 from ml.decisions import FIRST_CHOW, KONG_CHOICE, PASS_CHOICE, PONG_CHOICE
 from ml.encode import NUM_PLANES, encode
@@ -148,9 +147,7 @@ def apart(one, other, start):
                                  "--calm-network", "0.5"]),
     (True, False, "equalviews", ["--train-critic", "0.5", "--danger", "--skip-sure", "0.99", "--kl-weight", "0"]),
     (True, False, "equalviews", ["--train-critic", "0.5", "--danger", "--critic-results", "--calm-critic", "0.5", "--critic-after", "0.5",
-                                 "--luck", "0.5", "--every-answer"]),
-    (True, False, "careful", ["--short-numbers", "--train-critic", "0.5", "--danger", "--critic-results", "--calm-critic", "0.5",
-                              "--calm-network", "0.5"])])
+                                 "--luck", "0.5", "--every-answer"])])
 def test_resume_carries_on_exactly(tmp_path, claim_head, chow_head, model_type, more):
     """3 iterations in one go must give the same network as 2 iterations, a 'power cut', and a
     resumed run that does the 3rd. Also: the history file must list each iteration once."""
@@ -717,7 +714,7 @@ def test_a_dangerous_tile_ends_the_hand_at_its_price():
     last = {game: row for row, game in enumerate(rows["game"].tolist())}                       # the last answer in every hand
     assert len(hits) >= 5 and all(last[rows["game"][row].item()] == row for row in hits)
     assert all(chips[rows["game"][row], 0] / 16 == PRICES[rows["dangers"][row, rows["actions"][row]]] for row in hits)
-    assert PRICES == [0] + [payments(tai, winner=1, discarder=0)[0] / 16 for tai in range(1, MAX_TAI + 1)]
+    assert PRICES == [0, -4 / 16, -8 / 16, -16 / 16, -32 / 16, -64 / 16]
     # A tile is only dangerous if the network holds it, and never in a question about a pong or kong.
     assert (rows["masks"][:, :34] | (rows["dangers"] == 0)).all()
 
@@ -821,24 +818,3 @@ def test_a_critic_can_start_and_stop_looking_at_danger(tmp_path):
             assert any(weight.startswith("danger_head.") for weight in saved[name]) == bool(more)
             assert before is None or all(torch.equal(saved[name][weight], before[name][weight]) for weight in before[name] if weight in saved[name])
         before = saved
-
-
-def test_the_reader_of_a_careful_network_is_the_calm_critic(tmp_path):
-    """The reader learns from the opened hands, together with the critic. The lessons of the player don't touch it."""
-    init = save_small_network(tmp_path / "tiny.pt", claim_head=True, model_type="careful")
-    common = ["--deals", "2", "--repeats", "2", "--workers", "0", "--baseline", "critic", "--minibatch", "64", "--iterations", "2",
-              "--train-critic", "0.5", "--danger", "--critic-results", "--calm-critic", "0.5"]
-    main(common + ["--init", init, "--out", str(tmp_path / "one.pt")])
-    start, bot = small_network(True, model_type="careful").state_dict(), torch.load(tmp_path / "one.pt")["state_dict"]
-    saved = torch.load(tmp_path / "one_resume.pt", map_location="cpu", weights_only=False)
-    reader = {name.removeprefix("reader."): weight for name, weight in bot.items() if name.startswith("reader.")}
-    assert reader and all(torch.equal(weight, saved["judge"][name]) for name, weight in reader.items())
-    assert any(not torch.equal(weight, start["reader." + name]) for name, weight in reader.items())
-    assert not torch.equal(bot["stem.weight"], start["stem.weight"]) and not torch.equal(bot["care.weight"], start["care.weight"])
-
-    # With a critic that doesn't learn any more, the reader must stay as it is, although the player goes on learning.
-    main(common + ["--init", str(tmp_path / "one.pt"), "--critic-head", str(tmp_path / "one_resume.pt"), "--calm-critic", "1.0",
-                   "--out", str(tmp_path / "two.pt")])
-    after = torch.load(tmp_path / "two.pt")["state_dict"]
-    assert all(torch.equal(after["reader." + name], weight) for name, weight in reader.items())
-    assert not torch.equal(after["stem.weight"], bot["stem.weight"])

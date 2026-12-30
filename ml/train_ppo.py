@@ -87,9 +87,10 @@ import torch
 import torch.nn.functional as F
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from engine.scoring import MAX_TAI, payments               # noqa: E402
 from engine.tiles import NUM_TILE_TYPES                    # noqa: E402
 from ml.decisions import FIRST_CHOW, PASS_CHOICE, PONG_CHOICE      # noqa: E402
-from ml.model import PRICES, RESULTS, VALUE_SCALE, load_model, parts      # noqa: E402
+from ml.model import RESULTS, VALUE_SCALE, load_model      # noqa: E402
 from ml.packed import unpack_states                        # noqa: E402
 from ml.train_reinforce import (FIRST_CHECK_DEAL, FIRST_TRAIN_DEAL, SelfPlay,  # noqa: E402
                                 choice_scores, critic_values, same_deal_baseline)
@@ -101,6 +102,8 @@ SHORT_NUMBERS = torch.float16
 # The log compares the network's pongs, kongs and chows with the fixed rule's. Working out the rule's answers takes a fifth of
 # the playing time, so only every ninth hand has them. (Not every eighth: half of 14 workers would get all of those.)
 RULE_EVERY = 9
+# PRICES[tai]: what a player pays for throwing the tile that wins a hand with so many tai (0 = nobody wins), in chips / VALUE_SCALE
+PRICES = [0.0] + [payments(tai, winner=1, discarder=0)[0] / VALUE_SCALE for tai in range(1, MAX_TAI + 1)]
 LAST_DISCARD = 40                                          # the line of the input grid with the last tile thrown (ml/encode.py)
 
 
@@ -510,11 +513,11 @@ def move_towards(calm, learning, share):
 
 
 def take_weights(critic, saved):
-    """All weights from a file, without the heads that this critic doesn't have. Only these may be missing in the file: a danger head (if it
-    is older than --danger: then the head starts fresh) and another kind of value head."""
-    mine = set(critic.state_dict())
-    missing, unexpected = critic.load_state_dict({name: weight for name, weight in saved.items() if name in mine
-                                                  or not name.startswith(("danger_head.", "claim_head.", "chow_head."))}, strict=False)
+    """All weights from a file. Only these may be missing: a danger head (the file is older than --danger: then it starts fresh) and
+    another kind of value head."""
+    has_danger = getattr(critic, "danger_head", None) is not None
+    missing, unexpected = critic.load_state_dict({name: weight for name, weight in saved.items()
+                                                  if has_danger or not name.startswith("danger_head.")}, strict=False)
     assert not unexpected and all(name.startswith(("danger_head.", "value_head.")) for name in missing), (missing, unexpected)
 
 
@@ -665,17 +668,9 @@ def main(argv=None):
             weight.requires_grad_(name.startswith(("claim_head.", "chow_head.")))
     # Two helpers. The anchor: the starting network, which the KL rope pulls towards. It never changes.
     # The critic: a network with a value head that keeps learning. Its body is frozen, except with --train-critic.
-    # A "careful" network has a reader. The critic goes on from there, and the reader is its calm copy.
     clone = load_model(args.init, device)
-    reader = getattr(model, "reader", None)
-    if reader is None:
-        critic = load_model(args.critic or args.init, device, value_head="results" if args.critic_results else True)
-    else:
-        if not (args.danger and args.critic_results and args.calm_critic) or args.critic:
-            ap.error('a "careful" network needs --danger, --critic-results and --calm-critic, and no --critic')
-        critic = copy.deepcopy(reader)
-        reader.requires_grad_(False)
-    if args.danger and reader is None:
+    critic = load_model(args.critic or args.init, device, value_head="results" if args.critic_results else True)
+    if args.danger:
         if not hasattr(critic, "add_danger_head"):
             ap.error("--danger only works with an equalviews critic")
         critic.add_danger_head()
@@ -690,8 +685,7 @@ def main(argv=None):
         if not hasattr(model, "body_type"):
             ap.error("--short-numbers only works with a suitgrid network")
         for network in (model, clone, critic):
-            for part in parts(network):
-                part.body_type = SHORT_NUMBERS
+            network.body_type = SHORT_NUMBERS
             # Store all numbers of one tile next to each other. A graphics card likes that together with 16-bit numbers.
             network.to(memory_format=torch.channels_last)
     for weight in clone.parameters():
@@ -852,8 +846,6 @@ def main(argv=None):
         if not args.only_critic:
             numbers.update(ppo_update(model, clone, optimizer, rows, advantage, args.temperature, args.epochs, args.minibatch, args.clip,
                                       args.target_kl, args.kl_weight, args.entropy_weight, old=played, useful=useful))
-        if reader is not None:                                 # from now on it reads the tables with what the critic has learned
-            reader.load_state_dict(judge.state_dict())
         return numbers
 
     for iteration in range(first, args.iterations + 1):
