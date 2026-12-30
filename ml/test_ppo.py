@@ -9,7 +9,7 @@ from ml.decisions import FIRST_CHOW, KONG_CHOICE, PASS_CHOICE, PONG_CHOICE
 from ml.encode import NUM_PLANES
 from ml.model import build_model, load_model
 from ml.packed import unpack_states
-from ml.train_ppo import (SHORT_NUMBERS, advantages, all_log_probs, chow_questions, clipped_objective, critic_summaries,
+from ml.train_ppo import (SHORT_NUMBERS, advantages, all_log_probs, chow_questions, clipped_objective, critic_summaries, explained,
                           gae, main, ppo_update, scale_advantage, train_critic, train_value_head)
 from ml.train_reinforce import SelfPlay, critic_values, reinforce_step
 
@@ -135,7 +135,8 @@ def apart(one, other, start):
 
 @pytest.mark.parametrize("claim_head, chow_head, model_type, more", [
     (False, False, "suitgrid", []), (True, False, "suitgrid", []), (True, True, "suitgrid", []),
-    (True, True, "suitgrid", ["--short-numbers"]), (True, True, "equalviews", ["--short-numbers"])])
+    (True, True, "suitgrid", ["--short-numbers"]), (True, True, "equalviews", ["--short-numbers"]),
+    (True, False, "equalviews", ["--short-numbers", "--train-critic", "0.5"])])
 def test_resume_carries_on_exactly(tmp_path, claim_head, chow_head, model_type, more):
     """3 iterations in one go must give the same network as 2 iterations, a 'power cut', and a
     resumed run that does the 3rd. Also: the history file must list each iteration once."""
@@ -455,3 +456,55 @@ def test_training_the_value_head_from_summaries_is_the_same_lesson(played):
         lesson(torch.optim.Adam(network.value_head.parameters(), lr=1e-3))
     for a, b in zip(slow.value_head.parameters(), fast.value_head.parameters()):
         assert torch.allclose(a, b, atol=1e-5)
+
+
+def test_explained_by_hand():
+    returns = torch.tensor([1.0, 2.0, 3.0, 4.0])
+    assert explained(returns, returns) == 1                                # it knew every result
+    # The average of the results is 2.5. Guessing 2, 2, 3, 3 is wrong by 1, 0, 0, 1: together 2. Their spread around
+    # the average is 2.25 + 0.25 + 0.25 + 2.25 = 5, and var() divides that by 3 instead of 4
+    assert explained(torch.tensor([2.0, 2.0, 3.0, 3.0]), returns) == pytest.approx(1 - (2 / 4) / (5 / 3))
+
+
+@pytest.mark.parametrize("model_type", ["suitgrid", "equalviews"])
+def test_the_whole_critic_can_learn(played, model_type):
+    """Its guesses get better, its body learns too, and nothing else in the network changes. (This small untrained network
+    never wins, so here "the chips" are something it can see: 1 if there is an honour in the hand.)"""
+    rows = played[0]
+    returns = rows["masks"][:, 27:].any(dim=1).float()
+    critic = small_network(claim_head=True, model_type=model_type)
+    before, first = copy.deepcopy(critic.state_dict()), explained(critic_values(critic, rows), returns)
+    optimizer = torch.optim.Adam(critic.parameters(), lr=1e-3)
+    for _ in range(10):
+        train_critic(critic, optimizer, rows, returns, minibatch=64)
+    assert explained(critic_values(critic, rows), returns) > first + 0.1
+    moved = {name.split(".")[0] for name, weight in critic.state_dict().items() if not torch.equal(weight, before[name])}
+    assert {"stem", "blocks", "value_head"} <= moved and not moved & {"tile_head", "global_head", "suit_tile", "hand", "claim_head"}
+
+
+def test_the_critic_can_learn_from_a_share_of_the_rows(played):
+    rows, chips = played
+    returns = chips[rows["game"], rows["seat"]] / 16
+    critic, seen = small_network(), []
+    critic.value_head.register_forward_pre_hook(lambda head, inputs: seen.append(len(inputs[0])))
+    train_critic(critic, torch.optim.Adam(critic.parameters()), rows, returns, minibatch=50, share=0.25)
+    assert sum(seen) == round(0.25 * len(returns)) and max(seen) <= 50
+
+
+def test_a_new_critic_gets_ready_before_the_training(tmp_path):
+    """--only-critic: the network doesn't change, the critic learns. The next run goes on with that critic, body included."""
+    init = save_small_network(tmp_path / "tiny.pt", claim_head=True, model_type="equalviews")
+    common = ["--deals", "2", "--repeats", "2", "--workers", "0", "--baseline", "critic", "--minibatch", "64", "--train-critic", "1"]
+    main(common + ["--init", init, "--only-critic", "--iterations", "2", "--out", str(tmp_path / "ready.pt")])
+    start = small_network(claim_head=True, model_type="equalviews").state_dict()
+    ready = torch.load(tmp_path / "ready.pt")["state_dict"]
+    assert all(torch.equal(weight, start[name]) for name, weight in ready.items())
+    saved = torch.load(tmp_path / "ready_resume.pt", map_location="cpu", weights_only=False)
+    assert not torch.equal(saved["critic"]["stem.weight"], start["stem.weight"])
+
+    # In the next run the critic's learning rate is 0, so at the end it must still be the one that was made ready
+    main(common + ["--init", str(tmp_path / "ready.pt"), "--critic-head", str(tmp_path / "ready_resume.pt"), "--critic-lr", "0",
+                   "--iterations", "1", "--out", str(tmp_path / "next.pt")])
+    after = torch.load(tmp_path / "next_resume.pt", map_location="cpu", weights_only=False)["critic"]
+    assert all(torch.equal(weight, after[name]) for name, weight in saved["critic"].items())
+    assert not torch.equal(torch.load(tmp_path / "next.pt")["state_dict"]["stem.weight"], start["stem.weight"])
