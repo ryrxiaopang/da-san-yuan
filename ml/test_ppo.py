@@ -5,13 +5,13 @@ import copy
 import pytest
 import torch
 
+from ml.critic import advantages, chow_questions, gae, train_critic
 from ml.decisions import FIRST_CHOW, KONG_CHOICE, PASS_CHOICE, PONG_CHOICE
 from ml.encode import NUM_PLANES
 from ml.model import build_model, load_model
 from ml.packed import unpack_states
-from ml.train_ppo import (SHORT_NUMBERS, advantages, all_log_probs, chow_questions, clipped_objective, critic_summaries,
-                          gae, main, ppo_update, scale_advantage, train_critic, train_value_head)
-from ml.train_reinforce import SelfPlay, critic_values, reinforce_step
+from ml.train_ppo import SHORT_NUMBERS, all_log_probs, clipped_objective, main, ppo_update, scale_advantage
+from ml.train_reinforce import SelfPlay, reinforce_step
 
 
 def small_network(claim_head=False, chow_head=False, model_type="suitgrid"):
@@ -130,12 +130,15 @@ def apart(one, other, start):
         part = name.split(".")[0]
         gap[part] = gap.get(part, 0) + (one[name] - other[name]).pow(2).sum().item()
         way[part] = way.get(part, 0) + (one[name] - start[name]).pow(2).sum().item()
-    return max((gap[part] / way[part]) ** 0.5 for part in gap)
+    return max(((gap[part] / way[part]) ** 0.5 for part in gap if gap[part]), default=0.0)       # (parts that are equal don't count)
 
 
 @pytest.mark.parametrize("claim_head, chow_head, model_type, more", [
     (False, False, "suitgrid", []), (True, False, "suitgrid", []), (True, True, "suitgrid", []),
-    (True, True, "suitgrid", ["--short-numbers"]), (True, True, "equalviews", ["--short-numbers"])])
+    (True, True, "suitgrid", ["--short-numbers"]), (True, True, "equalviews", ["--short-numbers"]),
+    (True, False, "equalviews", ["--short-numbers", "--train-critic", "0.5"]),
+    (True, False, "equalviews", ["--train-critic", "0.5", "--critic-results", "--critic-lambda", "0.8", "--calm-critic", "0.5",
+                                 "--calm-network", "0.5", "--skip-sure", "0.99", "--kl-weight", "0"])])
 def test_resume_carries_on_exactly(tmp_path, claim_head, chow_head, model_type, more):
     """3 iterations in one go must give the same network as 2 iterations, a 'power cut', and a
     resumed run that does the 3rd. Also: the history file must list each iteration once."""
@@ -443,15 +446,19 @@ def test_a_network_with_a_fixed_chow_rule_keeps_that_rule(tmp_path, capsys):
     assert trained.chow_rule == "balanced" and trained.chow_head is None and trained.claim_head is not None
 
 
-def test_training_the_value_head_from_summaries_is_the_same_lesson(played):
-    rows, chips = played
-    returns = chips[rows["game"], rows["seat"]] / 16
-    slow, fast = small_network(), small_network()
-    summaries = critic_summaries(fast, rows)
-    assert torch.allclose(fast.value_head(summaries)[:, 0], critic_values(slow, rows), atol=1e-6)
-    for network, lesson in ((slow, lambda o: train_critic(slow, o, rows, returns, minibatch=32)),
-                            (fast, lambda o: train_value_head(fast.value_head, o, summaries, returns, minibatch=32))):
-        torch.manual_seed(0)                                               # the same minibatches
-        lesson(torch.optim.Adam(network.value_head.parameters(), lr=1e-3))
-    for a, b in zip(slow.value_head.parameters(), fast.value_head.parameters()):
-        assert torch.allclose(a, b, atol=1e-5)
+def test_the_saved_bot_is_the_average_over_the_rounds(tmp_path):
+    init = save_small_network(tmp_path / "tiny.pt", claim_head=True)
+    common = ["--init", init, "--deals", "2", "--repeats", "2", "--workers", "0", "--baseline", "critic", "--minibatch", "64",
+              "--calm-network", "0.97"]
+    for rounds in ("1", "2"):
+        main(common + ["--iterations", rounds, "--out", str(tmp_path / f"rounds{rounds}.pt")])
+    after_1, after_2, average = [load_model(tmp_path / f"{name}.pt").state_dict() for name in ("rounds1_last", "rounds2_last", "rounds2")]
+    middle = {name: (after_1[name] + after_2[name]) / 2 for name in average}
+    assert apart(middle, average, after_1) < 0.01 and max((after_1[name] - after_2[name]).abs().max() for name in after_1) > 1e-5
+
+    # The next run goes on with that average: one round later it still has 97% of it
+    main(common + ["--iterations", "1", "--out", str(tmp_path / "next.pt"), "--init", str(tmp_path / "rounds2_last.pt"),
+                   "--calm-start", str(tmp_path / "rounds2.pt")])
+    last, following = [load_model(tmp_path / f"{name}.pt").state_dict() for name in ("next_last", "next")]
+    assert apart({name: 0.97 * average[name] + 0.03 * last[name] for name in average}, following, after_1) < 0.01
+

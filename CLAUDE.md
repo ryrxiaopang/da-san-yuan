@@ -80,6 +80,8 @@ tested (`ml/decisions.py`, `tools/make_claim_clone.py`). The training runs come 
 Chow (2026-12-28, step 4): the code is ready and tested too. Its training waits until the pong/kong bots have been
 checked, because it starts from the best of them. The fixed chow rule was checked on 204,000 questions played out both ways: it
 is right, and hard to beat. The network copies it badly from few hands, so `--chow` learns from 287,000.
+Equal views and a better judge (2026-12-31): the network now treats the three suits and both directions the same (`equalviews`), and the critic learns with all of its weights
+(`ml/critic.py`). Three training steps with that, half an hour together, beat the best bot of the night before by +0.47 (100,000 deals). **Best bot: `runs/long_3.pt`.**
 The old Rust project lives on the `old` branch.
 
 ## Decisions already made
@@ -270,8 +272,9 @@ One row per discard, from all 4 bots, each from that bot's own point of view.
 | `ml/model.py` | The networks: `DiscardNet` ("mlp"), `DiscardResNet` ("resnet"), `SuitGridResNet` ("suitgrid") and `EqualViewsNet` ("equalviews"). `load_model(path)` loads any saved one. Training, bots and RL all import from here. |
 | `ml/train_bc.py` | Behavioral cloning. Loads one or more data files (packed onto the GPU), splits by game or uses a separate `--test-data` file, trains `--model mlp/resnet/suitgrid`, saves the best model by test accuracy. Also `--seed` and `--shuffle-labels` (sanity check). Value head: `--value-weight` (both heads together) or `--init clone.pt --value-only` (frozen clone, critic only). |
 | `ml/train_reinforce.py` | REINFORCE self-play. `--init bc_model.pt` starts from the clone, `--init scratch` from random weights. Writes a learning-curve file (`runs/NAME.jsonl`) and, with `--check-every`, plays duplicate deals during training. Tests in `ml/test_reinforce.py`. |
-| `ml/train_ppo.py` | PPO self-play from the clone: same self-play as REINFORCE, but each batch is learned from in several passes, with the clip and a `--target-kl` brake. `--baseline critic` (GAE, `--gae-lambda`, default 0.95; 0.5 was used) or `deal`. `--normalize-advantage` and `--advantage-cap` scale the rewards (tried, no gain). `--short-numbers`: learn with 16-bit numbers in the body, so a round takes about half the time on a graphics card. `--skip-sure 0.99`: don't learn from answers where the network was more than 99% sure (more than half of them, with 1% of what there is to learn; only with `--kl-weight 0`). `--deals 512` with half as many rounds is faster than 256 deals. Also learns pongs and kongs if `--init` has a claim head, and chows if it has a chow head; otherwise the fixed rules in its file decide those (`--claim-lambda`, `--chow-lambda`, `--claim-lr`, `--only-claims`). Tests in `ml/test_ppo.py`. |
-| `tools/compare_baselines.py` | Measures which way of scoring discards (same deal, critic with different GAE lambdas) gives a learning direction closest to the true one. `--claims`: the same for pongs and kongs, `--chows`: for chows. Trains nothing. |
+| `ml/train_ppo.py` | PPO self-play from the clone: same self-play as REINFORCE, but each batch is learned from in several passes, with the clip and a `--target-kl` brake. `--baseline critic` (GAE, `--gae-lambda`, default 0.95; 0.5 was used) or `deal`. `--normalize-advantage` and `--advantage-cap` scale the rewards (tried, no gain). `--short-numbers`: learn with 16-bit numbers in the body, so a round takes about half the time on a graphics card. `--skip-sure 0.99`: don't learn from answers where the network was more than 99% sure (more than half of them, with 1% of what there is to learn; only with `--kl-weight 0`). `--deals 512` with half as many rounds is faster than 256 deals. `--calm-network 0.97`: save the running average of the network as `NAME.pt` (the network itself is `NAME_last.pt`; `--calm-start` lets both go on in the next run). Also learns pongs and kongs if `--init` has a claim head, and chows if it has a chow head; otherwise the fixed rules in its file decide those (`--claim-lambda`, `--chow-lambda`, `--claim-lr`, `--only-claims`). Tests in `ml/test_ppo.py`. |
+| `ml/critic.py` | The critic (also called the judge): how it scores the answers, and what it learns from. All its options are explained at the top: `--train-critic`, `--only-critic`, `--critic-results`, `--critic-lambda`, `--calm-critic`. It sees only what its seat sees. Tests in `ml/test_critic.py`. |
+| `tools/compare_baselines.py` | Measures which way of scoring discards (same deal, critic with different GAE lambdas) gives a learning direction closest to the true one. `--claims`: the same for pongs and kongs, `--chows`: for chows. `--everything` with two critics: which one is the better judge? Trains nothing. |
 | `tools/run_queue.py` | Runs a list of long jobs one after another, unattended: restarts crashed ones from their last save, stops unhealthy training runs. The queue file format is at the top of the script. Tests in `tools/test_run_queue.py`. |
 | `ml/views.py` | The 2,304 equal ways to look at a table (48 for the suits, times 48 for winds, dragons and flowers): renames the tiles in a grid, and turns the scores back. `average_scores` = a network's average answer over several views. Tests in `ml/test_views.py`. |
 | `tools/teach_views.py` | A network plays hands, its scores averaged over 8 views are the answers, and a network learns them: itself, or with `--new-network` a fresh "equalviews" network. `--same-honours`: from now on the winds, dragons and flowers have equal views too. Tests in `tools/test_teach_views.py`. |
@@ -294,8 +297,8 @@ bots/     random_bot.py, greedy_bot.py, plan_bot.py, defensive_bot.py, network_b
           test_bots.py, test_plan_bot.py, test_defensive_bot.py
 data/     collect_data.py
 ml/       encode.py, model.py, views.py, decisions.py, packed.py, tables.py, train_bc.py, train_reinforce.py, train_ppo.py,
-          test_encode.py, test_model.py, test_decisions.py, test_chow.py, test_tables.py, test_reinforce.py,
-          test_ppo.py, test_views.py
+          critic.py, test_encode.py, test_model.py, test_decisions.py, test_chow.py, test_tables.py, test_reinforce.py,
+          test_ppo.py, test_critic.py, test_views.py
 tools/    crosscheck_old_data.py, play_bots.py, merge_data.py, verify_bc.py, analyze_bc.py,
           evaluate.py, test_evaluate.py, analyze_value.py, compare_baselines.py, run_queue.py,
           make_balanced_clone.py, make_claim_clone.py, analyze_claims.py, test_claims.py, teach_views.py,
@@ -376,6 +379,14 @@ python tools/teach_views.py --new-network --init runs/claims2_3.pt --critic-head
 python tools/evaluate.py --bot net:runs/equal_0.pt --vs net:runs/claims2_3.pt --deals 100000 --workers 14      # is the copy as strong?
 python tools/teach_views.py --same-honours --init runs/equal_0.pt --critic-head runs/equal_0_resume.pt --out runs/equal_0h.pt --hands 40000 --passes 6 --workers 14      # winds, dragons and flowers too
 ```
+Training with the better judge (the way since 2026-12-31). First only the judge learns, until it knows the bot (100 rounds, about 9 minutes). Then both learn, 100 rounds at a
+time (about 10 minutes). `runs/long_1.pt` is the average over the last rounds, and `runs/long_1_last.pt` is the network itself. The next step goes on with both of them, and with the judge.
+In every step the learning rate gets a little smaller (× 0.97) and the temperature a little higher (× 1.02):
+```bash
+python ml/train_ppo.py --resume --init runs/equal_ab.pt --critic runs/equal_ab.pt --baseline critic --kl-weight 0 --temperature 16 --short-numbers --deals 4096 --repeats 1 --train-critic 1 --critic-results --critic-lambda 0.8 --calm-critic 0.9 --only-critic --iterations 100 --seed 140 --workers 14 --out runs/long_judge.pt
+python ml/train_ppo.py --resume --init runs/equal_ab.pt --critic runs/equal_ab.pt --critic-head runs/long_judge_resume.pt --baseline critic --gae-lambda 0.5 --claim-lambda 0.5 --kl-weight 0 --temperature 16 --short-numbers --skip-sure 0.99 --epochs 1 --lr 1.05e-4 --claim-lr 1.05e-4 --deals 4096 --repeats 1 --train-critic 0.5 --critic-results --critic-lambda 0.8 --calm-critic 0.9 --calm-network 0.97 --iterations 100 --seed 110 --workers 14 --check-every 100 --check-deals 4000 --check-vs net:runs/equal_ab.pt --out runs/long_1.pt
+python ml/train_ppo.py --resume --init runs/long_1_last.pt --calm-start runs/long_1.pt --critic runs/equal_ab.pt --critic-head runs/long_1_resume.pt --baseline critic --gae-lambda 0.5 --claim-lambda 0.5 --kl-weight 0 --temperature 16.3 --short-numbers --skip-sure 0.99 --epochs 1 --lr 1.02e-4 --claim-lr 1.02e-4 --deals 4096 --repeats 1 --train-critic 0.5 --critic-results --critic-lambda 0.8 --calm-critic 0.9 --calm-network 0.97 --iterations 100 --seed 111 --workers 14 --check-every 100 --check-deals 4000 --check-vs net:runs/long_1.pt --out runs/long_2.pt
+```
 Chow (the same steps, starting from the best network that has learned pongs and kongs):
 ```bash
 python tools/make_claim_clone.py --chow --parent runs/claims_s0.pt runs/claims_s1.pt runs/claims_s2.pt --critic runs/balanced_clone/clone_with_critic.pt --out runs/chow --workers 14
@@ -436,4 +447,6 @@ take about 4 minutes and make a 2.9 GB file (850,343 discards). While training,
 - **Claim:** taking a tile someone else threw (pong, kong, chow or win). In the code "claims" means the pong/kong decisions, kongs on my own turn included. Chows have their own word: "chows".
 - **Head:** a small last part of the network that turns what the shared body knows into one kind of answer. Ours has up to four: discard head, claim head (pass, pong, kong), chow head (three possible runs) and value head (the critic).
 - **Actor / critic:** the discard head (picks moves) / the value head (guesses how many chips the hand will bring). RL uses the critic's guess as a baseline: a move is good if things went better than the critic expected.
+- **Judge:** another word for the critic, used in PROGRESS.md since 2026-12-31: it judges the moves of the training. It is never used when the bot plays a match.
+- **Running average (of a network):** a second set of weights that moves a small step towards the training network after every round. The random parts of the last rounds cancel out in it.
 - **Explained variance:** how much of the spread in results the critic predicts. 0% = no better than always guessing the average; 100% = perfect.

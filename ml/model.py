@@ -28,10 +28,30 @@ import torch.nn.functional as F
 
 NUM_TILE_TYPES = 34
 VALUE_SCALE = 16.0      # value head predicts chips / 16 (chips per hand: std about 14, range -64..+96)
+# Every result a seat can have at the end of a hand, in chips (see the table with the points in RULES.md)
+RESULTS = [-64, -32, -16, -8, -4, -2, 0, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96]
 
 
-def _value_head(width, hidden):
-    """The critic: a small network that turns the body's summary into one number."""
+class ResultsHead(nn.Module):
+    """A critic that guesses how likely each of the 17 RESULTS is. Its value is their average, so it can be used like any other value head.
+    It learns more from the same hands than a critic that only guesses the average: that one is pulled about by a few very big
+    hands. value_head="results" builds a network with this head."""
+
+    def __init__(self, width, hidden):
+        super().__init__()
+        self.layers = nn.Sequential(nn.Linear(width, hidden), nn.ReLU(), nn.Linear(hidden, len(RESULTS)))
+        self.register_buffer("worth", torch.tensor(RESULTS) / VALUE_SCALE, persistent=False)
+        self.scores = None                                     # of the last call: [batch, 17], for the lesson (ml/critic.py)
+
+    def forward(self, summary):
+        self.scores = self.layers(summary)
+        return (torch.softmax(self.scores, dim=1) @ self.worth)[:, None]
+
+
+def _value_head(width, hidden, kind=True):
+    """The critic: a small network that turns the body's summary into one number. kind: True, or "results" (ResultsHead)."""
+    if kind == "results":
+        return ResultsHead(width, hidden)
     return nn.Sequential(nn.Linear(width, hidden), nn.ReLU(), nn.Linear(hidden, 1))
 
 
@@ -266,7 +286,7 @@ class SuitGridResNet(nn.Module):
             nn.Dropout(dropout),
             nn.Linear(256, NUM_TILE_TYPES),
         )
-        self.value_head = _value_head(channels, 256) if value_head else None
+        self.value_head = _value_head(channels, 256, value_head) if value_head else None
         if chow_head and not claim_head:
             raise ValueError("a chow head needs a claim head next to it: it scores a chow against passing")
         self.claim_head = _claim_head(channels + channels + 256 + 4) if claim_head else None
@@ -454,7 +474,7 @@ class EqualViewsNet(nn.Module):
         self.suit_out = nn.Linear(128, 9)
         self.honour_out = nn.Linear(256, 7)
         about = half + channels + 256                                        # about_table + the hand layer
-        self.value_head = _value_head(half + channels, 256) if value_head else None
+        self.value_head = _value_head(half + channels, 256, value_head) if value_head else None
         if chow_head and not claim_head:
             raise ValueError("a chow head needs a claim head next to it: it scores a chow against passing")
         self.claim_head = _claim_head(channels + about + 4) if claim_head else None
@@ -554,7 +574,7 @@ def load_model(path, device="cpu", value_head=None, claim_head=None, chow_head=N
     value_head: None = build it exactly as saved. True = make sure it has a
     critic: if the checkpoint has none (an older discard-only clone), a fresh,
     untrained value head is added and the rest is loaded as usual (for RL).
-    False = leave the critic out.
+    False = leave the critic out. "results" = a fresh ResultsHead, whatever was saved ("suitgrid" and "equalviews" only).
     claim_head, chow_head: the same three options for the pong/kong head and the chow head.
 
     model.claim_rule names the fixed pong/kong rule that fits this network ("greedy" or "balanced"): the
@@ -567,7 +587,7 @@ def load_model(path, device="cpu", value_head=None, claim_head=None, chow_head=N
                         checkpoint.get("dropout", 0.0), **heads, **checkpoint.get("size", {}))
     state = checkpoint["state_dict"]
     for name, want in heads.items():
-        if not want:                                     # drop a saved head we were asked to leave out
+        if not want or want == "results" != checkpoint.get(name):      # drop a saved head we were asked to leave out
             state = {k: v for k, v in state.items() if not k.startswith(name + ".")}
     missing, unexpected = model.load_state_dict(state, strict=False)
     assert not unexpected, f"checkpoint has weights this network doesn't: {unexpected}"

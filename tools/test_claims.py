@@ -299,6 +299,27 @@ def test_compare_baselines_for_discards_claims_and_chows(tmp_path, head):
         {head} if head else {"stem", "blocks", "tile_head", "global_head"})
 
 
+def test_compare_two_critics_on_everything(tmp_path, monkeypatch):
+    """All questions and the whole network. A critic gets the same marks whatever it is called, another one gets others."""
+    class LuckyHands(SelfPlay):                                # this small untrained network never wins: make up the chips
+        def play(self, *args, **more):
+            rows, chips = super().play(*args, **more)
+            return rows, torch.randn_like(chips)
+
+    monkeypatch.setattr("tools.compare_baselines.SelfPlay", LuckyHands)
+    model = load_model(save_network(tmp_path / "m.pt", claim_head=True))
+    one = load_model(save_network(tmp_path / "c.pt", value_head=True))
+    other = load_model(tmp_path / "c.pt")
+    with torch.no_grad():
+        other.value_head[2].weight.mul_(-50)
+    match, _ = compare(model, {"one": one, "same": one, "other": other}, "everything", 0, "cpu", reference_batches=2, test_batches=2,
+                       deals=2, repeats=2, lambdas=(0.5,), skip_sure=0.99)
+    assert list(match) == ["raw chips", "same deal", "one, GAE lambda 0.5", "same, GAE lambda 0.5", "other, GAE lambda 0.5"]
+    assert torch.equal(match["one, GAE lambda 0.5"], match["same, GAE lambda 0.5"])
+    assert not torch.allclose(match["one, GAE lambda 0.5"], match["other, GAE lambda 0.5"])
+    assert all(weight.requires_grad for weight in model.parameters())
+
+
 def test_every_question_in_the_report_was_really_asked(tmp_path):
     """One record per pong/kong question of the hands that were played, whoever answers it."""
     from ml.decisions import fixed_move, move, questions

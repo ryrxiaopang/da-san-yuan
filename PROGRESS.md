@@ -78,6 +78,90 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 
 ## Log
 
+### 2026-12-31: A better judge for the training (branch `better-judge`)
+
+**Why.** The two runs of last night (entry below) went very different ways, although they started from the same bot. So most of what a lesson teaches is chance. A
+round has 4,096 hands, and who wins a hand is mostly luck. The critic (I call it the *judge* here) is there to take the luck out: it guesses how many chips a hand
+will bring, and a move counts as good if the guess goes up after it. How clear a lesson is depends on how good this judge is.
+
+The judge we had was weak: only its last part was learning. The rest (its body) came from the copy of the balanced bot, which never defends, and stayed as it was.
+
+**How I compared judges** (`tools/compare_baselines.py --everything` does it for two critics). Nobody knows which direction a lesson should point. But the average of very
+many lessons comes close. So the bot played 245,760 hands, and the average of all their lessons is the reference. Then every judge gives lessons from other hands, one
+round (4,096 hands) at a time: how well do they match the reference? 1 = the same direction, 0 = pure chance. The errors of the reference itself are taken out.
+
+**Step 1: the whole judge learns.** `--train-critic` lets all of it learn, `--critic-results` lets it guess how likely each result is (pay 64, ..., win 96), `--critic-lambda 0.8`
+lets it learn partly from its own later guesses, and `--calm-critic 0.9` takes the average of its last versions.
+
+| Judge | One lesson | The average of 100 lessons |
+|---|---|---|
+| The old one: only the last part learns | 0.36 ± 0.08 | 0.78 ± 0.13 |
+| Everything learns, from the chips | 0.46 ± 0.07 | 0.82 ± 0.08 |
+| 40 more rounds, partly from its own later guesses | 0.48 ± 0.08 | 0.79 ± 0.09 |
+| The same, guesses every result, calm copy (used) | 0.48 ± 0.08 | 0.83 ± 0.08 |
+
+**Step 2: every deal only once.** Training played every deal 8 times. These 8 hands start with the same tiles, so they partly share the same luck. Measured: 4,096 different deals
+teach as much as about 5,000 such hands (the random part of a lesson is 1.26 times as big with the 8 plays), and they take the same time. So now
+`--deals 4096 --repeats 1`.
+
+**Step 3: save the average of the network.** `--calm-network 0.97` saves the average over about the last 33 rounds as `NAME.pt`. `NAME_last.pt` is the network itself, and
+`--calm-start` lets both go on in the next run.
+
+**Results** (100,000 deals each). `long_1`, `long_2` and `long_3`: three times 100 rounds, half an hour together, from `equal_ab`, with temperature 16.
+
+| Match | Chips per hand |
+|---|---|
+| **`long_3`** against `equal_ab`, the best bot of last night | **+0.474** (+0.415 to +0.532) |
+| `long_3` (the average) against `long_3_last` (the network itself) | +0.073 (+0.027 to +0.119) |
+
+That is the biggest jump so far. The three steps before it, with the old judge, brought +0.23 ± 0.10, but they started from another bot, so that is only a rough comparison.
+**Best bot so far: `long_3.pt`.** The same training goes on from there (`long_4` to `long_30`).
+
+**Tried and thrown away: a judge that learns directly how dangerous every tile is.** Most of the luck in a lesson about a discard comes from one question: does somebody win on
+the tile that I throw? That happens to about 1 throw in 75, and it depends on tiles that the bot can't see. But after the hand we can turn over everybody's tiles, and see for every tile in the
+bot's hand whether somebody would have won on it. So a second judge learned that too. (The opened hands were only used after the hand, to check its guesses. While judging, it saw
+no more than its seat can see.) In the lesson, its guess took the place of the luck.
+
+In the comparison from above it looked great: one lesson was 1.84 (± 0.27) times as clear as a usual one, and the average of 100 lessons about as good (0.96 ± 0.10 times). At the table it was a
+step back:
+
+| Match (100,000 deals) | Chips per hand |
+|---|---|
+| `sure_2` (two steps of 50 rounds with these lessons, from `long_3`) against `long_3` | **−0.072** (−0.128 to −0.016) |
+
+The bot got too careful. It deals in less often (12.2% of the hands instead of 13.7%), but it also wins less often (18.9% instead of 20.8%).
+
+What was wrong? I compared what this judge says with the real chips, in 32,768 new hands (748,205 answers with something to choose):
+- *It likes safe tiles too much.* To throw a tile that already lies on the table was 0.41 (± 0.31) chips worse than the judge thinks, and to throw a tile with more than 3% danger was 0.52 (± 0.43)
+  chips better. It does know roughly how often somebody wins on a tile (it expected 1.29 hits per 100 throws, and there were 1.02). But it took the whole price of a hit as the damage
+  of the throw. If somebody already waits for my tile, I often lose chips in that hand anyway. And a safe tile often breaks up my own hand.
+- *It exaggerates.* When it says that an answer brings one chip more, that is really 0.41 (± 0.13) chips more.
+- *The usual lessons passed the same check.* There are 11 kinds of answers in it (winds, pairs, safe tiles, pongs, ...), and for none of them the usual lesson is clearly wrong.
+
+**What I learned from it.** These lessons had a small mistake that always points the same way: "play safe". In one lesson the luck hides it, but after 100 rounds it has added up. My comparison
+shows how much *luck* there is in a lesson, and it hardly sees such a mistake. So a new kind of lesson needs a match with 100,000 deals before a long run uses it. The code is kept in the
+branch `experiment-danger-judge`.
+
+**What else didn't help** (all left out)
+- *What the other players do after an answer counts less.* The lessons of all nine judges that I tried this with got worse, by 17% to 73%. They hardly see the danger of a thrown tile, so
+  leaving out the "luck" also left out the lesson about danger.
+- *The judge scores all likely answers*, not only the one that was played: no difference (× 1.01).
+- *Hindsight:* replace a hit by the average over all tiles that somebody would really have won on, without a judge that guesses it: no gain (× 0.98 ± 0.10).
+- *A judge that learns more from its own later guesses* (`--critic-lambda 0.5` instead of 0.8): as good, not better.
+- *The bot listens to the danger judge at the table.* Its score for a tile goes down with the guessed danger (40,000 deals each): listening a little makes no difference (+0.007, −0.022 to
+  +0.036), more is worse (−0.101, −0.147 to −0.055), and a lot is very bad (−1.059).
+- *Playing the next hands while the network still learns:* a round took 4.7 to 6.9 s instead of 4.8 s, because the two get in each other's way, and the network learned from hands
+  that an older version had played, so every round moved it 6 to 12 times as far.
+
+**The code.** Everything about the critic is in `ml/critic.py` now, with an explanation of its options at the top. `ml/train_ppo.py` is the training loop and the lesson for the player.
+
+**Checked**
+- Without the new options nothing changes: the same training rows, lessons and weights as before.
+- The code in this branch gives exactly the same networks as the code that `long_1` to `long_30` run from (four sets of options, no difference at all).
+- A run that is stopped and goes on later gives the same network, with all new options switched on.
+
+**How to check:** `python -m pytest ml/test_critic.py ml/test_ppo.py tools/test_claims.py -q`
+
 ### 2026-12-31: The winds, dragons and flowers have equal views too, and averaging two runs helps a lot (branch `equal-honours`)
 
 **The idea.** After the suits (entry below) the honours were left. What counts about a wind is whose wind it is, not its name: move all four winds on by one,
