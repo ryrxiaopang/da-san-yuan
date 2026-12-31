@@ -297,6 +297,7 @@ One row per discard, from all 4 bots, each from that bot's own point of view.
 | `tools/run_queue.py` | Runs a list of long jobs one after another, unattended: restarts crashed ones from their last save, stops unhealthy training runs. The queue file format is at the top of the script. Tests in `tools/test_run_queue.py`. |
 | `ml/views.py` | The 2,304 equal ways to look at a table (48 for the suits, times 48 for winds, dragons and flowers): renames the tiles in a grid, and turns the scores back. `average_scores` = a network's average answer over several views. Tests in `ml/test_views.py`. |
 | `tools/teach_views.py` | A network plays hands, its scores averaged over 8 views are the answers, and a network learns them: itself, or with `--new-network` a fresh "equalviews" network. `--same-honours`: from now on the winds, dragons and flowers have equal views too. Tests in `tools/test_teach_views.py`. |
+| `tools/grow_network.py` | Gives a trained "equalviews" network (and its critic) more blocks. The new blocks do nothing at first, so it plays exactly as before, and the training goes on from there. Tests in `tools/test_grow_network.py`. |
 | `ml/packed.py` | Packs the grid into 205 bytes (bits), or 256 with the order of the discards, so 100k+ hands fit on the GPU while training; unpacks it exactly. |
 | `ml/tables.py` | Plays hundreds of hands side by side in worker processes, so that a network answers many questions in one go. Used by the matches and by self-play. No PyTorch in here or in what it imports: every worker would need about 0.5 GB more memory (and reserve 1.4 GB). Tests in `ml/test_tables.py`. |
 | `tools/verify_bc.py` | Checks a clone's score is real: no test hands in training, baselines (random legal tile 10.0%, untrained 12.4%), 95% confidence interval. |
@@ -321,7 +322,7 @@ ml/       encode.py, model.py, views.py, decisions.py, packed.py, tables.py, tra
 tools/    crosscheck_old_data.py, play_bots.py, merge_data.py, verify_bc.py, analyze_bc.py,
           evaluate.py, compare_matches.py, test_evaluate.py, analyze_value.py, compare_baselines.py, run_queue.py,
           make_balanced_clone.py, make_claim_clone.py, analyze_claims.py, test_claims.py, teach_views.py,
-          test_teach_views.py
+          test_teach_views.py, grow_network.py, test_grow_network.py
 ```
 
 ## Commands
@@ -411,6 +412,11 @@ then both learn. The next steps go on as above: the order stays on, because it i
 ```bash
 python ml/train_ppo.py --resume --init runs/long_9_last.pt --critic-head runs/long_9_resume.pt --temperature 19.1 --train-critic 1 --only-critic --order --order-lr 0.0004 --iterations 30 --critic runs/equal_ab.pt --baseline critic --kl-weight 0 --short-numbers --deals 4096 --repeats 1 --workers 14 --critic-results --critic-lambda 0.8 --calm-critic 0.9 --seed 147 --out runs/eyes_judge.pt
 python ml/train_ppo.py --resume --init runs/long_9_last.pt --calm-start runs/long_9.pt --critic-head runs/eyes_judge_resume.pt --gae-lambda 0.5 --claim-lambda 0.5 --temperature 19.1 --skip-sure 0.99 --epochs 1 --lr 7.98e-05 --claim-lr 7.98e-05 --order --order-lr 0.0004 --train-critic 0.5 --calm-network 0.97 --iterations 50 --critic runs/equal_ab.pt --baseline critic --kl-weight 0 --short-numbers --deals 4096 --repeats 1 --workers 14 --critic-results --critic-lambda 0.8 --calm-critic 0.9 --seed 141 --out runs/eyes_1.pt
+```
+A bigger network from a trained one (from 6 to 10 blocks: 0.84M weights become 1.09M). Then train it like any other network of the last recipe, with
+`--critic runs/big_0.pt --critic-head runs/big_0_resume.pt`, because its critic grows too:
+```bash
+python tools/grow_network.py --start runs/long_18 --blocks 10 --out runs/big_0
 ```
 Chow (the same steps, starting from the best network that has learned pongs and kongs):
 ```bash

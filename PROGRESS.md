@@ -78,6 +78,21 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 
 ## Log
 
+### 2026-12-31: A trained network can get bigger without starting over (branch `bigger-network`, nothing trained yet)
+
+**Why.** The training has nearly stopped getting better (+0.06 in the last 600 rounds). One possible reason: the network is full. It has 0.84 million
+weights, and "a few million at most" is the limit for the web demo. A bigger network could tell more tables apart, but the weights of the small one
+don't fit into another network, so it would have to learn everything again.
+
+**The way around it.** A block only adds something to what it gets from the block before it. So `tools/grow_network.py` puts new blocks behind the old
+ones, and sets the last layer of each new block to 0. Then a new block adds nothing at first, and the bigger network gives exactly the same answers.
+From there the training goes on, and the new blocks learn what they are good for. The judge (critic) gets the same new blocks.
+
+**Check.** A test compares all answers of a small network and its bigger copy (every number is the same), and the guesses of their judges. After three
+rounds of training all new blocks have changed. The best bot goes from 6 to 10 blocks and from 838,549 to 1,085,717 weights.
+
+**Next.** A trial: three training steps with the bigger network, against the same steps with the small one.
+
 ### 2026-12-31: The chow training fits the better judge now (branch `order-and-guests`, nothing trained yet)
 
 **What.** `tools/make_claim_clone.py --chow --only-head` teaches a network the fixed chow rule, and leaves out everything about the old critic. The
