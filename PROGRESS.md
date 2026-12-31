@@ -257,16 +257,17 @@ with what that player can see. (If the hand is over before a player gets there, 
 tiles is not in the way here, so it takes about a quarter of the time to get the same margin, and it doesn't need the real hands at all. A test lets
 the tool "imagine" exactly the real tiles: then the four values must add up to exactly 0 in every hand, and they do.
 
-Result for `claims_avg` (3,010 hands, 11,313 positions, 8 worlds for each player, 70 minutes on one CPU core): **+0.13 ± 0.20 chips**. So the
-values are right as far as we can tell: the real error is very likely between −0.07 and +0.33 chips. The imagined opponents are as strong as the real ones:
-0.007 ± 0.015 steps further from ready, and 0.3 ± 0.45 percentage points fewer of them are ready.
+Result, with 8 worlds for each player (about 100 minutes per bot on one CPU core):
 
-| When | Hands | Estimate too high by |
-|---|---|---|
-| 1st to 5th discard | 1,214 | +0.09 ± 0.27 |
-| 6th to 10th | 1,062 | +0.10 ± 0.36 |
-| 11th to 15th | 567 | +0.26 ± 0.55 |
-| 16th or later | 167 | +0.37 ± 0.87 |
+| Bot, each with its own reader | Hands | Values | Estimate too high by |
+|---|---|---|---|
+| `claims_avg` | 5,003 | 18,810 | +0.12 ± 0.15 chips |
+| `bppo_s0` | 5,007 | 18,665 | +0.04 ± 0.14 |
+| **Both together** | 10,010 | 37,475 | **+0.07 ± 0.10** |
+
+So the values are right as far as we can tell, and very likely to within 0.2 chips. It is the same early and late: +0.06 ± 0.13 for the first five discards
+of a player, +0.04 ± 0.18 for the 6th to 10th, +0.11 ± 0.29 for the 11th to 15th, +0.52 ± 0.56 after that. One tiny difference is real: the imagined
+opponents are ready to win 0.5 ± 0.25 percentage points less often than the real ones (11 to 13% of them are).
 
 **What else used this way of picking?** The hand reader learns from a fixed share of all discards, which is fair. Two small numbers from
 2026-12-29 change: the imagined opponents are not "a little too weak" (+0.05 ± 0.02 steps further from ready than real ones), but
