@@ -66,7 +66,7 @@ def test_a_new_critic_gets_ready_before_the_training(tmp_path):
     common = ["--deals", "2", "--repeats", "2", "--workers", "0", "--baseline", "critic", "--minibatch", "64", "--train-critic", "1"]
     main(common + ["--init", init, "--only-critic", "--iterations", "2", "--out", str(tmp_path / "ready.pt")])
     start = small_network(claim_head=True, model_type="equalviews").state_dict()
-    ready = torch.load(tmp_path / "ready.pt")["state_dict"]
+    ready = torch.load(tmp_path / "ready.pt", map_location="cpu")["state_dict"]
     assert all(torch.equal(weight, start[name]) for name, weight in ready.items())
     saved = torch.load(tmp_path / "ready_resume.pt", map_location="cpu", weights_only=False)
     assert not torch.equal(saved["critic"]["stem.weight"], start["stem.weight"])
@@ -76,7 +76,7 @@ def test_a_new_critic_gets_ready_before_the_training(tmp_path):
                    "--iterations", "1", "--out", str(tmp_path / "next.pt")])
     after = torch.load(tmp_path / "next_resume.pt", map_location="cpu", weights_only=False)["critic"]
     assert all(torch.equal(weight, after[name]) for name, weight in saved["critic"].items())
-    assert not torch.equal(torch.load(tmp_path / "next.pt")["state_dict"]["stem.weight"], start["stem.weight"])
+    assert not torch.equal(torch.load(tmp_path / "next.pt", map_location="cpu")["state_dict"]["stem.weight"], start["stem.weight"])
 
 
 def test_the_target_of_a_results_critic(played_claims):
