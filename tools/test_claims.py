@@ -25,10 +25,10 @@ from tools.evaluate import deal_setup, make_bot                # noqa: E402
 TINY = {"channels": 16, "blocks": 1}
 
 
-def save_network(path, **heads):
+def save_network(path, model_type="suitgrid", **heads):
     torch.manual_seed(0)
-    model = build_model("suitgrid", NUM_PLANES, **heads, **TINY)
-    torch.save({"num_planes": NUM_PLANES, "model_type": "suitgrid", "size": TINY, **heads,
+    model = build_model(model_type, NUM_PLANES, **heads, **TINY)
+    torch.save({"num_planes": NUM_PLANES, "model_type": model_type, "size": TINY, **heads,
                 "state_dict": model.state_dict()}, path)
     return str(path)
 
@@ -162,6 +162,23 @@ def test_chow_clone_end_to_end_and_ppo_can_start_from_it(tmp_path):
                     "--out", str(tmp_path / "control.pt")])
     control = torch.load(tmp_path / "control.pt", map_location="cpu")
     assert control["claim_head"] and not control.get("chow_head")
+
+
+def test_chow_clone_for_the_training_with_the_better_judge(tmp_path):
+    """--only-head: only the new head. The critic of the parent, all of its weights, goes on with train_ppo.py --only-critic."""
+    parent, out = save_network(tmp_path / "small.pt", claim_head=True, model_type="equalviews"), tmp_path / "chow"
+    judge = ["--baseline", "critic", "--train-critic", "1", "--critic-results", "--deals", "2", "--repeats", "1", "--iterations", "1",
+             "--workers", "0"]
+    train_ppo.main(["--init", parent, *judge, "--out", str(tmp_path / "bot.pt")])                 # the parent, and a critic that learned with it
+    make_claim_clone.main(["--chow", "--only-head", "--rule", "balanced", "--parent", str(tmp_path / "bot.pt"), "--out", str(out),
+                           "--workers", "0", "--tiny"])
+    assert sorted(path.name for path in out.iterdir()) == ["clone.pt", "copy.json", "copy.pt", "level.json", "parent.pt", "parent_rule.pt", "rule.json"]
+    before, after = [torch.load(path, map_location="cpu")["state_dict"] for path in (tmp_path / "bot.pt", out / "clone.pt")]
+    assert all(torch.equal(weight, after[name]) for name, weight in before.items())
+    assert {name.split(".")[0] for name in after if name not in before} == {"chow_head"}
+    train_ppo.main(["--init", str(out / "clone.pt"), "--critic", parent, "--critic-head", str(tmp_path / "bot_resume.pt"), "--only-critic", *judge,
+                    "--out", str(tmp_path / "judge.pt")])
+    assert load_model(tmp_path / "judge.pt").chow_head is not None
 
 
 @pytest.mark.parametrize("likes", ["low tiles", "nothing"])

@@ -33,6 +33,10 @@ Results in OUT:
   parent_rule.pt              the parent playing with the better rule: what training starts level with
   rule.json, copy.json, lambda.json, level.json     what steps 2, 4, 5 and 6 found (level.json comes last)
 Run the same command again after a power cut: finished steps are skipped.
+
+--only-head: for the training with the better judge (ml/critic.py), where the critic gets ready by itself (train_ppo.py --only-critic).
+Then everything about the critic is left out: its practice in step 4, critic_head.pt, and step 5. train_ppo.py uses the same lambda for
+all questions.
 """
 
 import argparse
@@ -241,6 +245,7 @@ def main(argv=None):
     ap.add_argument("--epochs", type=int, default=15)
     ap.add_argument("--deals", type=int, default=10_000, help="duplicate deals per match")
     ap.add_argument("--lambda-batches", type=int, default=80, help="batches of 2,048 hands for the reference in step 5")
+    ap.add_argument("--only-head", action="store_true", help="nothing for the critic, and no step 5 (see the top of this file)")
     ap.add_argument("--tiny", action="store_true", help="very little of everything, to test the steps")
     args = ap.parse_args(argv)
     lesson = CHOWS if args.chow else PONGS
@@ -281,13 +286,14 @@ def main(argv=None):
         parent = best_parent(args.parent, args.logs)
         if args.chow and not torch.load(parent, map_location="cpu").get("claim_head"):
             sys.exit(f"{parent} has no claim head. First teach it pongs and kongs (without --chow)")
-        # The critic this parent trained along the way is in its resume file; carry on from there.
-        resume = parent.replace(".pt", "_resume.pt")
-        if os.path.exists(resume):
-            head = torch.load(resume, map_location="cpu", weights_only=False)["value_head"]
-        else:                                                      # not made by PPO: the critic as it is in --critic
-            head = load_model(args.critic, value_head=True).value_head.state_dict()
-        torch.save({"value_head": head, "parent": parent}, out("parent_critic_head.pt"))
+        if not args.only_head:
+            # The critic this parent trained along the way is in its resume file; carry on from there.
+            resume = parent.replace(".pt", "_resume.pt")
+            if os.path.exists(resume):
+                head = torch.load(resume, map_location="cpu", weights_only=False)["value_head"]
+            else:                                                  # not made by PPO: the critic as it is in --critic
+                head = load_model(args.critic, value_head=True).value_head.state_dict()
+            torch.save({"value_head": head, "parent": parent}, out("parent_critic_head.pt"))
         shutil.copyfile(parent, out("parent.pt.unfinished"))
         os.replace(out("parent.pt.unfinished"), out("parent.pt"))
         print(f"  the parent is {parent}", flush=True)
@@ -308,7 +314,7 @@ def main(argv=None):
             return play_hands(parent, lesson, rule, which, args.hands, args.workers, device, args.surprise,
                               args.temperature, **options)
 
-        rows, returns, batch = play(range(batches))
+        rows, returns, batch = play(range(batches), only_questions=args.only_head)
         learn = batch < args.batches                               # split by batch, so by hand
         ask = questions_for(lesson, rows)
         print(f"  {len(returns):,} decisions, of which {ask.sum():,} {'chow' if args.chow else 'pong/kong'} questions "
@@ -321,9 +327,7 @@ def main(argv=None):
 
         model = load_model(out("parent.pt"), device, value_head=False, **{lesson.head: True})
         copy_rule(model, train, test, args.doubt, args.epochs, head=lesson.head, temperature=args.temperature)
-
-        critic = load_critic(args.critic, out("parent_critic_head.pt"), device)
-        after_chow = chow_of_mine(some_rows(rows, ~learn))
+        report = {"questions": len(train["rule"]) + len(test["rule"]), "same answer as the rule": agreement(model, test, args.temperature)}
 
         def critic_report():
             values, real = critic_values(critic, some_rows(rows, ~learn)), returns[~learn]
@@ -334,19 +338,21 @@ def main(argv=None):
                                                              "real": VALUE_SCALE * real[after_chow].mean().item()}
             return report
 
-        before = critic_report()
-        optimizer = torch.optim.Adam(critic.value_head.parameters(), lr=1e-4)
-        for _ in range(3):
-            train_critic(critic, optimizer, some_rows(rows, learn), returns[learn])
+        if not args.only_head:
+            critic = load_critic(args.critic, out("parent_critic_head.pt"), device)
+            after_chow = chow_of_mine(some_rows(rows, ~learn))
+            report["critic explains, before"] = critic_report()
+            optimizer = torch.optim.Adam(critic.value_head.parameters(), lr=1e-4)
+            for _ in range(3):
+                train_critic(critic, optimizer, some_rows(rows, learn), returns[learn])
+            report["critic explains, after"] = critic_report()
+            torch.save({"value_head": critic.value_head.state_dict()}, out("critic_head.pt"))
 
         save("copy.pt", "parent.pt", state_dict=model.state_dict(), value_head=False,
              **{lesson.head: True, lesson.rule: rule})
-        torch.save({"value_head": critic.value_head.state_dict()}, out("critic_head.pt"))
-        write("copy.json", {"questions": len(train["rule"]) + len(test["rule"]),
-                            "same answer as the rule": agreement(model, test, args.temperature),
-                            "critic explains, before": before, "critic explains, after": critic_report()})
+        write("copy.json", report)
 
-    if step("lambda.json", "5. how much of what happens later should count for an answer?"):
+    if not args.only_head and step("lambda.json", "5. how much of what happens later should count for an answer?"):
         model = load_model(out("copy.pt"), device)
         critic = load_critic(args.critic, out("critic_head.pt"), device)
         match, _ = compare(model, critic, lesson.head, args.workers, device, args.temperature, args.lambda_batches,
@@ -356,8 +362,11 @@ def main(argv=None):
         write("lambda.json", {lesson.lambda_name: best, "match with the true direction [all, without be-more-sure]": match})
 
     if step("clone.pt", "   save the finished copy"):
-        with open(out("lambda.json"), encoding="utf-8") as f:
-            save("clone.pt", "copy.pt", **{lesson.lambda_name: json.load(f)[lesson.lambda_name]})
+        found = {}
+        if not args.only_head:
+            with open(out("lambda.json"), encoding="utf-8") as f:
+                found = {lesson.lambda_name: json.load(f)[lesson.lambda_name]}
+        save("clone.pt", "copy.pt", **found)
 
     if step("level.json", "6. is the copy as strong as the rule?"):
         result = evaluate("net:" + out("clone.pt"), f"{lesson.started_from}:{out('clone.pt')}", args.deals,

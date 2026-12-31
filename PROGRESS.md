@@ -78,6 +78,17 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 
 ## Log
 
+### 2026-12-31: The chow training fits the better judge now (branch `order-and-guests`, nothing trained yet)
+
+**What.** `tools/make_claim_clone.py --chow --only-head` teaches a network the fixed chow rule, and leaves out everything about the old critic. The
+better judge learns with all of its weights, so it doesn't need a prepared value head: `train_ppo.py --only-critic` lets it watch the bot chow for
+some rounds. The training steps after that are the same as for the discards, and the chow head learns along.
+
+**Check.** A test runs all of these steps with a tiny network: only the chow head is new, all other weights stay exactly the same. The complete list
+of commands (copy the rule, 60 rounds for the judge, 6 training steps, 7 matches, about 2 hours) ran on the processor with a few hands.
+
+**Next.** It waits for xiaopang's yes: step 4 of the roadmap starts when the pongs and kongs have been checked.
+
 ### 2026-12-31: Made-up players for the training and for the tests (branch `guest-players`)
 
 **Why.** Our networks train against copies of themselves, and since this week the best bot is only getting better at that. In two hours of
