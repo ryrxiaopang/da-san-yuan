@@ -78,6 +78,99 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 
 ## Log
 
+### 2026-12-31: The bot sees when each tile was thrown (branch `discard-order`)
+
+**This one needs xiaopang's yes.** CLAUDE.md said: "Discard order (GRU/transformer): not now. Only consider it during RL if defence turns out to be the weak spot." I built
+a much smaller version than a GRU or a transformer: 12 more input lines. The main training goes on without it until xiaopang has decided.
+
+**Don't merge it yet.** Against bots like itself the bot gets better with these lines, but against other kinds of bots it is clearly worse. The cause is known (see
+below), a cure isn't.
+
+**Why.** The input shows which tiles every player has thrown, but not when. That hides something important. A player who throws the tile that they just drew still has the
+same hand as before. So if somebody threw 5 bamboo in the meantime and this player didn't win on it, my 5 bamboo is completely safe against them. Everybody at a real table
+sees whether a tile comes from the hand or straight from the wall.
+
+How much does the bot lose by not knowing it? In 6,000 practice hands I looked at all tiles that were thrown after an opponent last changed their hand. That opponent could win on such
+a tile in 5 of 689,286 cases, so they really are safe. But the judge (the critic) thinks that a tile which is safe against all three opponents costs 0.28 chips.
+
+**What the new lines show** (`ORDER_LINES` in `ml/encode.py`, four lines for each opponent):
+1. all tiles that anyone threw since this opponent last changed their hand,
+2. the tile they threw when they last changed it,
+3. the tile they threw from their hand the time before,
+4. how many tiles in a row they have thrown right after drawing them.
+
+All of it is public. The engine writes it down while the hand is played (`kept`, `passed` and `from_hand` in `engine/game.py`).
+
+**How I chose these lines.** On 8,000 practice hands (389,619 discards) a small network had to guess who could win on which tile. It got what the judge thinks about the
+danger, plus some facts about the order, and I tested it on hands that it had never seen:
+
+| What it gets | How much of the hits it explains |
+|---|---|
+| Only what the judge thinks | 18.39% |
+| + the tiles thrown since the last change, and the length of the row | 21.11% |
+| + the last tile from the hand | 22.36% |
+| **+ the last two tiles from the hand (used)** | **22.46%** |
+| + the last four | 22.61% |
+| The whole order of all discards | 23.34% |
+
+So the 12 lines have about 85% of what the order can tell, without a big new network.
+
+**How a trained bot gets them.** The new lines have weights of their own (`order_tiles` and `order_kept` in `ml/model.py`), and these start at 0. So the bot plays exactly as before at
+first, and then the training finds out what the lines are good for (`train_ppo.py --order`). The new weights may learn faster than the rest at the start (`--order-lr`). The judge gets
+the lines too.
+
+**Results.** From `long_9`: first 30 rounds in which only the judge learns, then 300 rounds of training with the usual settings of the long chain.
+
+| Match | Chips per hand |
+|---|---|
+| `eyes_2` (100 rounds, 10 minutes) against `long_9`, 50,000 deals | **+0.170** (+0.104 to +0.237) |
+| `eyes_6` (300 rounds, half an hour) against `long_9`, 100,000 deals | **+0.178** (+0.127 to +0.230) |
+| `eyes_6` against `long_18` (900 rounds from `long_9` without the new lines, an hour and a half), 100,000 deals | −0.005 (−0.057 to +0.047): level |
+| For comparison: `long_12` against `long_6` (600 rounds without the new lines, an hour), 100,000 deals | +0.105 (+0.054 to +0.157) |
+
+- Nearly all of the gain is there after the first 100 rounds.
+- After half an hour the bot with the new lines is as good as the one that trained for an hour and a half without them.
+- After the first 100 rounds it only gets more careful. `eyes_2` wins 20.4% of its hands and deals in 12.1% of them, `eyes_6` 18.4% and 10.0%.
+
+**Worse against other kinds of bots.** All matches above are against bots that play like itself. Against the rule-based bots it looks different:
+
+| Match | `eyes_6` (with the new lines) | `long_18` (without) |
+|---|---|---|
+| Against the balanced bot, 40,000 deals | **+1.453** (+1.367 to +1.539) | +1.981 (+1.889 to +2.073) |
+| At a table with balanced, hightai and defensive, 20,000 deals | **+2.282** (+2.154 to +2.411) | +2.877 (+2.738 to +3.016) |
+
+Against the balanced bot `eyes_6` only wins 17.2% of its hands, `long_18` 20.8%. It plays too carefully there.
+
+*It isn't a mistake in the code.* I played 3,000 hands against each of the three bots and compared the new lines with the real hands at every discard. Against the balanced bot they
+called a tile safe that wasn't only in 2 of 34,644 discards. (Against defensive and hightai it was 79 of 34,026 and 346 of 41,456. My guess: these two are more often ready without being
+allowed to win, because they have no tai yet, and hightai also passes on small wins.)
+
+*The cause is a habit.* The bot trained only against copies of itself. If one of them throws several tiles in a row right after drawing them, it is probably ready to win. With other
+bots that means much less. This is how often a player really is ready:
+
+| Tiles in a row thrown right after drawing them | Copies of `eyes_6` | balanced | hightai | defensive |
+|---|---|---|---|---|
+| 0 | 6% | 8% | 5% | 10% |
+| 3 | 35% | 24% | 15% | 38% |
+| 5 | 57% | 30% | 20% | 57% |
+| 8 or more | 84% | 37% | 26% | 85% |
+
+So the bot gets careful too early. Compared with the tile that `long_18` would throw in the same place, its discards save 0.048 chips against `long_18` and take it 0.030 steps further from
+winning. Against the balanced bot they save only 0.023 chips, for 0.045 steps. With the defensive bot the signal means the same as in the training, but there it pays more too (0.042 steps
+for 0.032 chips). So this explains a big part of it, but not everything.
+
+**What I learned from it:** a match against the bot it started from is not enough. From now on every new bot also has to play against the balanced bot and at a mixed table. Next I try training
+tables where some of the players are other kinds of bots, first without the new lines.
+
+**Checked**
+- An engine test plays 150 hands and compares the new facts with the real hands after every discard. In none of these hands somebody won on a tile that the lines call safe.
+- The test that nothing hidden gets into the input covers the new lines too.
+- Without `--order` nothing changes: the same networks as the code of `better-judge`, no difference at all.
+- A bot that gets the lines later gives the same scores as before, until it has learned something.
+- All 2,304 equal views give the same scores with the new lines too.
+
+**How to check:** `python -m pytest engine/test_game.py ml/test_encode.py ml/test_model.py ml/test_views.py ml/test_critic.py ml/test_ppo.py -q`
+
 ### 2026-12-31: A better judge for the training (branch `better-judge`)
 
 **Why.** The two runs of last night (entry below) went very different ways, although they started from the same bot. So most of what a lesson teaches is chance. A

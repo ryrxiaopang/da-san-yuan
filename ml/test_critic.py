@@ -79,6 +79,25 @@ def test_a_new_critic_gets_ready_before_the_training(tmp_path):
     assert not torch.equal(torch.load(tmp_path / "next.pt")["state_dict"]["stem.weight"], start["stem.weight"])
 
 
+def test_training_with_the_order_of_the_discards(tmp_path):
+    """--order: the network and the critic get to see when the tiles were thrown, and learn from it. The next run goes on with both of them
+    without asking for it again, and so does critic_like()."""
+    init = save_small_network(tmp_path / "tiny.pt", claim_head=True, model_type="equalviews")
+    common = ["--deals", "4", "--repeats", "1", "--workers", "0", "--baseline", "critic", "--minibatch", "64", "--kl-weight", "0", "--epochs", "1",
+              "--train-critic", "1", "--critic-results", "--calm-critic", "0.5", "--calm-network", "0.5", "--iterations", "2", "--critic", init]
+    main(common + ["--init", init, "--order", "--order-lr", "0.01", "--out", str(tmp_path / "one.pt")])
+    main(common + ["--init", str(tmp_path / "one_last.pt"), "--calm-start", str(tmp_path / "one.pt"), "--seed", "1",
+                   "--critic-head", str(tmp_path / "one_resume.pt"), "--out", str(tmp_path / "two.pt")])
+    for name in ("one", "two"):
+        saved = torch.load(tmp_path / f"{name}_resume.pt", map_location="cpu", weights_only=False)
+        for weights in (load_model(tmp_path / f"{name}.pt").state_dict(), load_model(tmp_path / f"{name}_last.pt").state_dict(),
+                        saved["critic"], critic_like(init, saved).state_dict()):
+            assert weights["order_tiles.weight"].abs().max() > 0.001 and weights["order_kept.weight"].abs().max() > 0
+    # The weights that look at the order moved with their own learning rate, the others hardly
+    first, start = torch.load(tmp_path / "one_last.pt")["state_dict"], torch.load(init)["state_dict"]
+    assert first["order_tiles.weight"].abs().max() > 10 * (first["stem.weight"] - start["stem.weight"]).abs().max()
+
+
 def test_the_target_of_a_results_critic(played_claims):
     """On average the target is the same as for a normal critic: values + gae. And with lambda 1 it is what really happened."""
     rows, chips = played_claims

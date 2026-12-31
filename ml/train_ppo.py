@@ -62,7 +62,7 @@ import torch.nn.functional as F
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ml.critic import (Critic, advantages, chow_questions, claim_questions, explained, in_parts,  # noqa: E402
-                       move_towards, some_rows)
+                       move_towards, rates, some_rows)
 from ml.decisions import PASS_CHOICE                       # noqa: E402
 from ml.model import VALUE_SCALE, load_model               # noqa: E402
 from ml.train_reinforce import (FIRST_CHECK_DEAL, FIRST_TRAIN_DEAL, SelfPlay,  # noqa: E402
@@ -255,6 +255,12 @@ def main(argv=None):
     ap.add_argument("--claim-lr", type=float, help="a different learning rate for the claim head and the chow head "
                     "(default: --lr). Only 1 row in 10 is a pong/kong question, so at the same rate they learn more "
                     "slowly than the rest")
+    ap.add_argument("--order", action="store_true",
+                    help="the network and its critic also see when the tiles were thrown (the last lines in ml/encode.py). If they couldn't "
+                    "before, they start by ignoring it, so they are as good as before. Only for an \"equalviews\" network. Not needed "
+                    "again if --init has it already")
+    ap.add_argument("--order-lr", type=float, help="a different learning rate for the weights that look at that, in the network and in the "
+                    "critic (default: --lr and --critic-lr). They start at 0, so they need to learn faster than the rest")
     ap.add_argument("--epochs", type=int, default=3, help="passes over each batch")
     ap.add_argument("--minibatch", type=int, default=8192)
     ap.add_argument("--skip-sure", type=float, default=1.0,
@@ -305,7 +311,11 @@ def main(argv=None):
     device = "cuda" if torch.cuda.is_available() else "cpu"
     # eval() mode also while learning: dropout off, so the network that is graded is
     # exactly the network that played.
-    model = load_model(args.init, device)
+    checkpoint = torch.load(args.init, map_location="cpu")
+    order = args.order or checkpoint.get("size", {}).get("order", False)      # does the network see when the tiles were thrown?
+    if order:
+        checkpoint["size"] = dict(checkpoint["size"], order=True)
+    model = load_model(args.init, device, order=order)
     model.value_head = None                                    # the player is just the discard part
     claims = "network" if getattr(model, "claim_head", None) is not None else None    # who decides pongs and kongs?
     chows = "network" if getattr(model, "chow_head", None) is not None else None      # ... and chows?
@@ -316,11 +326,11 @@ def main(argv=None):
             weight.requires_grad_(name.startswith(("claim_head.", "chow_head.")))
     # Two helpers. The anchor: the starting network, which the KL rope pulls towards. It never changes.
     # The critic: a network with a value head that keeps learning (ml/critic.py).
-    clone = load_model(args.init, device)
-    critic = load_model(args.critic or args.init, device, value_head="results" if args.critic_results else True)
+    clone = load_model(args.init, device, order=order)
+    critic = load_model(args.critic or args.init, device, value_head="results" if args.critic_results else True, order=order)
     # A copy of the network plays the hands. It gets the new weights before every round. The copy always has the normal 32-bit
     # numbers: while playing, it only gets a few hundred questions at a time, and for so few the 16-bit numbers are slower.
-    player = load_model(args.init, device)
+    player = load_model(args.init, device, order=order)
     player.value_head = None
     if args.short_numbers:
         if not hasattr(model, "body_type"):
@@ -331,17 +341,13 @@ def main(argv=None):
             network.to(memory_format=torch.channels_last)
     for weight in clone.parameters():
         weight.requires_grad_(False)
-    critic = Critic(critic, args.train_critic, args.critic_lr, args.critic_lambda, args.calm_critic)
+    critic = Critic(critic, args.train_critic, args.critic_lr, args.critic_lambda, args.calm_critic, args.order_lr)
     if args.critic_head:
         critic.go_on_from(torch.load(args.critic_head, map_location=device, weights_only=False))
     calm = copy.deepcopy(model).requires_grad_(False) if args.calm_network else None       # the bot that is saved
     if args.calm_start:
-        calm.load_state_dict(torch.load(args.calm_start, map_location=device)["state_dict"])
-    groups = [{"params": [w for name, w in model.named_parameters()
-                          if w.requires_grad and name.startswith(("claim_head.", "chow_head.")) == is_claim_head],
-               "lr": lr} for is_claim_head, lr in ((False, args.lr), (True, args.claim_lr or args.lr))]
-    optimizer = torch.optim.Adam([group for group in groups if group["params"]])
-    checkpoint = torch.load(args.init, map_location="cpu")
+        calm.load_state_dict(load_model(args.calm_start, device, value_head=False, order=order).state_dict())
+    optimizer = torch.optim.Adam(rates(model, args.lr, {("claim_head.", "chow_head."): args.claim_lr, ("order_",): args.order_lr}))
     if args.claim_lambda is None:
         args.claim_lambda = checkpoint.get("claim_lambda", args.gae_lambda)
     if args.chow_lambda is None:

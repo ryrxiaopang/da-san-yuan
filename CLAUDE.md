@@ -82,6 +82,10 @@ checked, because it starts from the best of them. The fixed chow rule was checke
 is right, and hard to beat. The network copies it badly from few hands, so `--chow` learns from 287,000.
 Equal views and a better judge (2026-12-31): the network now treats the three suits and both directions the same (`equalviews`), and the critic learns with all of its weights
 (`ml/critic.py`). Three training steps with that, half an hour together, beat the best bot of the night before by +0.47 (100,000 deals). **Best bot: `runs/long_3.pt`.**
+The order of the discards (2026-12-31, xiaopang decides if it stays): 12 more input lines show when each tile was thrown. 10 minutes of training with them bring +0.17 chips per
+hand (50,000 deals). After half an hour that bot is level with one that trained for an hour and a half without them. **But against the balanced bot it is clearly worse (+1.45 instead of +1.98),
+because it trained only against copies of itself. Don't build on it until that is solved** (PROGRESS.md). So a new bot needs three matches: against its parent (100,000 deals), against `balanced`
+(40,000) and against `balanced,hightai,defensive` (20,000).
 The old Rust project lives on the `old` branch.
 
 ## Decisions already made
@@ -122,8 +126,12 @@ The old Rust project lives on the `old` branch.
   and play mode (RL-safe). If normalisation is ever needed, use LayerNorm.
 - **Size limit:** the model must stay small for the web demo — a few million
   weights at most (tested: under 2 million).
-- **Discard order (GRU/transformer): not now.** Only consider it during RL if
-  defence turns out to be the weak spot.
+- **Discard order: 12 more input lines, no GRU/transformer (2026-12-31).** From the 49 lines a network can't tell when a tile was
+  thrown, so it was afraid of tiles that are completely safe. With `order=True` ("equalviews" only) it also sees, for each
+  opponent: the tiles thrown since their hand last changed (they can't win on those), the last two tiles they threw from their
+  hand, and how many tiles in a row they threw right after drawing them. That is about 85% of what the whole order can tell
+  (measured, see PROGRESS.md). The new lines have weights of their own that start at 0. So a trained network can get
+  them later (`train_ppo.py --order`): at first it plays exactly as before.
 - **`SuitGridResNet` ("suitgrid", Winter Week 1):** the 34 tiles as a 4×9 grid
   (3 suits + honours padded to 9), 1×3 convolutions along each row, and a
   whole-table summary (squeeze-and-excitation) at the end of every block.
@@ -205,7 +213,7 @@ Bonus tiles (flowers, animals) are not among the 34; they're counted separately.
 Every per-player feature is ordered **me, next, opposite, previous** — never
 by absolute seat. Seat 0 is East (dealer).
 
-### Input grid: 49 lines × 34 tiles (built by `encode()` in `ml/encode.py`)
+### Input grid: 49 lines × 34 tiles, or 61 lines with the order of the discards (built by `encode()` in `ml/encode.py`)
 | Lines | Feature |
 |---|---|
 | 0–3 | My hand: have ≥1, ≥2, ≥3, 4 copies |
@@ -218,6 +226,9 @@ by absolute seat. Seat 0 is East (dealer).
 | 43 | Tiles left in wall ÷ 148 (same value across the line) |
 | 44–47 | Bonus tiles shown, one line per player: columns 0–11 = f1–f4, g1–g4, a1–a4 (1 = has it); columns 12–33 always 0 |
 | 48 | Dealer: columns 0–3 = me, next, opposite, previous (1 = dealer); rest 0 |
+| 49–60 | Only with `order=True`, 4 lines per opponent (next, opposite, previous): the tiles anyone threw since this player's hand last changed; the tile they threw when it changed (one-hot); the one from the time before (one-hot); how many tiles in a row they threw right after drawing them (columns 0–11 = at least 1–12) |
+
+All other networks only look at lines 0–48, so old ones work as before.
 
 **Never change the line order** once data has been collected — old data and
 saved models depend on it. Add new features only at the end, and re-collect.
@@ -265,20 +276,20 @@ One row per discard, from all 4 bots, each from that bot's own point of view.
 | `tools/evaluate.py` | Duplicate evaluation: tested bot vs 3 baseline bots on the same deals, seats rotated. Chips per hand with a 95% CI. `--vs a,b,c` plays a mixed table. `net-rule:FILE` = that network with the fixed rules it started from, `net-nochow:FILE` = the same network without its chows. The networks run on the graphics card if there is one (`--device`). Tests in `tools/test_evaluate.py` and `ml/test_tables.py`. |
 | `tools/merge_data.py` | Combine data files (renumbers game_id so the split by game stays honest). |
 | `tools/crosscheck_old_data.py` | One-off check that the engine (and shanten, with `--shanten`) matches the old Rust engine on its recorded games. |
-| `ml/encode.py` | `encode(view)`: the 49 × 34 input grid and the legal-discard mask. `encode_bytes(view)`: the same grid packed into 205 bytes, faster and without PyTorch. |
+| `ml/encode.py` | `encode(view)`: the 49 × 34 input grid and the legal-discard mask. With `order=True`: 61 lines. `encode_bytes(view)`: all 61 lines packed into 256 bytes, faster and without PyTorch. |
 | `data/collect_data.py` | 4 copies of the teacher (`--teacher greedy` or `balanced_discards`) play hands with the real engine; every discard saved as a row. |
 | `tools/make_balanced_clone.py` | Makes the clone of the balanced bot in one command: collect, train, critic, checks, matches. Skips finished steps when run again. |
 | `ml/test_encode.py` | Checks every grid line, no hidden information, and that the data file loads in `train_bc.py`. |
 | `ml/model.py` | The networks: `DiscardNet` ("mlp"), `DiscardResNet` ("resnet"), `SuitGridResNet` ("suitgrid") and `EqualViewsNet` ("equalviews"). `load_model(path)` loads any saved one. Training, bots and RL all import from here. |
 | `ml/train_bc.py` | Behavioral cloning. Loads one or more data files (packed onto the GPU), splits by game or uses a separate `--test-data` file, trains `--model mlp/resnet/suitgrid`, saves the best model by test accuracy. Also `--seed` and `--shuffle-labels` (sanity check). Value head: `--value-weight` (both heads together) or `--init clone.pt --value-only` (frozen clone, critic only). |
 | `ml/train_reinforce.py` | REINFORCE self-play. `--init bc_model.pt` starts from the clone, `--init scratch` from random weights. Writes a learning-curve file (`runs/NAME.jsonl`) and, with `--check-every`, plays duplicate deals during training. Tests in `ml/test_reinforce.py`. |
-| `ml/train_ppo.py` | PPO self-play from the clone: same self-play as REINFORCE, but each batch is learned from in several passes, with the clip and a `--target-kl` brake. `--baseline critic` (GAE, `--gae-lambda`, default 0.95; 0.5 was used) or `deal`. `--normalize-advantage` and `--advantage-cap` scale the rewards (tried, no gain). `--short-numbers`: learn with 16-bit numbers in the body, so a round takes about half the time on a graphics card. `--skip-sure 0.99`: don't learn from answers where the network was more than 99% sure (more than half of them, with 1% of what there is to learn; only with `--kl-weight 0`). `--deals 512` with half as many rounds is faster than 256 deals. `--calm-network 0.97`: save the running average of the network as `NAME.pt` (the network itself is `NAME_last.pt`; `--calm-start` lets both go on in the next run). Also learns pongs and kongs if `--init` has a claim head, and chows if it has a chow head; otherwise the fixed rules in its file decide those (`--claim-lambda`, `--chow-lambda`, `--claim-lr`, `--only-claims`). Tests in `ml/test_ppo.py`. |
+| `ml/train_ppo.py` | PPO self-play from the clone: same self-play as REINFORCE, but each batch is learned from in several passes, with the clip and a `--target-kl` brake. `--baseline critic` (GAE, `--gae-lambda`, default 0.95; 0.5 was used) or `deal`. `--normalize-advantage` and `--advantage-cap` scale the rewards (tried, no gain). `--short-numbers`: learn with 16-bit numbers in the body, so a round takes about half the time on a graphics card. `--skip-sure 0.99`: don't learn from answers where the network was more than 99% sure (more than half of them, with 1% of what there is to learn; only with `--kl-weight 0`). `--deals 512` with half as many rounds is faster than 256 deals. `--calm-network 0.97`: save the running average of the network as `NAME.pt` (the network itself is `NAME_last.pt`; `--calm-start` lets both go on in the next run). `--order`: the network and its critic also see when the tiles were thrown. `--order-lr`: a higher learning rate for the new weights that look at that. Also learns pongs and kongs if `--init` has a claim head, and chows if it has a chow head; otherwise the fixed rules in its file decide those (`--claim-lambda`, `--chow-lambda`, `--claim-lr`, `--only-claims`). Tests in `ml/test_ppo.py`. |
 | `ml/critic.py` | The critic (also called the judge): how it scores the answers, and what it learns from. All its options are explained at the top: `--train-critic`, `--only-critic`, `--critic-results`, `--critic-lambda`, `--calm-critic`. It sees only what its seat sees. Tests in `ml/test_critic.py`. |
 | `tools/compare_baselines.py` | Measures which way of scoring discards (same deal, critic with different GAE lambdas) gives a learning direction closest to the true one. `--claims`: the same for pongs and kongs, `--chows`: for chows. `--everything` with two critics: which one is the better judge? Trains nothing. |
 | `tools/run_queue.py` | Runs a list of long jobs one after another, unattended: restarts crashed ones from their last save, stops unhealthy training runs. The queue file format is at the top of the script. Tests in `tools/test_run_queue.py`. |
 | `ml/views.py` | The 2,304 equal ways to look at a table (48 for the suits, times 48 for winds, dragons and flowers): renames the tiles in a grid, and turns the scores back. `average_scores` = a network's average answer over several views. Tests in `ml/test_views.py`. |
 | `tools/teach_views.py` | A network plays hands, its scores averaged over 8 views are the answers, and a network learns them: itself, or with `--new-network` a fresh "equalviews" network. `--same-honours`: from now on the winds, dragons and flowers have equal views too. Tests in `tools/test_teach_views.py`. |
-| `ml/packed.py` | Packs the grid into 205 bytes (bits) so 100k+ hands fit on the GPU while training; unpacks it exactly. |
+| `ml/packed.py` | Packs the grid into 205 bytes (bits), or 256 with the order of the discards, so 100k+ hands fit on the GPU while training; unpacks it exactly. |
 | `ml/tables.py` | Plays hundreds of hands side by side in worker processes, so that a network answers many questions in one go. Used by the matches and by self-play. No PyTorch in here or in what it imports: every worker would need about 0.5 GB more memory (and reserve 1.4 GB). Tests in `ml/test_tables.py`. |
 | `tools/verify_bc.py` | Checks a clone's score is real: no test hands in training, baselines (random legal tile 10.0%, untrained 12.4%), 95% confidence interval. |
 | `tools/analyze_bc.py` | Sorts a clone's disagreements with GreedyBot: same quality (tie-break only), fewer useful tiles, worse shanten. |
@@ -386,6 +397,12 @@ In every step the learning rate gets a little smaller (× 0.97) and the temperat
 python ml/train_ppo.py --resume --init runs/equal_ab.pt --critic runs/equal_ab.pt --baseline critic --kl-weight 0 --temperature 16 --short-numbers --deals 4096 --repeats 1 --train-critic 1 --critic-results --critic-lambda 0.8 --calm-critic 0.9 --only-critic --iterations 100 --seed 140 --workers 14 --out runs/long_judge.pt
 python ml/train_ppo.py --resume --init runs/equal_ab.pt --critic runs/equal_ab.pt --critic-head runs/long_judge_resume.pt --baseline critic --gae-lambda 0.5 --claim-lambda 0.5 --kl-weight 0 --temperature 16 --short-numbers --skip-sure 0.99 --epochs 1 --lr 1.05e-4 --claim-lr 1.05e-4 --deals 4096 --repeats 1 --train-critic 0.5 --critic-results --critic-lambda 0.8 --calm-critic 0.9 --calm-network 0.97 --iterations 100 --seed 110 --workers 14 --check-every 100 --check-deals 4000 --check-vs net:runs/equal_ab.pt --out runs/long_1.pt
 python ml/train_ppo.py --resume --init runs/long_1_last.pt --calm-start runs/long_1.pt --critic runs/equal_ab.pt --critic-head runs/long_1_resume.pt --baseline critic --gae-lambda 0.5 --claim-lambda 0.5 --kl-weight 0 --temperature 16.3 --short-numbers --skip-sure 0.99 --epochs 1 --lr 1.02e-4 --claim-lr 1.02e-4 --deals 4096 --repeats 1 --train-critic 0.5 --critic-results --critic-lambda 0.8 --calm-critic 0.9 --calm-network 0.97 --iterations 100 --seed 111 --workers 14 --check-every 100 --check-deals 4000 --check-vs net:runs/long_1.pt --out runs/long_2.pt
+```
+Show a trained "equalviews" network when each tile was thrown (`--order`). It plays exactly as before at first. First the judge finds out what the new lines are good for (30 rounds),
+then both learn. The next steps go on as above: the order stays on, because it is saved with the network.
+```bash
+python ml/train_ppo.py --resume --init runs/long_9_last.pt --critic-head runs/long_9_resume.pt --temperature 19.1 --train-critic 1 --only-critic --order --order-lr 0.0004 --iterations 30 --critic runs/equal_ab.pt --baseline critic --kl-weight 0 --short-numbers --deals 4096 --repeats 1 --workers 14 --critic-results --critic-lambda 0.8 --calm-critic 0.9 --seed 147 --out runs/eyes_judge.pt
+python ml/train_ppo.py --resume --init runs/long_9_last.pt --calm-start runs/long_9.pt --critic-head runs/eyes_judge_resume.pt --gae-lambda 0.5 --claim-lambda 0.5 --temperature 19.1 --skip-sure 0.99 --epochs 1 --lr 7.98e-05 --claim-lr 7.98e-05 --order --order-lr 0.0004 --train-critic 0.5 --calm-network 0.97 --iterations 50 --critic runs/equal_ab.pt --baseline critic --kl-weight 0 --short-numbers --deals 4096 --repeats 1 --workers 14 --critic-results --critic-lambda 0.8 --calm-critic 0.9 --seed 141 --out runs/eyes_1.pt
 ```
 Chow (the same steps, starting from the best network that has learned pongs and kongs):
 ```bash

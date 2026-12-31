@@ -33,6 +33,7 @@ import torch
 
 from engine.tiles import NUM_TILE_TYPES
 from ml.decisions import FIRST_CHOW
+from ml.model import ORDER_TILES
 
 SUIT_VIEWS = 48
 HONOUR_VIEWS = 4 * 6 * 2
@@ -107,11 +108,13 @@ def _choices(tiles, view, tile, count):
 
 
 def show(states, allowed, tile, view):
-    """N questions as they look in these views. states [N, 49, 34], allowed [N, 34, 37 or 40], tile [N] (the tile on
+    """N questions as they look in these views. states [N, 49 or 61, 34], allowed [N, 34, 37 or 40], tile [N] (the tile on
     offer, None if there are only discards), view [N]. Returns states, allowed, tile."""
     shown, honours = SHOWN.to(view.device)[view], view // SUIT_VIEWS                              # shown: [N, 34]
     seen = states.clone()
     seen[:, :TILE_LINES] = states[:, :TILE_LINES].gather(2, shown[:, None].expand(-1, TILE_LINES, -1))
+    if states.shape[1] > DEALER_LINE + 1:                                                         # the order of the discards
+        seen[:, ORDER_TILES] = states[:, ORDER_TILES].gather(2, shown[:, None].expand(-1, len(ORDER_TILES), -1))
     columns = BONUS_SHOWN.to(view.device)[honours]
     seen[:, BONUS_LINES, :12] = states[:, BONUS_LINES].gather(2, columns[:, None].expand(-1, 4, -1))
     seen[:, DEALER_LINE, :4] = states[:, DEALER_LINE].gather(1, DEALER_SHOWN.to(view.device)[honours])

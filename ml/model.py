@@ -91,6 +91,7 @@ class DiscardNet(nn.Module):
 
     def __init__(self, num_planes, value_head=False):
         super().__init__()
+        self.num_planes = num_planes                        # it only looks at so many lines, even if the grid has more
         self.layers = nn.Sequential(
             nn.Flatten(),                                   # 49 x 34 grid -> one row of 1,666 numbers
             nn.Linear(num_planes * NUM_TILE_TYPES, 256),
@@ -105,7 +106,7 @@ class DiscardNet(nn.Module):
         return self.forward_with_value(state, legal_mask, want_value=False)[0]
 
     def forward_with_value(self, state, legal_mask, want_value=True):
-        body = self.layers[:-1](state)                      # everything but the last layer: [batch, 256]
+        body = self.layers[:-1](state[:, :self.num_planes])     # everything but the last layer: [batch, 256]
         logits = self.layers[-1](body)
         value = _value(self.value_head, body) if want_value else None
         # Action masking: tiles you can't discard get probability ~0.
@@ -156,7 +157,7 @@ class DiscardResNet(nn.Module):
 
     def __init__(self, num_planes, channels=64, num_blocks=6, value_head=False):
         super().__init__()
-        self.channels = channels
+        self.num_planes, self.channels = num_planes, channels
         self.suit_in = nn.Conv1d(num_planes, channels, kernel_size=3, padding=1)
         self.honour_in = nn.Conv1d(num_planes, channels, kernel_size=1)
         # The whole grid, flattened, gives every tile the table-wide information
@@ -172,6 +173,7 @@ class DiscardResNet(nn.Module):
         return self.forward_with_value(state, legal_mask, want_value=False)[0]
 
     def forward_with_value(self, state, legal_mask, want_value=True):
+        state = state[:, :self.num_planes]
         batch, planes = state.shape[0], state.shape[1]
         # [batch, P, 27] -> three suits of 9, stacked as separate rows: [batch * 3, P, 9]
         suits = state[:, :, :27].reshape(batch, planes, 3, 9).permute(0, 2, 1, 3).reshape(batch * 3, planes, 9)
@@ -274,6 +276,7 @@ class SuitGridResNet(nn.Module):
     def __init__(self, num_planes, dropout=0.0, channels=128, blocks=6, table_summary=True,
                  value_head=False, claim_head=False, chow_head=False):
         super().__init__()
+        self.num_planes = num_planes
         self.stem = nn.Conv2d(num_planes, channels, (1, 3), padding=(0, 1))
         self.blocks = nn.Sequential(*[_GridBlock(channels, dropout, table_summary)
                                       for _ in range(blocks)])
@@ -298,7 +301,7 @@ class SuitGridResNet(nn.Module):
 
     def body(self, state):
         """What the network knows about the table: [batch, channels, 4, 9]. The heads get normal numbers again."""
-        grid = to_suit_grid(state)
+        grid = to_suit_grid(state[:, :self.num_planes])
         with torch.autocast(grid.device.type, self.body_type, enabled=self.body_type is not None):
             x = self.blocks(F.relu(self.stem(grid)))
         return x.float()
@@ -354,6 +357,9 @@ class SuitGridResNet(nn.Module):
 TILE_LINES = 44          # lines 0-43 of the input grid have a column per tile type, or the same number everywhere (the wall)
 BONUS_COLUMNS = 12       # lines 44-48 (bonus tiles, dealer) only use the first 12 columns, and those aren't tiles
 MY_WIND_LINE = 41
+# The lines about the order of the discards (ml/encode.py), for networks with order=True:
+ORDER_TILES = [49, 50, 51, 53, 54, 55, 57, 58, 59]       # which tiles were thrown since a player's hand last changed, and which from the hand
+ORDER_KEPT = [52, 56, 60]                                # how many tiles in a row they threw right after drawing them (12 columns)
 
 
 def _read_as_number(flags):
@@ -363,20 +369,26 @@ def _read_as_number(flags):
     return (flags.double() * worth[:, None]).sum(dim=1)
 
 
-def normal_honours(state):
+def normal_honours(state, more_lines=()):
     """The same table, with the honours and bonus tiles in an order that doesn't depend on their names:
         winds     my own wind first, then the wind of the next, the opposite and the previous player
         dragons   the one I hold most of first. If I hold the same, the one that was thrown more often, and so on
         flowers   the one that belongs to my wind first, and so on. Of the two sets, the one I have more important flowers of first
         animals   it only matters how many a player has
-    So the network always feels as if it was sitting East. Returns the new state, and [batch, 34] the real tile at every place."""
+    So the network always feels as if it was sitting East. Returns the new state, and [batch, 34] the real tile at every place.
+    more_lines: the numbers of more lines that have a column per tile type (ORDER_TILES, if the network looks at them)."""
     batch, device = len(state), state.device
     mine = state[:, MY_WIND_LINE, 27:31].argmax(dim=1)
     winds = (mine[:, None] + torch.arange(4, device=device)) % 4                # [batch, 4]: whose wind is what
-    dragons = _read_as_number(state[:, :41, 31:34]).argsort(dim=1, descending=True, stable=True)
+    flags = state[:, :41, 31:34]
+    if more_lines:
+        flags = torch.cat([flags, state[:, more_lines, 31:34]], dim=1)
+    dragons = _read_as_number(flags).argsort(dim=1, descending=True, stable=True)
     order = torch.cat([torch.arange(27, device=device).expand(batch, -1), 27 + winds, 31 + dragons], dim=1)
     new = state.clone()
     new[:, :TILE_LINES - 1] = state[:, :TILE_LINES - 1].gather(2, order[:, None].expand(-1, TILE_LINES - 1, -1))
+    if more_lines:
+        new[:, more_lines] = state[:, more_lines].gather(2, order[:, None].expand(-1, len(more_lines), -1))
 
     by_wind = winds[:, None].expand(-1, 4, -1)
     sets = [state[:, 44:48, first:first + 4].gather(2, by_wind) for first in (0, 4)]                     # [batch, 4 players, 4 flowers]
@@ -454,11 +466,16 @@ class EqualViewsNet(nn.Module):
     same_honours=True: the network sees every table with the honours in their normal order (normal_honours). So it can't tell
     all 2,304 equal views apart, not only the 48 views of the suits. The weights are the same as without it, so a network
     can be switched over: teach_views.py --same-honours.
+
+    order=True: it also sees when the tiles were thrown (12 more lines, see ml/encode.py). They go in next to the other lines, through
+    weights of their own that start at 0. So a trained network can get them later (load_model(path, order=True), or train_ppo.py
+    --order): at first it plays exactly as before, and from there it learns what they are good for.
     """
 
     body_type = None                                                         # see SuitGridResNet
 
-    def __init__(self, num_planes, channels=128, blocks=6, value_head=False, claim_head=False, chow_head=False, same_honours=False):
+    def __init__(self, num_planes, channels=128, blocks=6, value_head=False, claim_head=False, chow_head=False, same_honours=False,
+                 order=False):
         super().__init__()
         self.same_honours = same_honours
         half, self.table_lines = channels // 2, num_planes - TILE_LINES
@@ -479,13 +496,21 @@ class EqualViewsNet(nn.Module):
             raise ValueError("a chow head needs a claim head next to it: it scores a chow against passing")
         self.claim_head = _claim_head(channels + about + 4) if claim_head else None
         self.chow_head = _chow_head(3 * channels + about) if chow_head else None
+        self.order_tiles = BothWaysConv(len(ORDER_TILES), channels, first_layer=True) if order else None
+        self.order_kept = nn.Linear(len(ORDER_KEPT) * BONUS_COLUMNS, half) if order else None
+        if order:
+            for weight in (*self.order_tiles.parameters(), *self.order_kept.parameters()):
+                nn.init.zeros_(weight)
 
     def body(self, state):
         """What the network knows about the table: [batch, channels, 4, 9]. The heads get normal numbers again."""
         grid = to_suit_grid(state[:, :TILE_LINES])
-        table = state[:, TILE_LINES:, :BONUS_COLUMNS].flatten(1)
+        table = state[:, TILE_LINES:TILE_LINES + self.table_lines, :BONUS_COLUMNS].flatten(1)
         with torch.autocast(grid.device.type, self.body_type, enabled=self.body_type is not None):
             maps = self.stem(grid) + self.table_in(table).repeat(1, 2)[:, :, None, None]
+            if self.order_tiles is not None:
+                kept = self.order_kept(state[:, ORDER_KEPT, :BONUS_COLUMNS].flatten(1))
+                maps = maps + self.order_tiles(to_suit_grid(state[:, ORDER_TILES])) + kept.repeat(1, 2)[:, :, None, None]
             maps = self.blocks(F.relu(maps))
         return maps.float()
 
@@ -510,9 +535,11 @@ class EqualViewsNet(nn.Module):
 
     def _look(self, state):
         """What the body knows about the table, and the place of every real tile in there (None = where it always is)."""
+        if self.order_tiles is not None and state.shape[1] <= ORDER_KEPT[-1]:
+            raise ValueError("this network wants to see the order of the discards: encode(view, order=True)")
         if not self.same_honours:
             return self.body(state), None
-        state, order = normal_honours(state)
+        state, order = normal_honours(state, ORDER_TILES if self.order_tiles is not None else ())
         return self.body(state), order.argsort(dim=1)
 
     def forward_with_value(self, state, legal_mask, want_value=True):
@@ -555,7 +582,7 @@ MODELS = {"mlp": DiscardNet, "resnet": DiscardResNet, "suitgrid": SuitGridResNet
 def build_model(model_type, num_planes, dropout=0.0, value_head=False, claim_head=False, chow_head=False, **size):
     """Make a network by name: "mlp" (DiscardNet), "resnet" (DiscardResNet),
     "suitgrid" (SuitGridResNet) or "equalviews" (EqualViewsNet). dropout and table_summary= only
-    apply to "suitgrid", same_honours= to "equalviews", channels= and blocks= to both. value_head=True adds the critic,
+    apply to "suitgrid", same_honours= and order= to "equalviews", channels= and blocks= to both. value_head=True adds the critic,
     claim_head=True the pong/kong head and chow_head=True the chow head (only for the last two)."""
     if model_type == "suitgrid":
         return SuitGridResNet(num_planes, dropout=dropout, value_head=value_head, claim_head=claim_head,
@@ -567,7 +594,7 @@ def build_model(model_type, num_planes, dropout=0.0, value_head=False, claim_hea
     return MODELS[model_type](num_planes, value_head=value_head)
 
 
-def load_model(path, device="cpu", value_head=None, claim_head=None, chow_head=None):
+def load_model(path, device="cpu", value_head=None, claim_head=None, chow_head=None, order=None):
     """Load a checkpoint saved by ml/train_bc.py, ready to play (eval mode).
     Older checkpoints don't say which network they are; those are all the MLP.
 
@@ -576,6 +603,7 @@ def load_model(path, device="cpu", value_head=None, claim_head=None, chow_head=N
     untrained value head is added and the rest is loaded as usual (for RL).
     False = leave the critic out. "results" = a fresh ResultsHead, whatever was saved ("suitgrid" and "equalviews" only).
     claim_head, chow_head: the same three options for the pong/kong head and the chow head.
+    order: True = make sure that it sees the order of the discards ("equalviews" only). If it couldn't before, it starts by ignoring it.
 
     model.claim_rule names the fixed pong/kong rule that fits this network ("greedy" or "balanced"): the
     rule it plays with if it has no claim head, or the rule its claim head started as a copy of.
@@ -583,15 +611,16 @@ def load_model(path, device="cpu", value_head=None, claim_head=None, chow_head=N
     checkpoint = torch.load(path, map_location=device)
     heads = {"value_head": value_head, "claim_head": claim_head, "chow_head": chow_head}
     heads = {name: checkpoint.get(name, False) if want is None else want for name, want in heads.items()}
+    size = dict(checkpoint.get("size", {}), order=True) if order else checkpoint.get("size", {})
     model = build_model(checkpoint.get("model_type", "mlp"), checkpoint["num_planes"],
-                        checkpoint.get("dropout", 0.0), **heads, **checkpoint.get("size", {}))
+                        checkpoint.get("dropout", 0.0), **heads, **size)
     state = checkpoint["state_dict"]
     for name, want in heads.items():
         if not want or want == "results" != checkpoint.get(name):      # drop a saved head we were asked to leave out
             state = {k: v for k, v in state.items() if not k.startswith(name + ".")}
     missing, unexpected = model.load_state_dict(state, strict=False)
     assert not unexpected, f"checkpoint has weights this network doesn't: {unexpected}"
-    assert all(k.startswith(("value_head.", "claim_head.", "chow_head.")) for k in missing), \
+    assert all(k.startswith(("value_head.", "claim_head.", "chow_head.", "order_")) for k in missing), \
         f"weights missing from checkpoint: {missing}"
     model.claim_rule = checkpoint.get("claim_rule", "greedy")
     model.chow_rule = checkpoint.get("chow_rule", "never")

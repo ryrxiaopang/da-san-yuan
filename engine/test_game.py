@@ -59,6 +59,43 @@ def test_same_seed_same_hand():
     assert a.result == b.result
 
 
+def test_everybody_remembers_what_was_thrown_since_a_hand_changed():
+    """`passed`, `from_hand` and `kept` must say what an attentive player would write down: checked against the real hands, which that player
+    can't see."""
+    kept_hands, wins, by_surprise = 0, 0, 0
+    for seed in range(150):
+        rng, game = random.Random(seed), Game(dealer=seed % 4, prevailing=(seed // 4) % 4, seed=seed)
+        hands = [(list(p.hand), 0) for p in game.players]      # every player's tiles after their last discard, and how many kongs they had
+        since, from_hand = [[], [], [], []], [[], [], [], []]  # for each player: the tiles thrown since the hand changed, and with each change
+        while not game.is_over():
+            seat, options = game.to_act(), game.legal_actions(game.to_act())
+            action = WIN if WIN in options else rng.choice(options)
+            safe = [set(p.passed) for p in game.players]
+            game.apply(seat, action)
+            if action.kind == "discard":
+                p = game.players[seat]
+                now = (list(p.hand), sum(m.is_kong() for m in p.melds))
+                if game.is_over() and game.result.winner is not None:
+                    wins += 1
+                    by_surprise += action.tile in safe[game.result.winner]
+                elif hands[seat] == now:
+                    kept_hands += 1
+                    assert p.kept > 0                          # the same hand: they threw the tile they had just drawn
+                else:
+                    since[seat] = []
+                    from_hand[seat].append(action.tile)
+                    assert p.kept == 0
+                hands[seat] = now
+                for each in since:
+                    each.append(action.tile)
+                if not game.is_over():
+                    for s in range(4):
+                        assert list(game.players[s].passed) == since[s]
+                        assert list(game.players[s].from_hand) == from_hand[s][:-3:-1]                    # the last two, backwards
+    assert kept_hands > 100
+    assert by_surprise == 0                                    # nobody wins on a tile that was thrown since their hand last changed
+
+
 def test_illegal_move_is_refused():
     game = Game(seed=1)
     missing = next(t for t in range(34) if game.players[0].hand[t] == 0)

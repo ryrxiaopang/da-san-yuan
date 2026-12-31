@@ -7,6 +7,7 @@ Why this works: every line of the grid is only ever 0 or 1, except line 43
   - the 48 yes/no lines are stored as bits: 48 x 34 = 1,632 bits = 204 bytes
   - line 43 is stored as one byte: the number of tiles left (0-148)
 Saved as float16 the grid takes 3,332 bytes, so this is about 16x smaller.
+Grids with the order of the discards have 12 more yes/no lines (see ml/encode.py). Those come after the rest: 51 bytes more.
 
 unpack_states() rebuilds exactly the same grid (as float32), batch by batch,
 right before it goes into the network. The data files on disk don't change.
@@ -22,26 +23,40 @@ WALL_LINE = 43
 BIT_LINES = [line for line in range(NUM_PLANES) if line != WALL_LINE]   # the 48 yes/no lines
 NUM_BITS = len(BIT_LINES) * NUM_TILE_TYPES                              # 1,632
 NUM_BYTES = NUM_BITS // 8                                               # 204
+WITHOUT_ORDER = NUM_BYTES + 1                                           # 205: the bytes of a grid that doesn't have the order
 _BIT_VALUES = torch.tensor([128, 64, 32, 16, 8, 4, 2, 1], dtype=torch.uint8)
 
 
+def _to_bytes(lines):
+    """[N, lines, 34] zeros and ones -> [N, bytes]. (The number of lines must be a multiple of 4, so that it fits exactly.)"""
+    bits = (lines > 0.5).to(torch.uint8).reshape(len(lines), -1, 8)
+    return (bits * _BIT_VALUES).sum(dim=2, dtype=torch.uint8)           # 8 bits -> 1 byte
+
+
+def _to_lines(packed):
+    """[N, bytes] -> [N, lines, 34] zeros and ones."""
+    shifts = torch.arange(7, -1, -1, device=packed.device, dtype=torch.uint8)
+    bits = (packed[:, :, None] >> shifts) & 1                           # 1 byte -> 8 bits
+    return bits.reshape(len(packed), -1, NUM_TILE_TYPES).float()
+
+
 def pack_states(states):
-    """[N, 49, 34] grid (any float type) -> [N, 205] uint8."""
-    n = states.shape[0]
-    bits = (states[:, BIT_LINES] > 0.5).to(torch.uint8).reshape(n, NUM_BYTES, 8)
-    packed_bits = (bits * _BIT_VALUES).sum(dim=2, dtype=torch.uint8)    # 8 bits -> 1 byte
+    """[N, 49, 34] grid (any float type) -> [N, 205] uint8. With the order of the discards: [N, 61, 34] -> [N, 256]."""
     wall = (states[:, WALL_LINE, 0].float() * WALL_SIZE).round().to(torch.uint8)
-    return torch.cat([packed_bits, wall[:, None]], dim=1)
+    parts = [_to_bytes(states[:, BIT_LINES]), wall[:, None]]
+    if states.shape[1] > NUM_PLANES:
+        parts.append(_to_bytes(states[:, NUM_PLANES:]))
+    return torch.cat(parts, dim=1)
 
 
 def unpack_states(packed):
-    """[N, 205] uint8 -> [N, 49, 34] float32, the same grid encode() made."""
-    n = packed.shape[0]
-    shifts = torch.arange(7, -1, -1, device=packed.device, dtype=torch.uint8)
-    bits = (packed[:, :NUM_BYTES, None] >> shifts) & 1                   # 1 byte -> 8 bits
-    states = torch.empty(n, NUM_PLANES, NUM_TILE_TYPES, device=packed.device)
-    states[:, BIT_LINES] = bits.reshape(n, len(BIT_LINES), NUM_TILE_TYPES).float()
+    """[N, 205] uint8 -> [N, 49, 34] float32, the same grid encode() made. With the order of the discards: [N, 256] -> [N, 61, 34]."""
+    order = _to_lines(packed[:, WITHOUT_ORDER:]) if packed.shape[1] > WITHOUT_ORDER else None
+    states = torch.empty(len(packed), NUM_PLANES + (0 if order is None else order.shape[1]), NUM_TILE_TYPES, device=packed.device)
+    states[:, BIT_LINES] = _to_lines(packed[:, :NUM_BYTES])
     states[:, WALL_LINE] = (packed[:, NUM_BYTES].float() / WALL_SIZE)[:, None]
+    if order is not None:
+        states[:, NUM_PLANES:] = order
     return states
 
 
