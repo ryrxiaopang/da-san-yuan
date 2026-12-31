@@ -61,6 +61,7 @@ import torch
 import torch.nn.functional as F
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from bots.guest_bot import GUESTS                          # noqa: E402
 from ml.critic import (Critic, advantages, chow_questions, claim_questions, explained, in_parts,  # noqa: E402
                        move_towards, rates, some_rows)
 from ml.decisions import PASS_CHOICE                       # noqa: E402
@@ -202,11 +203,13 @@ def in_words(numbers):
 def choose_seats(game_count, opponents, share, rng):
     """Which games get opponent bots, and where. In a share of the games the network keeps 2
     random seats and the other 2 go to random bots from `opponents`; the rest is plain self-play.
+    "guests" among the opponents stands for one of the made-up players in bots/guest_bot.py.
     Returns {game number: 4 seat names} for the games with bots."""
     seats = {}
     for number in range(game_count):
         if opponents and rng.random() < share:
             names = ["net", "net"] + [rng.choice(opponents) for _ in range(2)]
+            names = [f"guest_{rng.choice(GUESTS)}" if name == "guests" else name for name in names]
             rng.shuffle(names)
             seats[number] = tuple(names)
     return seats
@@ -275,7 +278,8 @@ def main(argv=None):
                     help="limit advantages to this many standard deviations from the average (0 = no limit)")
     ap.add_argument("--kl-weight", type=float, default=0.02, help="safety rope to the clone")
     ap.add_argument("--opponents", default="", help="rule-based bots that also sit at the training "
-                    "table, e.g. balanced,hightai,defensive (default: only self-play)")
+                    "table, e.g. balanced,hightai,guests (guests = 32 made-up players, see bots/guest_bot.py). "
+                    "Default: only self-play")
     ap.add_argument("--opponent-share", type=float, default=0.5, help="share of games with opponent bots")
     ap.add_argument("--short-numbers", action="store_true",
                     help="the body of the network calculates with 16-bit numbers while it learns: faster on a graphics "

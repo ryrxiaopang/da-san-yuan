@@ -29,6 +29,7 @@ from typing import NamedTuple
 
 from bots.defensive_bot import DefensiveBot
 from bots.greedy_bot import GreedyBot
+from bots.guest_bot import GuestBot
 from bots.plan_bot import BalancedBot, BalancedChowBot, BalancedDiscardBot, HighTaiBot
 from bots.random_bot import RandomBot
 from engine.game import PASS, Game
@@ -40,6 +41,15 @@ SIDE_BY_SIDE = 500        # hands one worker plays at the same time (more = bigg
                           # Not many thousands: then the answers no longer fit into the connection to the
                           # worker, and both sides wait for each other forever
 STYLE_BOTS = {b.name: b for b in (BalancedBot, BalancedChowBot, BalancedDiscardBot, HighTaiBot, DefensiveBot)}
+
+
+def style_bot(name):
+    """One of our rule-based bots with its own playstyle, by its name."""
+    if name.startswith("guest_"):
+        return GuestBot(int(name.removeprefix("guest_")))
+    if name not in STYLE_BOTS:
+        raise ValueError(f"unknown bot {name!r} (use greedy, random, net, guest_NUMBER or {', '.join(STYLE_BOTS)})")
+    return STYLE_BOTS[name]()
 
 
 class NetSeat(NamedTuple):
@@ -133,7 +143,7 @@ def play_hands(hands, conn):
         if name == "random":
             return RandomBot(seed)
         if name not in ready_made:
-            ready_made[name] = GreedyBot() if name == "greedy" else STYLE_BOTS[name]()
+            ready_made[name] = GreedyBot() if name == "greedy" else style_bot(name)
         return ready_made[name]
 
     to_play = [iter(hands[0::2]), iter(hands[1::2])]

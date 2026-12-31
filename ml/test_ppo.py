@@ -175,6 +175,16 @@ def test_choose_seats_keeps_two_network_seats():
     assert choose_seats(10, [], 0.5, random.Random(0)) == {}               # no opponents: self-play only
 
 
+def test_guests_at_the_training_table():
+    import random
+    from bots.guest_bot import GUESTS
+    from ml.train_ppo import choose_seats
+    seats = choose_seats(2000, ["balanced", "guests"], 1, random.Random(0))
+    bots = [name for names in seats.values() for name in names if name != "net"]
+    assert 0.4 < bots.count("balanced") / len(bots) < 0.6                  # half of the bots, and the rest is all kinds of guests
+    assert {name for name in bots if name != "balanced"} == {f"guest_{number}" for number in GUESTS}
+
+
 def test_scale_advantage():
     raw = torch.tensor([0.0, 1.0, -1.0, 0.5, -0.5] * 20 + [30.0])
     assert torch.equal(scale_advantage(raw), raw)                          # both options off: nothing changes
