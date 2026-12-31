@@ -82,6 +82,8 @@ checked, because it starts from the best of them. The fixed chow rule was checke
 is right, and hard to beat. The network copies it badly from few hands, so `--chow` learns from 287,000.
 Equal views and a better judge (2026-12-31): the network now treats the three suits and both directions the same (`equalviews`), and the critic learns with all of its weights
 (`ml/critic.py`). Three training steps with that, half an hour together, beat the best bot of the night before by +0.47 (100,000 deals). **Best bot: `runs/long_3.pt`.**
+The order of the discards (2026-12-31, xiaopang decides if it stays): 12 more input lines show when each tile was thrown. 10 minutes of training with them bring +0.17 chips per
+hand (50,000 deals). After half an hour that bot is level with one that trained for an hour and a half without them.
 The old Rust project lives on the `old` branch.
 
 ## Decisions already made
@@ -393,6 +395,12 @@ In every step the learning rate gets a little smaller (× 0.97) and the temperat
 python ml/train_ppo.py --resume --init runs/equal_ab.pt --critic runs/equal_ab.pt --baseline critic --kl-weight 0 --temperature 16 --short-numbers --deals 4096 --repeats 1 --train-critic 1 --critic-results --critic-lambda 0.8 --calm-critic 0.9 --only-critic --iterations 100 --seed 140 --workers 14 --out runs/long_judge.pt
 python ml/train_ppo.py --resume --init runs/equal_ab.pt --critic runs/equal_ab.pt --critic-head runs/long_judge_resume.pt --baseline critic --gae-lambda 0.5 --claim-lambda 0.5 --kl-weight 0 --temperature 16 --short-numbers --skip-sure 0.99 --epochs 1 --lr 1.05e-4 --claim-lr 1.05e-4 --deals 4096 --repeats 1 --train-critic 0.5 --critic-results --critic-lambda 0.8 --calm-critic 0.9 --calm-network 0.97 --iterations 100 --seed 110 --workers 14 --check-every 100 --check-deals 4000 --check-vs net:runs/equal_ab.pt --out runs/long_1.pt
 python ml/train_ppo.py --resume --init runs/long_1_last.pt --calm-start runs/long_1.pt --critic runs/equal_ab.pt --critic-head runs/long_1_resume.pt --baseline critic --gae-lambda 0.5 --claim-lambda 0.5 --kl-weight 0 --temperature 16.3 --short-numbers --skip-sure 0.99 --epochs 1 --lr 1.02e-4 --claim-lr 1.02e-4 --deals 4096 --repeats 1 --train-critic 0.5 --critic-results --critic-lambda 0.8 --calm-critic 0.9 --calm-network 0.97 --iterations 100 --seed 111 --workers 14 --check-every 100 --check-deals 4000 --check-vs net:runs/long_1.pt --out runs/long_2.pt
+```
+Show a trained "equalviews" network when each tile was thrown (`--order`). It plays exactly as before at first. First the judge finds out what the new lines are good for (30 rounds),
+then both learn. The next steps go on as above: the order stays on, because it is saved with the network.
+```bash
+python ml/train_ppo.py --resume --init runs/long_9_last.pt --critic-head runs/long_9_resume.pt --temperature 19.1 --train-critic 1 --only-critic --order --order-lr 0.0004 --iterations 30 --critic runs/equal_ab.pt --baseline critic --kl-weight 0 --short-numbers --deals 4096 --repeats 1 --workers 14 --critic-results --critic-lambda 0.8 --calm-critic 0.9 --seed 147 --out runs/eyes_judge.pt
+python ml/train_ppo.py --resume --init runs/long_9_last.pt --calm-start runs/long_9.pt --critic-head runs/eyes_judge_resume.pt --gae-lambda 0.5 --claim-lambda 0.5 --temperature 19.1 --skip-sure 0.99 --epochs 1 --lr 7.98e-05 --claim-lr 7.98e-05 --order --order-lr 0.0004 --train-critic 0.5 --calm-network 0.97 --iterations 50 --critic runs/equal_ab.pt --baseline critic --kl-weight 0 --short-numbers --deals 4096 --repeats 1 --workers 14 --critic-results --critic-lambda 0.8 --calm-critic 0.9 --seed 141 --out runs/eyes_1.pt
 ```
 Chow (the same steps, starting from the best network that has learned pongs and kongs):
 ```bash
