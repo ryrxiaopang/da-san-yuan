@@ -22,6 +22,8 @@ kong?". That puts 3 more scores behind the 34 discard scores (ml/decisions.py ex
 With chow_head=True as well, the answers can also be a chow, in 3 ways: [batch, 40].
 """
 
+from contextlib import nullcontext
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -51,6 +53,11 @@ def _chow_head(width, hidden=48):
     """One run in, one score out: how much better than passing is this chow? Two layers copied the chow rule
     clearly better than one, and more than 48 numbers per layer didn't help (PROGRESS.md, 2026-12-28)."""
     return nn.Sequential(nn.Linear(width, hidden), nn.ReLU(), nn.Linear(hidden, hidden), nn.ReLU(), nn.Linear(hidden, 1))
+
+
+def _calculate_with(kind, device):
+    """with _calculate_with(torch.bfloat16, "cpu"): the layers in this block use this type of number. None: nothing changes."""
+    return nullcontext() if kind is None else torch.autocast(device, kind)
 
 
 def _about(columns, tile):
@@ -272,14 +279,15 @@ class SuitGridResNet(nn.Module):
         self.claim_head = _claim_head(channels + channels + 256 + 4) if claim_head else None
         self.chow_head = _chow_head(3 * channels + channels + 256) if chow_head else None
 
-    # The type of number the body calculates with. None = the normal 32-bit numbers. With --short-numbers, ml/train_ppo.py
-    # switches to 16-bit numbers while it learns, because a graphics card is much faster with those.
+    # The type of number the body calculates with. With --short-numbers, ml/train_ppo.py switches to 16-bit numbers while it
+    # learns, because a graphics card is much faster with those. None = the normal 32-bit numbers, or whatever the caller has
+    # switched on around the whole network (in_chunks in ml/playouts.py does that).
     body_type = None
 
     def body(self, state):
         """What the network knows about the table: [batch, channels, 4, 9]. The heads get normal numbers again."""
         grid = to_suit_grid(state)
-        with torch.autocast(grid.device.type, self.body_type, enabled=self.body_type is not None):
+        with _calculate_with(self.body_type, grid.device.type):
             x = self.blocks(F.relu(self.stem(grid)))
         return x.float()
 
@@ -464,7 +472,7 @@ class EqualViewsNet(nn.Module):
         """What the network knows about the table: [batch, channels, 4, 9]. The heads get normal numbers again."""
         grid = to_suit_grid(state[:, :TILE_LINES])
         table = state[:, TILE_LINES:, :BONUS_COLUMNS].flatten(1)
-        with torch.autocast(grid.device.type, self.body_type, enabled=self.body_type is not None):
+        with _calculate_with(self.body_type, grid.device.type):
             maps = self.stem(grid) + self.table_in(table).repeat(1, 2)[:, :, None, None]
             maps = self.blocks(F.relu(maps))
         return maps.float()

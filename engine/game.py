@@ -75,6 +75,23 @@ for low in range(27):
         RUNS[low + 2].append((low, low, low + 1))
 
 
+class Event(NamedTuple):
+    """
+    One thing everybody at the table saw happen (Game.log keeps them in order).
+    kind is one of:
+      "bonus"           tile = the flower or animal the seat put face up
+      "deal"            the deal is finished; seat = the dealer
+      "draw"            the seat now has a new tile in hand. Nobody else sees it, so tile is None
+      "discard"         tile = the tile thrown
+      "pong", "exposed_kong", "chow"       claimed the last discard (chow: tile = lowest of the run)
+      "concealed_kong", "added_kong"       declared on their own turn
+    """
+    kind: str
+    seat: int
+    tile: int
+    wall_left: int                                                     # tiles left in the wall afterwards
+
+
 @dataclass
 class Discard:
     tile: int
@@ -133,6 +150,7 @@ class Game:
         self.turns = 0                  # counts own-turn actions (discards, kongs, self-draw wins)
         self.any_claim = False          # has anyone claimed a discard yet this hand?
         self.last_draw = False          # has the last live tile been drawn?
+        self.log = []                   # everything the whole table has seen, in order (Event objects)
         self.result = None
 
         # Phase details (see the module docstring)
@@ -172,6 +190,11 @@ class Game:
                 self.back -= 1
                 self._deal_tile(seat, self.wall[self.back], to_show)
         self.players[self.dealer].draws = 1
+        self._note("deal", self.dealer)
+
+    def _note(self, kind, seat, tile=None):
+        """Write down something everybody at the table can see."""
+        self.log.append(Event(kind, seat, tile, self.live_tiles()))
 
     def _deal_tile(self, seat, tile, to_show):
         """Put a dealt tile in a hand, or on the seat's list of bonus tiles to set aside."""
@@ -187,6 +210,7 @@ class Game:
           - another player holds the other 7: they rob it, and this player pays (like a robbed kong).
         """
         self.players[seat].bonus.append(tile)
+        self._note("bonus", seat, tile)
         if not is_flower(tile):
             return
         flowers = [sum(is_flower(b) for b in p.bonus) for p in self.players]
@@ -231,6 +255,7 @@ class Game:
             tile = self.wall[self.back]
         self.players[seat].hand[tile] += 1
         self.players[seat].draws += 1
+        self._note("draw", seat)
         return tile
 
     # ------------------------------------------------------------------ who acts
@@ -366,15 +391,18 @@ class Game:
             t = action.tile
             p.hand[t] -= 1
             p.discards.append(Discard(t, just_drawn=(t == self.drawn), turn=self.turns))
+            self._note("discard", seat, t)
             self._open_window("claim", t, seat)
         elif action.kind == "kong":
             t = action.tile
             if p.hand[t] == 4:                                    # concealed kong
                 p.hand[t] = 0
                 p.melds.append(Meld("concealed_kong", t))
+                self._note("concealed_kong", seat, t)
                 self._replacement_draw(seat)
             else:                                                 # adding to own pong: can be robbed
                 p.hand[t] -= 1
+                self._note("added_kong", seat, t)
                 self._open_window("rob", t, seat)
 
     def _open_window(self, phase, tile, from_seat):
@@ -413,6 +441,7 @@ class Game:
                 kong = a.kind == "exposed_kong"
                 p.hand[t] -= 3 if kong else 2
                 p.melds.append(Meld("exposed_kong" if kong else "pong", t, from_seat=frm))
+                self._note("exposed_kong" if kong else "pong", s, t)
                 self.players[frm].discards[-1].claimed = True
                 self.any_claim = True
                 if kong:
@@ -429,6 +458,7 @@ class Game:
                 if x != t:
                     p.hand[x] -= 1
             p.melds.append(Meld("chow", a.tile, from_seat=frm))
+            self._note("chow", nxt, a.tile)
             self.players[frm].discards[-1].claimed = True
             self.any_claim = True
             self._start_turn(nxt, drawn=None, after_claim=True)

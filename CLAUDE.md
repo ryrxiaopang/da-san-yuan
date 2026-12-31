@@ -74,12 +74,21 @@ table did not help: self-play only was at least as good and faster. It gave `run
 balanced bot. Checks during training (2,000 deals) are only for spotting broken runs; quote 10,000-deal scores.
 Tuning PPO (2026-12-29: KL penalty, exploration, reward scaling, learning rate) gave no big win. The best pair, KL weight 0
 and temperature 8, is at most slightly better than KL 0.005 and temperature 5. Round 3 (300 more rounds with it, 3 seeds) beats
-the round 2 bot by +0.12 to +0.16 (100,000 deals each). **Best bot: `runs/r3_s2.pt`.**
-Pong and kong (2026-12-28, step 3 of the roadmap): the code for letting the network decide them is ready and
-tested (`ml/decisions.py`, `tools/make_claim_clone.py`). The training runs come next, with the tuned settings. Details in PROGRESS.md.
+the round 2 bot by +0.12 to +0.16 (100,000 deals each). It gave `runs/r3_s2.pt`.
+**Pong and kong (step 3 of the roadmap, 2026-12-31): the network decides them, and does it better than the fixed rule.** Three runs
+from `r3_s2` with a copy of the balanced bot's rule beat their start by +0.16 to +0.18 and the balanced bot by +1.24 to +1.27. Most of
+that is the better rule and better discards; the own pongs and kongs beat a control run with the fixed rule by +0.08. The
+average of the three networks is better than each of them, and 300 more rounds with the faster recipe (branch `faster-learning`) gave another
++0.12. **Best bot: `claims2_3.pt`.** Details in PROGRESS.md.
 Chow (2026-12-28, step 4): the code is ready and tested too. Its training waits until the pong/kong bots have been
 checked, because it starts from the best of them. The fixed chow rule was checked on 204,000 questions played out both ways: it
 is right, and hard to beat. The network copies it badly from few hands, so `--chow` learns from 287,000.
+Explaining discards (2026-12-28, for the learning platform): `tools/explain_discards.py` gives every possible discard a
+value in chips, with a margin of error and the reason. Checked against the real hidden hands on 2,000 positions with two bots: the gaps
+between discards have the right size (slope 1.01 ± 0.09 and 0.99 ± 0.13), the values are right on average (+0.10 ± 0.21 chips off, both
+bots together; +0.07 ± 0.10 in a second, sharper check), and the chances to win or deal in are within about 1 percentage point. Also works for
+bots that decide their own pongs, kongs and chows, and for the `equalviews` networks. `claims_avg` has its own hand reader; the final bot needs
+one too.
 The old Rust project lives on the `old` branch.
 
 ## Decisions already made
@@ -187,6 +196,29 @@ The old Rust project lives on the `old` branch.
     practice deals), so it is our strongest rule-based bot.
   - Tune them on walls from 7,000,000, never on the evaluation walls (5,000,000 up).
 
+- **What a discard is worth (Dec 2026, `ml/discard_values.py`):** playouts, not a new network output.
+  Imagine the hidden tiles many times, throw every discard in each of those "worlds", let the bot play
+  on in all 4 seats, average the chips. All discards share the same worlds (fairer comparison).
+  - Input is a `PlayerView` only. The hidden hands come from the **hand reader** (`ml/read_hands.py`), a
+    second network trained on self-play. Don't deal them at random: random hands are much further from
+    winning than real ones, which made the estimates about 5 chips too optimistic.
+  - The value assumes everybody plays like the bot from here on, and that the opponents' discards mean
+    what they mean when the bot throws them. **Train a new reader when the bot changes a lot** (about 15 minutes on the GPU):
+    the reader of `bppo_s0` has only 76% of its skill left on the first pong/kong bot, and 75 to 85% on the rule-based bots.
+  - "Clearly worse" = the gap is more than 1.5 times its 95% margin, so it isn't luck (it can still be small).
+    Otherwise say "too close to call". **At least 1,000 worlds for advice:** with fewer, the gaps that look big are partly luck.
+  - Compare discards by their gaps. The values are right on average over many hands, but in a single hand the imagined hands can be a
+    bit off, which moves all discards of that hand up or down together.
+  - **Pick test positions before you know how the hand ends:** draw a turn number first, then play. Playing a hand and picking one of its
+    discards gives short hands too much weight, and those are the hands in which somebody was strong. That mistake made honest values look
+    0.2 to 0.3 chips too high (2026-12-31).
+  - All of this plays hands with `ml/playouts.py`, which must play exactly like `NetworkBot`: it asks the network about pongs,
+    kongs and chows too if the bot decides those itself. **When the bot learns to decide more, change it there too.** Its test compares the two.
+  - `Game.log` / `PlayerView.history` = everything the table has seen, in order (absolute seats). It must
+    only ever hold public information.
+  - Walls: the reader trains on 700,000,000 up (tests from 750,000,000), example positions and checks use
+    800,000,000 up.
+
 ## Conventions
 
 ### Tile numbering (0–33)
@@ -253,6 +285,7 @@ One row per discard, from all 4 bots, each from that bot's own point of view.
 | `engine/game.py` | One hand step by step (`Game`), and the dealer rule between hands (`TableState`). |
 | `engine/shanten.py` | Shanten (tiles from ready), which tiles would lower it, and useful tiles. Works suit by suit and remembers its answers, so it is fast. |
 | `engine/view.py` | `PlayerView`: what one seat may see. Bots and the network only get this. |
+| `engine/imagine.py` | Rebuild a full `Game` from what one player can see, with made-up hidden tiles. `Table` replays the history. |
 | `engine/test_*.py`, `bots/test_bots.py` | Tests. Run before every commit. |
 | `bots/random_bot.py` | `RandomBot`: wins when it can, otherwise random legal moves. Lowest benchmark. |
 | `bots/greedy_bot.py` | `GreedyBot`: the teacher, rules under "GreedyBot details" above. |
@@ -271,6 +304,13 @@ One row per discard, from all 4 bots, each from that bot's own point of view.
 | `ml/train_bc.py` | Behavioral cloning. Loads one or more data files (packed onto the GPU), splits by game or uses a separate `--test-data` file, trains `--model mlp/resnet/suitgrid`, saves the best model by test accuracy. Also `--seed` and `--shuffle-labels` (sanity check). Value head: `--value-weight` (both heads together) or `--init clone.pt --value-only` (frozen clone, critic only). |
 | `ml/train_reinforce.py` | REINFORCE self-play. `--init bc_model.pt` starts from the clone, `--init scratch` from random weights. Writes a learning-curve file (`runs/NAME.jsonl`) and, with `--check-every`, plays duplicate deals during training. Tests in `ml/test_reinforce.py`. |
 | `ml/train_ppo.py` | PPO self-play from the clone: same self-play as REINFORCE, but each batch is learned from in several passes, with the clip and a `--target-kl` brake. `--baseline critic` (GAE, `--gae-lambda`, default 0.95; 0.5 was used) or `deal`. `--normalize-advantage` and `--advantage-cap` scale the rewards (tried, no gain). `--short-numbers`: learn with 16-bit numbers in the body, so a round takes about half the time on a graphics card. `--skip-sure 0.99`: don't learn from answers where the network was more than 99% sure (more than half of them, with 1% of what there is to learn; only with `--kl-weight 0`). `--deals 512` with half as many rounds is faster than 256 deals. Also learns pongs and kongs if `--init` has a claim head, and chows if it has a chow head; otherwise the fixed rules in its file decide those (`--claim-lambda`, `--chow-lambda`, `--claim-lr`, `--only-claims`). Tests in `ml/test_ppo.py`. |
+| `ml/playouts.py` | Plays many hands that have already started to the end, side by side, with one `NetworkBot` in all 4 seats (its discards, and its pongs, kongs and chows if it decides those). The hand reader and the discard values all play through this file, so it is the one place to change when the bot learns to decide more. Tests in `ml/test_playouts.py`. |
+| `ml/discard_values.py` | What every discard is worth in chips, with a margin of error and where the chips come from (won / dealt in / others' self-draws). Tests in `ml/test_discard_values.py`. |
+| `ml/read_hands.py` | The hand reader at work: guesses the three hidden hands, one tile at a time, from a `PlayerView`. Tests in `ml/test_read_hands.py`. |
+| `ml/train_reader.py` | Trains the hand reader on self-play of a bot. Can be stopped and started again. |
+| `tools/explain_discards.py` | Shows one position with the value of every discard and says in words why. `--json` for the learning platform. Tests in `tools/test_explain_discards.py`. |
+| `tools/check_discard_values.py` | Are the values honest, and above all the gaps between them? Compares them with playouts that use the real hidden hands, over many positions. |
+| `tools/check_zero_sum.py` | Are the values too high or too low? A sharper test for only that: the chips of the four players add up to 0, so their four estimates must too, on average. Doesn't need the real hands. |
 | `tools/compare_baselines.py` | Measures which way of scoring discards (same deal, critic with different GAE lambdas) gives a learning direction closest to the true one. `--claims`: the same for pongs and kongs, `--chows`: for chows. Trains nothing. |
 | `tools/run_queue.py` | Runs a list of long jobs one after another, unattended: restarts crashed ones from their last save, stops unhealthy training runs. The queue file format is at the top of the script. Tests in `tools/test_run_queue.py`. |
 | `ml/views.py` | The 2,304 equal ways to look at a table (48 for the suits, times 48 for winds, dragons and flowers): renames the tiles in a grid, and turns the scores back. `average_scores` = a network's average answer over several views. Tests in `ml/test_views.py`. |
@@ -289,17 +329,18 @@ One row per discard, from all 4 bots, each from that bot's own point of view.
 
 Layout (planned parts marked *):
 ```
-engine/   tiles.py, game.py, scoring.py, shanten.py, view.py, test_*.py
+engine/   tiles.py, game.py, scoring.py, shanten.py, view.py, imagine.py, test_*.py
 bots/     random_bot.py, greedy_bot.py, plan_bot.py, defensive_bot.py, network_bot.py,
           test_bots.py, test_plan_bot.py, test_defensive_bot.py
 data/     collect_data.py
 ml/       encode.py, model.py, views.py, decisions.py, packed.py, tables.py, train_bc.py, train_reinforce.py, train_ppo.py,
+          playouts.py, read_hands.py, train_reader.py, discard_values.py,
           test_encode.py, test_model.py, test_decisions.py, test_chow.py, test_tables.py, test_reinforce.py,
-          test_ppo.py, test_views.py
+          test_ppo.py, test_views.py, test_playouts.py, test_read_hands.py, test_discard_values.py
 tools/    crosscheck_old_data.py, play_bots.py, merge_data.py, verify_bc.py, analyze_bc.py,
           evaluate.py, test_evaluate.py, analyze_value.py, compare_baselines.py, run_queue.py,
           make_balanced_clone.py, make_claim_clone.py, analyze_claims.py, test_claims.py, teach_views.py,
-          test_teach_views.py
+          test_teach_views.py, explain_discards.py, check_discard_values.py, check_zero_sum.py, test_explain_discards.py
 ```
 
 ## Commands
@@ -357,17 +398,17 @@ PPO round 2, carrying on from an earlier PPO bot with the critic it trained (abo
 ```bash
 python ml/train_ppo.py --resume --init runs/bppo_s0.pt --critic runs/balanced_clone/clone_with_critic.pt --critic-head runs/bppo_s0_resume.pt --baseline critic --gae-lambda 0.5 --kl-weight 0.005 --iterations 300 --seed 13 --workers 14 --check-every 100 --check-vs balanced --out runs/r2_selfplay_s0.pt
 ```
-PPO round 3 with the tuned settings (about 55 minutes; the best bot so far):
+PPO round 3 with the tuned settings (about 55 minutes):
 ```bash
 python ml/train_ppo.py --resume --init runs/r2_selfplay_s0.pt --critic runs/balanced_clone/clone_with_critic.pt --critic-head runs/r2_selfplay_s0_resume.pt --baseline critic --gae-lambda 0.5 --kl-weight 0 --temperature 8 --iterations 300 --seed 32 --workers 14 --check-every 100 --check-vs balanced --out runs/r3_s2.pt
 ```
-Pong and kong (first the copy of a fixed rule, about 70 minutes; then PPO on discards and claims, about 80 minutes per seed).
-If PPO uses another `--temperature` than 5, give the copy tool the same one:
+Pong and kong, as used for `claims_s0` (first the copy of a fixed rule, about 70 minutes; then PPO on discards and claims, about
+80 minutes per seed). The copy tool needs the same `--temperature` as PPO:
 ```bash
-python tools/make_claim_clone.py --parent runs/r2_selfplay_s0.pt --critic runs/balanced_clone/clone_with_critic.pt --out runs/claims --workers 14
-python ml/train_ppo.py --resume --init runs/claims/clone.pt --critic runs/balanced_clone/clone_with_critic.pt --critic-head runs/claims/critic_head.pt --baseline critic --gae-lambda 0.5 --kl-weight 0.005 --claim-lr 2e-4 --iterations 300 --seed 21 --workers 14 --check-every 100 --check-vs net:runs/claims/parent_rule.pt --out runs/claims_s0.pt
-python tools/evaluate.py --bot net:runs/claims_s0.pt --vs net:runs/claims/parent.pt --deals 10000 --workers 14      # better than the bot it started from?
-python tools/evaluate.py --bot net:runs/claims_s0.pt --vs net-rule:runs/claims_s0.pt --deals 10000 --workers 14      # what do its own pongs and kongs bring?
+python tools/make_claim_clone.py --parent runs/r3_s2.pt --critic runs/balanced_clone/clone_with_critic.pt --temperature 8 --out runs/claims --workers 14 --deals 100000
+python ml/train_ppo.py --resume --init runs/claims/clone.pt --critic runs/balanced_clone/clone_with_critic.pt --critic-head runs/claims/critic_head.pt --baseline critic --gae-lambda 0.5 --kl-weight 0 --temperature 8 --claim-lr 2e-4 --iterations 300 --seed 21 --workers 14 --check-every 100 --check-deals 10000 --check-vs net:runs/claims/parent_rule.pt --out runs/claims_s0.pt
+python tools/evaluate.py --bot net:runs/claims_s0.pt --vs net:runs/claims/parent_rule.pt --deals 100000 --workers 14      # better than the bot it started from?
+python tools/evaluate.py --bot net:runs/claims_s0.pt --vs net-rule:runs/claims_s0.pt --deals 100000 --workers 14      # what do its own pongs and kongs bring?
 python tools/analyze_claims.py runs/claims_s0.pt --hands 10000 --workers 14      # which pongs and kongs does it take, and do they pay?
 ```
 Move a trained network into the "equalviews" design (about 15 minutes), then train it on like any other network. `--critic-head` takes its critic along:
@@ -393,6 +434,14 @@ Opponent bots:
 python tools/evaluate.py --bot balanced --vs greedy --deals 10000 --workers 14      # also: hightai, defensive
 python tools/evaluate.py --bot net --model runs/ppo_s0.pt --vs balanced --deals 3000 --workers 14
 python tools/evaluate.py --bot net --model runs/ppo_s0.pt --vs balanced,hightai,defensive --deals 3000 --workers 14      # mixed table
+```
+What is each discard worth? (needs a hand reader once per bot, then works for any position)
+```bash
+python ml/train_reader.py --bot net:runs/bppo_s0.pt --hands 100000 --test-hands 2000 --workers 14 --passes 10 --out runs/reader.pt      # on the GPU
+python ml/train_reader.py --bot net:runs/bppo_s0.pt --hands 10000 --channels 64 --blocks 4 --passes 8 --out runs/reader_small.pt      # small one, 25 minutes on one CPU core
+python tools/explain_discards.py --bot net:runs/bppo_s0.pt --reader runs/reader.pt --deal 800000029 --seat 1 --turn 12 --worlds 1000 --workers 14
+python tools/check_discard_values.py --bot net:runs/bppo_s0.pt --reader runs/reader.pt --positions 2000 --worlds 64 --workers 14      # are the values honest?
+python tools/check_zero_sum.py --bot net:runs/bppo_s0.pt --reader runs/reader.pt --hands 5000 --workers 14      # too high or too low? (sharper)
 ```
 Don't edit the training or evaluation scripts while a run is going: the checks start new
 processes, which would load the edited code.
@@ -437,3 +486,8 @@ take about 4 minutes and make a 2.9 GB file (850,343 discards). While training,
 - **Head:** a small last part of the network that turns what the shared body knows into one kind of answer. Ours has up to four: discard head, claim head (pass, pong, kong), chow head (three possible runs) and value head (the critic).
 - **Actor / critic:** the discard head (picks moves) / the value head (guesses how many chips the hand will bring). RL uses the critic's guess as a baseline: a move is good if things went better than the critic expected.
 - **Explained variance:** how much of the spread in results the critic predicts. 0% = no better than always guessing the average; 100% = perfect.
+- **Playout (rollout):** play the hand to the end from here, to see how it goes. One playout is mostly luck; the average of many is a good estimate.
+- **World:** one made-up set of hidden tiles (three hands and the order of the wall) that fits everything a player can see.
+- **Hand reader:** a network that guesses what the other players hold from what they threw away. Trained on self-play, where the true hands are known.
+- **Margin of error (95%):** how far an estimate can be off because we only tried a limited number of worlds. In 95 out of 100 cases the true value is within "estimate ± margin".
+- **Surprise (cross-entropy):** the loss of the hand reader. High when the real tile had been given a small chance, low when it had been given a big one.
