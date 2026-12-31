@@ -6,6 +6,9 @@ Duplicate evaluation: is bot A really better than bot B, or just luckier?
                                                         (one network against 3 copies of another)
     python tools/evaluate.py --bot net --vs greedy,balanced,defensive --deals 2000 --workers 14
                                                         (a mixed table: three different bots)
+    python tools/evaluate.py --bot net --vs strangers --deals 2000 --workers 14
+                                                        (three made-up players that no network has met in its
+                                                        training, other ones in every deal: bots/guest_bot.py)
     python tools/evaluate.py --bot net:runs/claims.pt --vs net-rule:runs/claims.pt --deals 2000 --workers 14
                                                         (what do its own pongs and kongs bring? The same
                                                         network against itself with the fixed pong/kong rule)
@@ -55,8 +58,9 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from bots.greedy_bot import GreedyBot                      # noqa: E402
+from bots.guest_bot import three_strangers                 # noqa: E402
 from bots.random_bot import RandomBot                      # noqa: E402
-from ml.tables import STYLE_BOTS, NetSeat, Tables          # noqa: E402
+from ml.tables import STYLE_BOTS, NetSeat, Tables, style_bot      # noqa: E402  (STYLE_BOTS: also for play_bots.py)
 
 FIRST_DEAL = 5_000_000
 # Who decides a network's (pongs and kongs, chows)? See bots/network_bot.py. None: the network itself if it has
@@ -82,13 +86,14 @@ def make_bot(name, model_path, device="cpu"):
         from bots.network_bot import NetworkBot            # only here, because it loads PyTorch
         claims, chows = NETWORK_CLAIMS[kind]
         return NetworkBot(file or model_path, device, claims=claims, chows=chows)
-    if name in STYLE_BOTS:
-        return STYLE_BOTS[name]()
-    raise ValueError(f"unknown bot {name!r} (use greedy, random, net or {', '.join(STYLE_BOTS)})")
+    return style_bot(name)
 
 
-def baseline_names(vs):
-    """The 3 baseline seats: "greedy" -> three GreedyBots, "greedy,balanced,defensive" -> one of each."""
+def baseline_names(vs, deal=0):
+    """The 3 baseline seats: "greedy" -> three GreedyBots, "greedy,balanced,defensive" -> one of each,
+    "strangers" -> three made-up players, other ones in every deal."""
+    if vs == "strangers":
+        return three_strangers(deal)
     names = vs.split(",")
     if len(names) == 1:
         names = names * 3
@@ -163,14 +168,14 @@ def play_match(bot, vs, deals, first_deal=FIRST_DEAL, workers=1, model_path="bc_
     agreement: (discards where a tested network threw the same tile as GreedyBot would, all discards compared)."""
     networks = Networks(device)
     tested = networks.player(bot, model_path)
-    baseline = [networks.player(name, model_path) for name in baseline_names(vs)]
     hands = []
-    for number in range(4 * deals):
-        d, seat = divmod(number, 4)
-        others, me = iter(baseline), tested
-        if isinstance(tested, NetSeat):                    # comparing takes time, and one seat is plenty
-            me = tested._replace(compare=seat == 0)
-        hands.append((number, deal_setup(first_deal + d), [me if s == seat else next(others) for s in range(4)]))
+    for d in range(deals):
+        baseline = [networks.player(name, model_path) for name in baseline_names(vs, first_deal + d)]
+        for seat in range(4):
+            others, me = iter(baseline), tested
+            if isinstance(tested, NetSeat):                # comparing takes time, and one seat is plenty
+                me = tested._replace(compare=seat == 0)
+            hands.append((4 * d + seat, deal_setup(first_deal + d), [me if s == seat else next(others) for s in range(4)]))
 
     tables = Tables(min(workers, deals) if workers > 1 else 0)
     try:
@@ -226,7 +231,7 @@ def main():
                     "or random; net-rule, net-greedy, net-balanced: a network with a fixed pong/kong rule; "
                     "net-nochow, net-balancedchow, net-chowrule: a network with a fixed chow rule")
     ap.add_argument("--vs", default="greedy", help="baseline bot in the other 3 seats (any --bot name, or net:FILE), "
-                                                 "or three names with commas for a mixed table")
+                                                 "three names with commas for a mixed table, or strangers")
     ap.add_argument("--model", default="bc_model.pt", help="network file for 'net'")
     ap.add_argument("--deals", type=int, default=1000, help="deals to play (each is played 4 times)")
     ap.add_argument("--first-deal", type=int, default=FIRST_DEAL, help="wall number of the first deal")

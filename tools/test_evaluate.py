@@ -35,6 +35,15 @@ def test_mixed_table_plays_three_different_bots():
     assert s == evaluate("balanced", "greedy,hightai,defensive", deals=2)
 
 
+def test_strangers_are_other_players_in_every_deal():
+    assert baseline_names("strangers", deal=1) != baseline_names("strangers", deal=2)
+    s = evaluate("balanced", "strangers", deals=3)
+    assert s == evaluate("balanced", "strangers", deals=3)
+    assert evaluate("guest_100", "guest_100", deals=3)["chips"] == (0.0, 0.0, 0.0)
+    with pytest.raises(ValueError):
+        evaluate("balanced", "strange", deals=1)
+
+
 def test_net_file_as_baseline_loads_that_file(tmp_path):
     """"net:FILE" must load FILE, not --model. The same network everywhere must score exactly 0."""
     import torch

@@ -41,7 +41,7 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 | High-tai, balanced and defensive bots, with tests | Done: `bots/plan_bot.py`, `bots/defensive_bot.py` |
 | Check that each one plays its style, and score them against GreedyBot | Done: balanced +0.986, defensive +0.035, hightai −0.293 chips per hand |
 | First look: RL bot against each style | Done: ahead of greedy, level with defensive and hightai, behind balanced (−1.108) |
-| Train the RL bot against the styles, keep one for testing only | Not started |
+| Train the RL bot against the styles, keep one for testing only | Started 31 Dec with 64 made-up players: 32 for the training, 32 only for tests (see below) |
 
 ### Winter Week 3 (from 2026-12-17): first reinforcement learning (REINFORCE)
 
@@ -77,6 +77,36 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 | Save the work on a branch + PR, update docs for teammates | Done: branch `week1-clone` |
 
 ## Log
+
+### 2026-12-31: Made-up players for the training and for the tests (branch `guest-players`)
+
+**Why.** Our networks train against copies of themselves, and since this week the best bot is only getting better at that. In two hours of
+training (`long_6`, `long_12`, `long_18`) every bot beat the one before it, together by about +0.16 chips per hand. But against the balanced bot
+they score +1.91, +1.82 and +1.98 (± 0.09): no clear gain. And a network that also sees when each tile was thrown (branch `discard-order`) was
+level with `long_18` in a direct match, but clearly worse against all other kinds of bots. It had learned what the discards of its own copies
+mean, and that is not true for other players. People at a real table are not copies of our bot. So the bot has to meet many kinds of players.
+
+**What.** `bots/guest_bot.py` makes up players. The number of a guest decides its style, so `guest_7` is always the same player:
+- fast and cheap hands, or slow and big ones (the `step_cost` of the balanced bot, from 1 to 4),
+- a kind of hand that it likes more than it should: half flush, full flush, all pongs, ping hu, or none,
+- 80% of them chow, some much too easily,
+- 60% stop throwing risky tiles when somebody looks close to winning, some earlier and some later (with the rules of the defensive bot),
+- mistakes: they throw their second-best tile in 0 to 15% of their turns,
+- 20% don't take a win of 1 tai early in the hand.
+
+`train_ppo.py --opponents guests` puts the guests 0 to 31 at the training tables. `evaluate.py --vs strangers` plays against three of the guests
+100 to 131, other ones in every deal. **The strangers are only for tests: never train with them.** So this match shows how the bot does against
+somebody it has never met, and training can't "learn the test by heart".
+
+**Check.** 3,000 hands with four random guests or balanced bots at the table (walls from 7,993,700): every guest plays about 370 hands. They win 14%
+to 33% of their hands and deal in 12% to 21%. They have 0 to 0.66 chows per hand, and score between −1.7 and +1.9 (± 2) chips per hand; the balanced
+bot has +0.4 there. So they are different, but none of them plays nonsense. A hand takes 27 ms on one core, like a hand of four balanced bots.
+
+**How to check it yourself.** `python -m pytest bots/test_guest_bot.py -q` (8 tests), and
+`python tools/evaluate.py --bot balanced --vs strangers --deals 1000 --workers 14`.
+
+**Next.** A trial from `long_18`: three training steps with guests in half of the hands. Then four matches: against `long_18`, the balanced bot, the
+mixed table and the strangers. It is only better if it holds its own in all four.
 
 ### 2026-12-31: A better judge for the training (branch `better-judge`)
 

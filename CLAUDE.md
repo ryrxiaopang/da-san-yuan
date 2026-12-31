@@ -188,6 +188,11 @@ The old Rust project lives on the `old` branch.
     losing a tai. That is the chow rule the network starts from. Beats `balanced` by +0.33 ± 0.12 chips per hand (4,000
     practice deals), so it is our strongest rule-based bot.
   - Tune them on walls from 7,000,000, never on the evaluation walls (5,000,000 up).
+- **Guests: made-up players (`bots/guest_bot.py`, 2026-12-31).** The number of a guest decides its style: fast or slow, careful or
+  brave, a favourite kind of hand, chows, mistakes. `guests` (0 to 31) may sit at the training tables: `train_ppo.py --opponents guests`.
+  `strangers` (three of 100 to 131, other ones in every deal) are only for matches: `evaluate.py --vs strangers`. **Never train with
+  the strangers**, they show how a bot does against somebody it has never met. A bot that only met copies of itself can win against
+  them and still be weak against everybody else, so a new bot counts as better only if it does well in both kinds of matches.
 
 ## Conventions
 
@@ -260,9 +265,10 @@ One row per discard, from all 4 bots, each from that bot's own point of view.
 | `bots/greedy_bot.py` | `GreedyBot`: the teacher, rules under "GreedyBot details" above. |
 | `bots/plan_bot.py` | `BalancedBot` and `HighTaiBot`: weigh tai against speed. `BalancedChowBot` also chows. Tests in `bots/test_plan_bot.py`. |
 | `bots/defensive_bot.py` | `DefensiveBot`: stops throwing risky tiles when someone looks close to winning. Tests in `bots/test_defensive_bot.py`. |
+| `bots/guest_bot.py` | `GuestBot`: made-up players with their own styles, some for the training and some only for matches. Tests in `bots/test_guest_bot.py`. |
 | `tools/play_bots.py` | Bots play each other; prints points per hand, wins, deal-ins, tai. |
 | `tools/analyze_value.py` | How well a value head predicts chips, early/middle/late in the hand, with a 95% CI (whole hands re-drawn). |
-| `tools/evaluate.py` | Duplicate evaluation: tested bot vs 3 baseline bots on the same deals, seats rotated. Chips per hand with a 95% CI. `--vs a,b,c` plays a mixed table. `net-rule:FILE` = that network with the fixed rules it started from, `net-nochow:FILE` = the same network without its chows. The networks run on the graphics card if there is one (`--device`). Tests in `tools/test_evaluate.py` and `ml/test_tables.py`. |
+| `tools/evaluate.py` | Duplicate evaluation: tested bot vs 3 baseline bots on the same deals, seats rotated. Chips per hand with a 95% CI. `--vs a,b,c` plays a mixed table, `--vs strangers` three made-up players. `net-rule:FILE` = that network with the fixed rules it started from, `net-nochow:FILE` = the same network without its chows. The networks run on the graphics card if there is one (`--device`). Tests in `tools/test_evaluate.py` and `ml/test_tables.py`. |
 | `tools/merge_data.py` | Combine data files (renumbers game_id so the split by game stays honest). |
 | `tools/crosscheck_old_data.py` | One-off check that the engine (and shanten, with `--shanten`) matches the old Rust engine on its recorded games. |
 | `ml/encode.py` | `encode(view)`: the 49 × 34 input grid and the legal-discard mask. `encode_bytes(view)`: the same grid packed into 205 bytes, faster and without PyTorch. |
@@ -293,8 +299,8 @@ One row per discard, from all 4 bots, each from that bot's own point of view.
 Layout (planned parts marked *):
 ```
 engine/   tiles.py, game.py, scoring.py, shanten.py, view.py, test_*.py
-bots/     random_bot.py, greedy_bot.py, plan_bot.py, defensive_bot.py, network_bot.py,
-          test_bots.py, test_plan_bot.py, test_defensive_bot.py
+bots/     random_bot.py, greedy_bot.py, plan_bot.py, defensive_bot.py, guest_bot.py, network_bot.py,
+          test_bots.py, test_plan_bot.py, test_defensive_bot.py, test_guest_bot.py
 data/     collect_data.py
 ml/       encode.py, model.py, views.py, decisions.py, packed.py, tables.py, train_bc.py, train_reinforce.py, train_ppo.py,
           critic.py, test_encode.py, test_model.py, test_decisions.py, test_chow.py, test_tables.py, test_reinforce.py,
@@ -404,6 +410,7 @@ Opponent bots:
 python tools/evaluate.py --bot balanced --vs greedy --deals 10000 --workers 14      # also: hightai, defensive
 python tools/evaluate.py --bot net --model runs/ppo_s0.pt --vs balanced --deals 3000 --workers 14
 python tools/evaluate.py --bot net --model runs/ppo_s0.pt --vs balanced,hightai,defensive --deals 3000 --workers 14      # mixed table
+python tools/evaluate.py --bot net:runs/long_3.pt --vs strangers --deals 20000 --workers 14      # made-up players it has never met
 ```
 Don't edit the training or evaluation scripts while a run is going: the checks start new
 processes, which would load the edited code.
