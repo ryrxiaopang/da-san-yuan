@@ -187,16 +187,27 @@ def take_critic(critic, saved):
 
 
 def take_weights(critic, saved):
-    """All weights from a file. Only those of another kind of value head may be missing."""
+    """All weights from a file. Only those of another kind of value head may be missing, and those that look at the order of the discards (if
+    that critic couldn't see it yet)."""
     missing, unexpected = critic.load_state_dict(saved, strict=False)
-    assert not unexpected and all(name.startswith("value_head.") for name in missing), (missing, unexpected)
+    assert not unexpected and all(name.startswith(("value_head.", "order_")) for name in missing), (missing, unexpected)
+
+
+def rates(network, lr, others):
+    """The weights of a network that learn, in groups for the optimizer. lr: the learning rate of most of them. others: {beginnings of
+    names: another learning rate for those weights (None = the same one)}."""
+    learning = [(name, weight) for name, weight in network.named_parameters() if weight.requires_grad]
+    groups = [{"params": [weight for name, weight in learning if not name.startswith(sum(others, ()))], "lr": lr}]
+    groups += [{"params": [weight for name, weight in learning if name.startswith(names)], "lr": other or lr} for names, other in others.items()]
+    return [group for group in groups if group["params"]]
 
 
 def critic_like(path, saved, device="cpu"):
     """The critic from a resume file, as the one that judges the answers (its calm copy, if there was one). path: a network with the same
     body, as in --critic. It gets the same kind of value head as the critic in the file."""
     kind = "results" if any(name.startswith("layers.") for name in saved["value_head"]) else True
-    critic = load_model(path, device, value_head=kind)
+    order = any(name.startswith("order_") for name in saved.get("critic") or {})           # does it see when the tiles were thrown?
+    critic = load_model(path, device, value_head=kind, order=order)
     take_critic(critic, saved)
     if saved.get("judge") is not None:
         take_weights(critic, saved["judge"])
@@ -207,14 +218,15 @@ class Critic:
     """The critic of one training run.
     network: the one that learns.    judge: the one whose guesses count in the lessons. That is the same network, or its calm copy."""
 
-    def __init__(self, network, train=0.0, lr=1e-4, lam=1.0, calm=0.0):
+    def __init__(self, network, train=0.0, lr=1e-4, lam=1.0, calm=0.0, order_lr=None):
         """network: any network with a value head (an ordinary one, or a ResultsHead).
         train: the whole network learns, from this share of the rows. 0 = only its value head learns, from all rows.
-        lam, calm: --critic-lambda and --calm-critic (see the top of this file)."""
+        lam, calm: --critic-lambda and --calm-critic (see the top of this file).
+        order_lr: another learning rate for the weights that look at the order of the discards."""
         self.network, self.train, self.lam, self.calm = network, train, lam, calm
         for name, weight in network.named_parameters():
             weight.requires_grad_(train > 0 or name.startswith("value_head."))
-        self.optimizer = torch.optim.Adam([w for w in network.parameters() if w.requires_grad], lr=lr)
+        self.optimizer = torch.optim.Adam(rates(network, lr, {("order_",): order_lr}))
         self.judge = copy.deepcopy(network).requires_grad_(False) if calm else network
 
     def look(self, rows):

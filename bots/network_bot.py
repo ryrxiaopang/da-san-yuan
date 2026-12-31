@@ -49,6 +49,7 @@ class NetworkBot:
     def __init__(self, model_path, device="cpu", claims=None, chows=None):
         self.model = load_model(model_path, device)   # any network train_bc.py saved, in play mode
         self.device = device
+        self.sees_order = getattr(self.model, "order_tiles", None) is not None     # does it look at when the tiles were thrown?
         self.greedy = GreedyBot()                     # to compare the discards with
         if claims is None:
             claims = "network" if getattr(self.model, "claim_head", None) is not None else "rule"
@@ -89,7 +90,7 @@ class NetworkBot:
         """The network's favourite among the allowed answers (or the fixed rules', see the top of this file)."""
         if question.is_claim() and self.claims != "network":
             return rule_choice(self.rules, view, question)
-        state, _ = encode(view)
+        state, _ = encode(view, self.sees_order)
         batch = (state.float(), torch.tensor(question.allowed), torch.tensor(question.tile), torch.tensor(question.giver))
         choice = int(self.favourites(*(x[None].to(self.device) for x in batch)))    # [None] = a batch of one
         if choice == PASS_CHOICE and question.can_chow() and self.chows != "network":
@@ -98,7 +99,7 @@ class NetworkBot:
 
     def favourites(self, states, allowed, tiles, givers):
         """The network's favourite answer (a choice, see ml/decisions.py) to each of N questions.
-        states [N, 49, 34], allowed [N, 40], tiles [N], givers [N]: tensors on the network's device."""
+        states [N, 49 or 61, 34], allowed [N, 40], tiles [N], givers [N]: tensors on the network's device."""
         with torch.no_grad():                         # we're only using the network, not training it
             if self.claims != "network":              # only asked for discards: 34 choices are enough
                 scores = self.model(states, allowed[:, :NUM_TILE_TYPES])

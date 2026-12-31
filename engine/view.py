@@ -30,6 +30,10 @@ class PlayerView:
     offer_from: int         # "claim"/"rob": who offers it, relative to me, else None
     drawn: int              # "turn": the tile I just drew, else None
     legal: list             # the Actions I may take right now
+    order: list = None      # what everybody can remember about the next, the opposite and the previous player: (passed, from_hand, kept)
+                            #   passed      the tiles that anyone threw since this player's hand last changed: they can't win on those
+                            #   from_hand   the last two tiles they threw when their hand did change, the latest one first
+                            #   kept        how many tiles in a row they threw right after drawing them
 
 
 def view_for(game, seat, legal=None):
@@ -60,4 +64,5 @@ def view_for(game, seat, legal=None):
         offer_from=(game.offer_from - seat) % 4 if game.phase in ("claim", "rob") else None,
         drawn=game.drawn if game.phase == "turn" else None,
         legal=game.legal_actions(seat) if legal is None else legal,
+        order=[(p.passed, p.from_hand, p.kept) for p in players[1:]],
     )

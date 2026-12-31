@@ -47,6 +47,8 @@ def renamed_table(view, number):
                    offer_tile=renamed(view.offer_tile, number), drawn=renamed(view.drawn, number),
                    seat_wind=renamed(view.seat_wind, number), prevailing_wind=renamed(view.prevailing_wind, number),
                    dealer=DEALER_SHOWN[number // SUIT_VIEWS].argsort()[view.dealer].item(),
+                   order=[(tuple(renamed(t, number) for t in passed), tuple(renamed(t, number) for t in from_hand), kept)
+                          for passed, from_hand, kept in view.order],
                    legal=[renamed_action(a, number) for a in view.legal])
 
 
@@ -82,7 +84,7 @@ def all_questions():
 
 def as_batch(asked):
     """These questions as the network gets them: states, allowed, tile, giver."""
-    return (torch.stack([encode(view)[0].float() for view, _ in asked]), torch.tensor([q.allowed for _, q in asked]),
+    return (torch.stack([encode(view, order=True)[0].float() for view, _ in asked]), torch.tensor([q.allowed for _, q in asked]),
             torch.tensor([q.tile for _, q in asked]), torch.tensor([q.giver for _, q in asked]))
 
 
@@ -141,7 +143,7 @@ def test_show_gives_the_grid_of_the_renamed_table():
         other = renamed_table(view, number[i].item())
         same = [q for q in questions(other, chow=True) if q.is_claim() == question.is_claim()
                 and (not question.is_claim() or q.tile == seen_tile[i])]
-        assert torch.equal(seen[i], encode(other)[0].float())
+        assert torch.equal(seen[i], encode(other, order=True)[0].float())
         assert len(same) == 1 and same[0].allowed == may[i].tolist()
 
 
@@ -206,7 +208,8 @@ def without_names(scores):
 
 
 @pytest.mark.parametrize("model_type, more, suits_equal, all_equal", [
-    ("suitgrid", {}, False, False), ("equalviews", {}, True, False), ("equalviews", {"same_honours": True}, True, True)])
+    ("suitgrid", {}, False, False), ("equalviews", {}, True, False), ("equalviews", {"same_honours": True}, True, True),
+    ("equalviews", {"order": True}, True, False), ("equalviews", {"same_honours": True, "order": True}, True, True)])
 def test_which_network_answers_the_same_in_every_view(model_type, more, suits_equal, all_equal):
     """The "equalviews" network can't tell the 48 views of the suits apart, whatever its weights are, and with same_honours it can't tell
     any views apart. A "suitgrid" can."""
@@ -214,6 +217,9 @@ def test_which_network_answers_the_same_in_every_view(model_type, more, suits_eq
     states, allowed, tile, giver = as_batch(asked)
     torch.manual_seed(0)
     network = build_model(model_type, 49, channels=16, blocks=2, value_head=True, claim_head=True, chow_head=True, **more).eval()
+    for name, weight in network.named_parameters():
+        if name.startswith("order_"):                                          # they start at 0. Here it must look at the order
+            torch.nn.init.normal_(weight, std=0.1)
 
     def same_in(views):
         """Are the scores and the value the same as in the plain view, for each of these views?"""
@@ -236,12 +242,13 @@ def test_which_network_answers_the_same_in_every_view(model_type, more, suits_eq
     assert all(on_all) if all_equal else not any(on_all)
     # It does look at everything: scores differ from tile to tile, and leaving out a line of the grid changes them.
     assert plain[allowed].std() > 0.01 and value.std() > 0.001
-    for line in range(49):
+    for line in range(states.shape[1]):
         if states[:, line].std() > 0 and not (all_equal and line == 48):       # with same_honours I'm always the dealer
             without = states.clone()
             without[:, line] = 0
-            with torch.no_grad():
-                assert not torch.equal(network.all_scores(without, allowed, tile, giver), plain), line
+            with torch.no_grad():                                              # the order of the discards only matters to a network that sees it
+                changed = not torch.equal(network.all_scores(without, allowed, tile, giver), plain)
+                assert changed == (line < 49 or "order" in more), line
 
 
 def test_only_pure_green_knows_a_suit():

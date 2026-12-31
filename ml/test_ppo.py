@@ -124,12 +124,13 @@ def test_critic_training_only_moves_the_value_head(played):
 
 def apart(one, other, start):
     """How far apart are two networks that were trained from the same `start`? 0 = equal. 0.5 = the gap between them is half
-    as big as the way they moved. Measured for each part of the network (its body, each head); returns the largest."""
+    as big as the way they moved. Measured for each part of the network (its body, each head); returns the largest.
+    (Weights that `start` doesn't have were new in the training. They started at 0.)"""
     gap, way = {}, {}
     for name in one:
         part = name.split(".")[0]
         gap[part] = gap.get(part, 0) + (one[name] - other[name]).pow(2).sum().item()
-        way[part] = way.get(part, 0) + (one[name] - start[name]).pow(2).sum().item()
+        way[part] = way.get(part, 0) + (one[name] - start.get(name, 0)).pow(2).sum().item()
     return max(((gap[part] / way[part]) ** 0.5 for part in gap if gap[part]), default=0.0)       # (parts that are equal don't count)
 
 
@@ -138,7 +139,8 @@ def apart(one, other, start):
     (True, True, "suitgrid", ["--short-numbers"]), (True, True, "equalviews", ["--short-numbers"]),
     (True, False, "equalviews", ["--short-numbers", "--train-critic", "0.5"]),
     (True, False, "equalviews", ["--train-critic", "0.5", "--critic-results", "--critic-lambda", "0.8", "--calm-critic", "0.5",
-                                 "--calm-network", "0.5", "--skip-sure", "0.99", "--kl-weight", "0"])])
+                                 "--calm-network", "0.5", "--skip-sure", "0.99", "--kl-weight", "0"]),
+    (True, False, "equalviews", ["--train-critic", "0.5", "--calm-critic", "0.5", "--calm-network", "0.5", "--order", "--order-lr", "0.003"])])
 def test_resume_carries_on_exactly(tmp_path, claim_head, chow_head, model_type, more):
     """3 iterations in one go must give the same network as 2 iterations, a 'power cut', and a
     resumed run that does the 3rd. Also: the history file must list each iteration once."""
@@ -156,7 +158,7 @@ def test_resume_carries_on_exactly(tmp_path, claim_head, chow_head, model_type, 
     # a small gap: 1% of the way they moved. Tried out with mistakes made on purpose: rounding-sized noise gives up to 0.6%,
     # forgetting the critic's progress 4% or more, forgetting Adam's memory, the random numbers or the next deals 27% or more.
     assert apart(straight, resumed, start) < 0.01
-    assert max((straight[k] - start[k]).abs().max().item() for k in straight) > 1e-3
+    assert max((straight[k] - start[k]).abs().max().item() for k in start if k in straight) > 1e-3
     assert all(weight.dtype == torch.float32 for weight in resumed.values())       # also after learning with short numbers
     lines = [json.loads(line) for line in open(tmp_path / "cut.jsonl")]
     assert [line["iteration"] for line in lines] == [1, 2, 3]

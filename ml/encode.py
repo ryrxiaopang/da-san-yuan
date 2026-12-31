@@ -18,8 +18,20 @@ is fixed (see CLAUDE.md, "Input grid"); never change it once data has been colle
 "One-hot" means a line of zeros with a single 1 marking one tile.
 Everything in the grid is between 0 and 1.
 
-encode() makes the grid as a PyTorch tensor. encode_bytes() makes the same grid squeezed into 205 bytes, which is
-much faster and doesn't need PyTorch. The workers in ml/tables.py use that one.
+THE ORDER OF THE DISCARDS (since 2026-12-31). The 49 lines don't say when a tile was thrown. That matters: whoever throws the tile
+they just drew still has the same hand. So nobody can win on a tile that was thrown since their hand last changed, and somebody whose
+hand hasn't changed for a long time is probably waiting for one tile. Networks built with order=True see 12 more lines, 4 each for the
+next, the opposite and the previous player:
+
+    49, 53, 57    tiles that anyone threw since this player's hand last changed: safe against this player
+    50, 54, 58    the tile they threw when their hand last changed (one-hot)
+    51, 55, 59    the tile they threw when it changed the time before (one-hot)
+    52, 56, 60    how many tiles in a row they threw right after drawing them: columns 0-11 = at least 1, 2, ... 12
+
+All this can be seen at the table. Networks without order=True only look at the first 49 lines.
+
+encode() makes the grid as a PyTorch tensor. encode_bytes() makes the same grid (always with the order) squeezed into 256
+bytes, which is much faster and doesn't need PyTorch. The workers in ml/tables.py use that one.
 """
 
 from functools import lru_cache
@@ -27,6 +39,8 @@ from functools import lru_cache
 from engine.tiles import FIRST_BONUS, NUM_TILE_TYPES, WALL_SIZE
 
 NUM_PLANES = 49
+ORDER_LINES = 12             # so many more lines for a network that sees the order of the discards
+NO_ORDER = [((), (), 0)] * 3  # for a view that doesn't know about it (some are made by hand in the tests)
 
 
 def counts(tiles):
@@ -48,10 +62,10 @@ def one_hot(position):
     return line
 
 
-def encode(view):
+def encode(view, order=False):
     """
     Returns (state, mask):
-      state: tensor [49, 34], float16
+      state: tensor [49, 34], float16, or [61, 34] with the order of the discards
       mask:  tensor [34], bool, True where discarding that tile is legal
     """
     import torch                                     # only here, so that encode_bytes() works without PyTorch
@@ -87,6 +101,11 @@ def encode(view):
     lines.append(one_hot(view.dealer))                                      # 48
 
     assert len(lines) == NUM_PLANES
+    if order:                                                               # 49-60
+        for passed, from_hand, kept in view.order or NO_ORDER:
+            lines.append(at_least(counts(passed), 1))
+            lines += [one_hot(tile) for tile in (*from_hand, None, None)[:2]]
+            lines.append([1.0 if column < min(kept, 12) else 0.0 for column in range(NUM_TILE_TYPES)])
 
     # Legal discards: every tile type in my hand (when it's my turn to discard).
     mask = [hand_c[t] > 0 for t in range(NUM_TILE_TYPES)]
@@ -94,10 +113,11 @@ def encode(view):
 
 
 # --------------------------------------------------------------------------
-# The same grid in 205 bytes
+# The same grid in 256 bytes: 49 lines in 205 bytes, then the order in 51 bytes
 # --------------------------------------------------------------------------
 # A line of 34 zeros and ones is kept as one whole number with 34 binary digits (bits). This is the bit of each column:
 BIT = [1 << (NUM_TILE_TYPES - 1 - column) for column in range(NUM_TILE_TYPES)]
+FIRST_COLUMNS = [sum(BIT[:count]) for count in range(13)]                    # a line with ones in the first 0, 1, 2, ... 12 columns
 
 
 def four_lines(a, b, c, d):
@@ -119,9 +139,18 @@ def copies(tiles):
     return one, two, three, four, four_lines(one, two, three, four)
 
 
+def one_line(tiles):
+    """The line with a 1 for each of these tiles."""
+    line = 0
+    for t in tiles:
+        line |= BIT[t]
+    return line
+
+
 def encode_bytes(view):
-    """The same grid as encode(), in the packed form of ml/packed.py: the 48 yes/no lines as bits (204 bytes),
-    then one byte for line 43, the number of tiles left in the wall. unpack_states() turns it back into the grid."""
+    """The same grid as encode() with the order, in the packed form of ml/packed.py: the 48 yes/no lines as bits (204 bytes), one byte
+    for line 43, the number of tiles left in the wall, and the 12 lines about the order (51 bytes). unpack_states() turns it back into
+    the grid."""
     def one_bit(column):
         return 0 if column is None else BIT[column]
 
@@ -139,4 +168,8 @@ def encode_bytes(view):
     bonus = [sum([BIT[b - FIRST_BONUS] for b in tiles]) for tiles in view.bonus]
     parts.append(four_lines(one_bit(view.last_discard), one_bit(view.seat_wind), one_bit(view.prevailing_wind), bonus[0]))  # 40-42, 44
     parts.append(four_lines(bonus[1], bonus[2], bonus[3], one_bit(view.dealer)))                                            # 45-48
-    return b"".join(parts) + bytes([view.wall_left])
+    parts.append(bytes([view.wall_left]))                                                                                   # 43
+    for passed, from_hand, kept in view.order or NO_ORDER:                                                                  # 49-60
+        last, before = (*from_hand, None, None)[:2]
+        parts.append(four_lines(one_line(passed), one_bit(last), one_bit(before), FIRST_COLUMNS[min(kept, 12)]))
+    return b"".join(parts)

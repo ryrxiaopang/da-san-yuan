@@ -90,6 +90,10 @@ class PlayerState:
     melds: list = field(default_factory=list)                          # Meld objects on the table
     discards: list = field(default_factory=list)                       # Discard objects, in order
     draws: int = 0                                                     # tiles drawn so far
+    # What everybody at the table can remember about this player (see Game._remember):
+    kept: int = 0               # how many tiles in a row they threw right after drawing them. Their hand is still the same then
+    passed: tuple = ()          # the tiles that were thrown (by anyone) since their hand last changed
+    from_hand: tuple = ()       # the last two tiles they threw when their hand did change, the latest one first
 
     def hand_size(self):
         return sum(self.hand)
@@ -366,6 +370,7 @@ class Game:
             t = action.tile
             p.hand[t] -= 1
             p.discards.append(Discard(t, just_drawn=(t == self.drawn), turn=self.turns))
+            self._remember(seat, t)
             self._open_window("claim", t, seat)
         elif action.kind == "kong":
             t = action.tile
@@ -376,6 +381,22 @@ class Game:
             else:                                                 # adding to own pong: can be robbed
                 p.hand[t] -= 1
                 self._open_window("rob", t, seat)
+
+    def _remember(self, seat, tile):
+        """
+        `seat` just threw this tile. Keep what an attentive player remembers about the order of the discards.
+
+        Whoever throws the tile they just drew still has the same hand. So nobody can win on a tile that was thrown since their hand
+        last changed: they would have done so already. (Only a new flower or animal can make such a tile worth a win after all.)
+        """
+        p = self.players[seat]
+        if tile == self.drawn and not self.after_kong:
+            p.kept += 1
+        else:                                                     # another tile, or a kong before it: the hand has changed
+            p.kept, p.passed = 0, ()
+            p.from_hand = (tile, *p.from_hand[:1])
+        for each in self.players:
+            each.passed += (tile,)
 
     def _open_window(self, phase, tile, from_seat):
         """Offer a tile to the other players. Only those with a real choice are asked."""

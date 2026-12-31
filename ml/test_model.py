@@ -8,13 +8,14 @@ import os
 import subprocess
 import sys
 
+import pytest
 import torch
 
 from bots.network_bot import NetworkBot
 from engine.game import Game, TableState
 from engine.view import view_for
 from ml.encode import NUM_PLANES
-from ml.model import DiscardNet
+from ml.model import DiscardNet, build_model, load_model
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -204,6 +205,32 @@ def test_value_head_is_optional_and_can_be_added_to_an_old_clone(tmp_path):
     critic = load_model(path, value_head=True)
     logits, value = critic.forward_with_value(state, mask)
     assert torch.allclose(logits, old(state, mask)) and value.shape == (3,)
+
+
+def test_a_trained_network_can_learn_to_see_the_order_later(tmp_path):
+    """load_model(order=True) gives an older network the 12 lines about the order of the discards. At first it must play exactly as before."""
+    torch.manual_seed(0)
+    network = build_model("equalviews", NUM_PLANES, channels=16, blocks=2, value_head=True, claim_head=True, same_honours=True).eval()
+    path = tmp_path / "old.pt"
+    size = {"channels": 16, "blocks": 2, "same_honours": True}
+    torch.save({"state_dict": network.state_dict(), "num_planes": NUM_PLANES, "model_type": "equalviews", "size": size,
+                "value_head": True, "claim_head": True}, path)
+    states, allowed = torch.rand(8, NUM_PLANES + 12, 34).round(), torch.ones(8, 37, dtype=torch.bool)
+    tile, giver = torch.arange(8), torch.zeros(8, dtype=torch.long)
+    old, new = load_model(path), load_model(path, order=True)
+    with torch.no_grad():
+        before = old.all_scores(states, allowed, tile, giver)
+        assert torch.equal(before, old.all_scores(states[:, :NUM_PLANES], allowed, tile, giver))         # it doesn't look at the new lines
+        assert torch.equal(before, new.all_scores(states, allowed, tile, giver))
+        assert torch.equal(old.forward_with_value(states, allowed[:, :34])[1], new.forward_with_value(states, allowed[:, :34])[1])
+        new.order_tiles.weight.fill_(0.1)
+        assert not torch.equal(before, new.all_scores(states, allowed, tile, giver))
+        with pytest.raises(ValueError):                                                                  # it needs those lines now
+            new.all_scores(states[:, :NUM_PLANES], allowed, tile, giver)
+    # Saved with its new size, it comes back as it is.
+    torch.save(dict(torch.load(path), state_dict=new.state_dict(), size=dict(size, order=True)), path)
+    with torch.no_grad():
+        assert torch.equal(load_model(path).all_scores(states, allowed, tile, giver), new.all_scores(states, allowed, tile, giver))
 
 
 def test_training_with_value_head_end_to_end(tmp_path):
