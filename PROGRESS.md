@@ -270,9 +270,8 @@ of a player, +0.04 ± 0.18 for the 6th to 10th, +0.11 ± 0.29 for the 11th to 15
 opponents are ready to win 0.5 ± 0.25 percentage points less often than the real ones (11 to 13% of them are).
 
 **What else used this way of picking?** The hand reader learns from a fixed share of all discards, which is fair. Two small numbers from
-2026-12-29 change: the imagined opponents are not "a little too weak" (+0.05 ± 0.02 steps further from ready than real ones), but
-exactly as strong as the real ones
-(0.00 ± 0.03 steps, 770 hands). And "I win" is not 0.6 percentage points too high there, but −0.1 ± 0.6.
+2026-12-29 change: the imagined opponents are not "a little too weak" (+0.05 ± 0.02 steps further from ready than real ones), but almost
+exactly as strong as the real ones (+0.02 ± 0.01 steps, 5,007 hands). And "I win" is not 0.6 percentage points too high there, but −0.1 ± 0.6.
 
 **The lesson for every test:** decide what to look at before you know how it ends.
 
