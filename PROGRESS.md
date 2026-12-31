@@ -83,6 +83,9 @@ made. Newest entries go at the top of each section. Plan and conventions live in
 **This one needs xiaopang's yes.** CLAUDE.md said: "Discard order (GRU/transformer): not now. Only consider it during RL if defence turns out to be the weak spot." I built
 a much smaller version than a GRU or a transformer: 12 more input lines. The main training goes on without it until xiaopang has decided.
 
+**Don't merge it yet.** Against bots like itself the bot gets better with these lines, but against other kinds of bots it is clearly worse. The cause is known (see
+below), a cure isn't.
+
 **Why.** The input shows which tiles every player has thrown, but not when. That hides something important. A player who throws the tile that they just drew still has the
 same hand as before. So if somebody threw 5 bamboo in the meantime and this player didn't win on it, my 5 bamboo is completely safe against them. Everybody at a real table
 sees whether a tile comes from the hand or straight from the wall.
@@ -128,6 +131,36 @@ the lines too.
 - Nearly all of the gain is there after the first 100 rounds.
 - After half an hour the bot with the new lines is as good as the one that trained for an hour and a half without them.
 - After the first 100 rounds it only gets more careful. `eyes_2` wins 20.4% of its hands and deals in 12.1% of them, `eyes_6` 18.4% and 10.0%.
+
+**Worse against other kinds of bots.** All matches above are against bots that play like itself. Against the rule-based bots it looks different:
+
+| Match | `eyes_6` (with the new lines) | `long_18` (without) |
+|---|---|---|
+| Against the balanced bot, 40,000 deals | **+1.453** (+1.367 to +1.539) | +1.981 (+1.889 to +2.073) |
+| At a table with balanced, hightai and defensive, 20,000 deals | **+2.282** (+2.154 to +2.411) | +2.877 (+2.738 to +3.016) |
+
+Against the balanced bot `eyes_6` only wins 17.2% of its hands, `long_18` 20.8%. It plays too carefully there.
+
+*It isn't a mistake in the code.* I played 3,000 hands against each of the three bots and compared the new lines with the real hands at every discard. Against the balanced bot they
+called a tile safe that wasn't only in 2 of 34,644 discards. (Against defensive and hightai it was 79 of 34,026 and 346 of 41,456. My guess: these two are more often ready without being
+allowed to win, because they have no tai yet, and hightai also passes on small wins.)
+
+*The cause is a habit.* The bot trained only against copies of itself. If one of them throws several tiles in a row right after drawing them, it is probably ready to win. With other
+bots that means much less. This is how often a player really is ready:
+
+| Tiles in a row thrown right after drawing them | Copies of `eyes_6` | balanced | hightai | defensive |
+|---|---|---|---|---|
+| 0 | 6% | 8% | 5% | 10% |
+| 3 | 35% | 24% | 15% | 38% |
+| 5 | 57% | 30% | 20% | 57% |
+| 8 or more | 84% | 37% | 26% | 85% |
+
+So the bot gets careful too early. Compared with the tile that `long_18` would throw in the same place, its discards save 0.048 chips against `long_18` and take it 0.030 steps further from
+winning. Against the balanced bot they save only 0.023 chips, for 0.045 steps. With the defensive bot the signal means the same as in the training, but there it pays more too (0.042 steps
+for 0.032 chips). So this explains a big part of it, but not everything.
+
+**What I learned from it:** a match against the bot it started from is not enough. From now on every new bot also has to play against the balanced bot and at a mixed table. Next I try training
+tables where some of the players are other kinds of bots, first without the new lines.
 
 **Checked**
 - An engine test plays 150 hands and compares the new facts with the real hands after every discard. In none of these hands somebody won on a tile that the lines call safe.

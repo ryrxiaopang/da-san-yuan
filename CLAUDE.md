@@ -83,7 +83,9 @@ is right, and hard to beat. The network copies it badly from few hands, so `--ch
 Equal views and a better judge (2026-12-31): the network now treats the three suits and both directions the same (`equalviews`), and the critic learns with all of its weights
 (`ml/critic.py`). Three training steps with that, half an hour together, beat the best bot of the night before by +0.47 (100,000 deals). **Best bot: `runs/long_3.pt`.**
 The order of the discards (2026-12-31, xiaopang decides if it stays): 12 more input lines show when each tile was thrown. 10 minutes of training with them bring +0.17 chips per
-hand (50,000 deals). After half an hour that bot is level with one that trained for an hour and a half without them.
+hand (50,000 deals). After half an hour that bot is level with one that trained for an hour and a half without them. **But against the balanced bot it is clearly worse (+1.45 instead of +1.98),
+because it trained only against copies of itself. Don't build on it until that is solved** (PROGRESS.md). So a new bot needs three matches: against its parent (100,000 deals), against `balanced`
+(40,000) and against `balanced,hightai,defensive` (20,000).
 The old Rust project lives on the `old` branch.
 
 ## Decisions already made
