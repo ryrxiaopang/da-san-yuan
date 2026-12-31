@@ -162,7 +162,8 @@ The old Rust project lives on the `old` branch.
   training or BC test hand). Dealer = deal % 4, round wind = (deal // 4) % 4.
   "Level with" a baseline means the CI includes 0.
   On the PC with the graphics card 10,000 deals take 1 to 2 minutes (margin about ±0.15). Use 100,000 for close
-  calls (±0.05).
+  calls (±0.05). To see which of two bots does better against the same players, use `--save-deals` and
+  `tools/compare_matches.py`: it compares deal by deal, which is as precise as about 3 times as many deals.
 - **No human game data.** All training data comes from bots.
 - **Rules:** RULES.md is the rulebook (min 1 tai, max 5, payment table, draw at
   15 live tiles, no instant kong/animal payments).
@@ -280,6 +281,7 @@ One row per discard, from all 4 bots, each from that bot's own point of view.
 | `tools/play_bots.py` | Bots play each other; prints points per hand, wins, deal-ins, tai. |
 | `tools/analyze_value.py` | How well a value head predicts chips, early/middle/late in the hand, with a 95% CI (whole hands re-drawn). |
 | `tools/evaluate.py` | Duplicate evaluation: tested bot vs 3 baseline bots on the same deals, seats rotated. Chips per hand with a 95% CI. `--vs a,b,c` plays a mixed table, `--vs strangers` three made-up players. `net-rule:FILE` = that network with the fixed rules it started from, `net-nochow:FILE` = the same network without its chows. The networks run on the graphics card if there is one (`--device`). Tests in `tools/test_evaluate.py` and `ml/test_tables.py`. |
+| `tools/compare_matches.py` | Two bots played the same deals against the same players (`evaluate.py --save-deals`): which one did better, deal by deal? |
 | `tools/merge_data.py` | Combine data files (renumbers game_id so the split by game stays honest). |
 | `tools/crosscheck_old_data.py` | One-off check that the engine (and shanten, with `--shanten`) matches the old Rust engine on its recorded games. |
 | `ml/encode.py` | `encode(view)`: the 49 × 34 input grid and the legal-discard mask. With `order=True`: 61 lines. `encode_bytes(view)`: all 61 lines packed into 256 bytes, faster and without PyTorch. |
@@ -317,7 +319,7 @@ ml/       encode.py, model.py, views.py, decisions.py, packed.py, tables.py, tra
           critic.py, test_encode.py, test_model.py, test_decisions.py, test_chow.py, test_tables.py, test_reinforce.py,
           test_ppo.py, test_critic.py, test_views.py
 tools/    crosscheck_old_data.py, play_bots.py, merge_data.py, verify_bc.py, analyze_bc.py,
-          evaluate.py, test_evaluate.py, analyze_value.py, compare_baselines.py, run_queue.py,
+          evaluate.py, compare_matches.py, test_evaluate.py, analyze_value.py, compare_baselines.py, run_queue.py,
           make_balanced_clone.py, make_claim_clone.py, analyze_claims.py, test_claims.py, teach_views.py,
           test_teach_views.py
 ```
@@ -428,6 +430,8 @@ python tools/evaluate.py --bot balanced --vs greedy --deals 10000 --workers 14  
 python tools/evaluate.py --bot net --model runs/ppo_s0.pt --vs balanced --deals 3000 --workers 14
 python tools/evaluate.py --bot net --model runs/ppo_s0.pt --vs balanced,hightai,defensive --deals 3000 --workers 14      # mixed table
 python tools/evaluate.py --bot net:runs/long_3.pt --vs strangers --deals 20000 --workers 14      # made-up players it has never met
+python tools/evaluate.py --bot net:runs/a.pt --vs strangers --deals 20000 --workers 14 --save-deals runs/a_strangers.json      # the same for bot b, then:
+python tools/compare_matches.py runs/a_strangers.json runs/b_strangers.json      # which of the two does better against strangers?
 ```
 Don't edit the training or evaluation scripts while a run is going: the checks start new
 processes, which would load the edited code.

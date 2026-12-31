@@ -105,6 +105,11 @@ bot has +0.4 there. So they are different, but none of them plays nonsense. A ha
 **How to check it yourself.** `python -m pytest bots/test_guest_bot.py -q` (8 tests), and
 `python tools/evaluate.py --bot balanced --vs strangers --deals 1000 --workers 14`.
 
+**Comparing two bots.** `evaluate.py --save-deals FILE` saves the score of every deal, and `tools/compare_matches.py` compares two matches deal by
+deal. Both bots had the same tiles and the same opponents, so a good part of the luck is the same and disappears. For `long_18` and a bot three
+training steps later, both against strangers on 500 practice deals, the scores of the deals were 70% alike (correlation 0.70). The margin of the
+difference was ±0.65 instead of ±1.18. That is worth about three times as many deals, for free.
+
 **Next.** A trial from `long_18`: three training steps with guests in half of the hands. Then four matches: against `long_18`, the balanced bot, the
 mixed table and the strangers. It is only better if it holds its own in all four.
 

@@ -39,6 +39,11 @@ Report:
     would have been from the same number of ordinary (non-duplicate) hands, to
     show how much luck the duplicate method removed.
 
+Two bots against the same players:
+    Is bot A better than bot B against the balanced bot? Play both matches on the same deals with
+    --save-deals, and compare them deal by deal with tools/compare_matches.py. That is much more
+    precise than comparing the two results by hand.
+
 Deals use their own wall numbers (from 5,000,000 by default), so they never
 repeat a training hand (0-199,999) or a BC test hand (from 1,000,000).
 Dealer and round wind follow a fixed cycle (dealer = deal % 4, round wind =
@@ -51,6 +56,7 @@ Speed:
 """
 
 import argparse
+import json
 import math
 import os
 import sys
@@ -212,6 +218,7 @@ def evaluate(bot, vs, deals, first_deal=FIRST_DEAL, workers=1, model_path="bc_mo
     summary = {
         "deals": len(records),
         "chips": mean_and_ci(per_deal),
+        "per_deal": per_deal,
         # The same hands treated as ordinary, unrelated hands (what play_bots.py does):
         "plain_ci_half_width": plain_high - plain_mean,
         "win_rate": wins / plays,
@@ -238,10 +245,14 @@ def main():
     ap.add_argument("--workers", type=int, default=1, help="CPU cores to use")
     ap.add_argument("--device", help="where the networks run: cuda (the graphics card) or cpu. "
                                      "Default: the graphics card if there is one")
+    ap.add_argument("--save-deals", metavar="FILE", help="also save the score of every deal, for tools/compare_matches.py")
     args = ap.parse_args()
 
     start = time.time()
     s = evaluate(args.bot, args.vs, args.deals, args.first_deal, args.workers, args.model, args.device)
+    if args.save_deals:
+        with open(args.save_deals, "w") as f:
+            json.dump({"bot": args.bot, "vs": args.vs, "first_deal": args.first_deal, "scores": s["per_deal"]}, f)
     mean, lo, hi = s["chips"]
     label = f"{args.bot} ({args.model})" if args.bot in NETWORK_CLAIMS else args.bot
     print(f"{label} vs {'' if ',' in args.vs else '3x '}{args.vs}: {s['deals']:,} deals x 4 seats = {4 * s['deals']:,} hands "
